@@ -282,6 +282,20 @@ def test_provider_runtime_refuses_cache_inside_workspace_without_creating_direct
         pass
     assert not inside_cache.exists()
 
+    # An existing symlink at the final cache directory must be rejected without chmod'ing its target!
+    outside_cache = tmp_path / "outside-cache"
+    target_dir = tmp_path / "symlink-target"
+    target_dir.mkdir(mode=0o755)
+    os.chmod(target_dir, 0o755)
+    repo = f"s3:https://storage.example.invalid/bucket/composition/v1/{NAMESPACE}/payload-restic-v1"
+    from josh_room.composition_lifecycle import _composition_cache_directory as _ccd
+    expected_dir = _ccd(dim, DOMAIN, NAMESPACE, repo, cache_root=outside_cache)
+    expected_dir.rmdir()
+    os.symlink(target_dir, expected_dir)
+    with pytest.raises(ValueError, match="symlink|unsafe"):
+        _ccd(dim, DOMAIN, NAMESPACE, repo, cache_root=outside_cache, capture_workspace=ws)
+    assert (target_dir.stat().st_mode & 0o777) == 0o755
+
 
 def test_go_filemode_decoder_rejects_out_of_range_and_missing_modes(tmp_path):
     """Astra Medium #4: real mode decoder rejects >32-bit, raw POSIX 0o7000, and missing modes so they route to full proof."""

@@ -772,11 +772,15 @@ def _composition_cache_directory(
             priv_dev_ino = (priv_st.st_dev, priv_st.st_ino)
         probe = directory
         missing_parts: list[str] = []
-        while not probe.exists() and probe != probe.parent:
+        while not (probe.exists() or probe.is_symlink()) and probe != probe.parent:
             missing_parts.append(probe.name)
             probe = probe.parent
         missing_parts.reverse()
-        cur_fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
+        open_flags = os.O_RDONLY | os.O_DIRECTORY | (os.O_NOFOLLOW if not missing_parts else 0)
+        try:
+            cur_fd = os.open(probe, open_flags)
+        except OSError as error:
+            raise ValueError("composition cache directory is unsafe or a symlink") from error
         try:
             opened_path = Path(os.readlink(f"/proc/self/fd/{cur_fd}")).resolve(strict=False)
             cur_st = os.fstat(cur_fd)
