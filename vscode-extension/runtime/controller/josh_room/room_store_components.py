@@ -24,6 +24,7 @@ from .jat import _diagnostic
 from .progress import report_progress
 
 RCC_VERSION = "v18.19.12"
+_SUPPORTED_RCC_VERSIONS = {RCC_VERSION, "v18.20.0"}
 MAX_SOURCE_FILE = 2 * 1024 * 1024
 MAX_SOURCE_FILES = 64
 MAX_JSON = 1024 * 1024
@@ -139,9 +140,18 @@ def _source_files(root: Path) -> dict[str, bytes]:
     return files
 
 
-def source_input_sha256(root: Path, rcc_version: str = RCC_VERSION) -> str:
+def active_rcc_version() -> str:
+    version = os.environ.get("JOSH_ROOM_RCC_VERSION") or RCC_VERSION
+    if version not in _SUPPORTED_RCC_VERSIONS:
+        raise RoomStoreComponentError("selected RCC version is unsupported")
+    return version
+
+
+def source_input_sha256(root: Path, rcc_version: str | None = None) -> str:
     """Hash only canonical RCC source inputs; never expose source paths/content."""
-    if rcc_version != RCC_VERSION:
+    if rcc_version is None:
+        rcc_version = active_rcc_version()
+    if rcc_version not in _SUPPORTED_RCC_VERSIONS:
         raise RoomStoreComponentError("selected RCC version is unsupported")
     files = _source_files(Path(root).resolve(strict=True))
     digest = hashlib.sha256()
@@ -325,18 +335,19 @@ def prepare_rcc_component(
         executable = str(rcc_runtime) if rcc_runtime is not None else shutil.which("rcc")
     if not executable:
         raise RoomStoreComponentError("selected RCC runtime is unavailable")
-    current_input = source_input_sha256(root)
+    rcc_version = active_rcc_version()
+    current_input = source_input_sha256(root, rcc_version)
     if (
         prior_component is not None
         and prior_component.get("source_input_sha256") == current_input
-        and prior_component.get("rcc_version") == RCC_VERSION
+        and prior_component.get("rcc_version") == rcc_version
         and prior_component.get("platform") == _host_platform()
     ):
         return ReusedRccComponent(dict(prior_component))
     stage = Path(directory)
     stage.mkdir(mode=0o700)
     version_output = _run([executable, "--version"], cwd=root, cancellation=cancellation, timeout=20)
-    if re.search(rf"(?<![A-Za-z0-9.+-]){re.escape(RCC_VERSION)}(?![A-Za-z0-9.+-])", version_output.decode("utf-8", "replace")) is None:
+    if re.search(rf"(?<![A-Za-z0-9.+-]){re.escape(rcc_version)}(?![A-Za-z0-9.+-])", version_output.decode("utf-8", "replace")) is None:
         raise RoomStoreComponentError("selected RCC version is unsupported")
     report_progress("rcc-publish", "Capturing project runtime environment; first capture can take several minutes")
     published = _run([executable, "env", "publish", "--robot", str(robot), "--provider", "local", "--json"], cwd=root, cancellation=cancellation)
@@ -370,13 +381,13 @@ def prepare_rcc_component(
         with archive.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
                 archive_digest.update(chunk)
-        if source_input_sha256(root) != current_input:
+        if source_input_sha256(root, rcc_version) != current_input:
             raise RoomStoreComponentError("RCC environment source changed during capture")
         metadata_value = {
             "format_version": 1,
             "source_input_sha256": current_input,
             **native,
-            "rcc_version": RCC_VERSION,
+            "rcc_version": rcc_version,
             "robot_relative_path": "robot.yaml",
             "archive_sha256": archive_digest.hexdigest(),
             "archive_size": archive_stat.st_size,
@@ -464,7 +475,7 @@ def capture_rcc_component(
             "artifact_digest": metadata["artifact_digest"],
             "specification_digest": metadata["specification_digest"],
             "platform": metadata["platform"],
-            "rcc_version": RCC_VERSION,
+            "rcc_version": metadata["rcc_version"],
             "robot_relative_path": "robot.yaml",
             "source_input_sha256": metadata["source_input_sha256"],
         }

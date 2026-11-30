@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.5]
+
+- Make Catalog Save incremental. Verify unchanged Rooms without copying or restoring their contents, and back up an edited child against its exact prior recovery point without rewriting unchanged siblings.
+- Preserve approval checks and exact child pins during incremental Save. Fall back to full verification when capture evidence is missing or inconclusive.
+- Adopt RCC v18.20.0, JAT v0.1.24, and the guarded Rattler → pip controller environment. Rattler disables Conda link scripts. Preserve existing recovery points and support reading v18.19.12 RCC component receipts.
+
 ## [1.0.4]
 
 - Known Windows limitation: native OCI registry Serve with official JAT v0.1.22 / Hauler v2.2.0-dev.5 fails registry upload with HTTP 500 ([Hauler #916](https://github.com/hauler-dev/hauler/issues/916)). Native Windows OCI pulls are not qualified. File-only Serve, portable capture/restore and unaffected Windows checks remain required; Linux retains the full OCI smoke test. Only the exact official binary/runtime and diagnosed failure receive a recorded known-limitation result, never an OCI pass.

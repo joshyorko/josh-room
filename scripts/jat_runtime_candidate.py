@@ -200,8 +200,8 @@ def verify_release(
     rcc_version = expected_rcc.get("version")
     rcc_source_sha = expected_rcc.get("source_sha")
     rcc_platforms = _object(expected_rcc.get("platforms"), "RCC platform pins")
-    if not isinstance(rcc_version, str) or not re.fullmatch(r"v18\.19\.\d+", rcc_version):
-        raise ValueError("RCC candidate version is outside the approved v18.19.x line")
+    if not isinstance(rcc_version, str) or not re.fullmatch(r"v18\.(?:19\.\d+|20\.0)", rcc_version):
+        raise ValueError("RCC candidate version is outside the approved release allowlist")
     if not isinstance(rcc_source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", rcc_source_sha):
         raise ValueError("RCC candidate has no exact source commit")
     if set(rcc_platforms) != set(PLATFORMS):

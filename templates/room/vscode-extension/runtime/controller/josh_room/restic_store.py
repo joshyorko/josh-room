@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -182,6 +183,9 @@ class SnapshotEntry:
     size: int | None
     mode: int | None
     link_target: str | None
+    inode: int | None = field(default=None, compare=False, repr=False)
+    mtime_ns: int | None = field(default=None, compare=False, repr=False)
+    ctime_ns: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -477,6 +481,31 @@ def _normalize_virtual_path(path: object, max_event_bytes: int) -> str:
     return "/".join(components)
 
 
+def _parse_rfc3339_ns(value: Any) -> int | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        tz_pos = value.rfind("Z")
+        if tz_pos != -1:
+            main, tz = value[:tz_pos], "+00:00"
+        else:
+            plus = value.rfind("+")
+            minus = value.rfind("-", value.index("T"))
+            split = max(plus, minus)
+            if split == -1:
+                return None
+            main, tz = value[:split], value[split:]
+        if "." in main:
+            sec_part, frac = main.split(".", 1)
+            nanos = int(frac.ljust(9, "0")[:9])
+        else:
+            sec_part, nanos = main, 0
+        dt = datetime.fromisoformat(sec_part + tz)
+        return int(dt.timestamp()) * 1_000_000_000 + nanos
+    except (ValueError, TypeError):
+        return None
+
+
 def parse_snapshot_entries(
     events: Iterable[bytes | str],
     expected_snapshot: SnapshotInfo,
@@ -542,7 +571,13 @@ def parse_snapshot_entries(
         entry_count += 1
         if entry_count > max_entries:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-        yield SnapshotEntry(path, entry_type, size, mode, link_target)
+        inode = _nonnegative_integer(event.get("inode"), optional=True)
+        mtime_ns = _parse_rfc3339_ns(event.get("mtime"))
+        ctime_ns = _parse_rfc3339_ns(event.get("ctime"))
+        yield SnapshotEntry(
+            path, entry_type, size, mode, link_target,
+            inode=inode, mtime_ns=mtime_ns, ctime_ns=ctime_ns,
+        )
     if not header_seen:
         raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
 
@@ -958,6 +993,7 @@ class ResticStore:
         on_progress: Callable[[BackupProgress], None] | None = None,
         cancellation: CancellationToken | None = None,
         tags: tuple[str, ...] = (),
+        skip_if_unchanged: bool = True,
     ) -> BackupSummary:
         self._require_initialized()
         root = self._validate_workspace(workspace, excludes)
@@ -969,7 +1005,10 @@ class ResticStore:
             raise ResticStoreError(ResticStoreErrorCode.CANCELLED)
         # Restic otherwise auto-selects a matching snapshot from another Room.
         force_scan = parent is None or sys.platform.startswith("win")
-        args = ["backup", "--json", "--skip-if-unchanged", "--no-scan"]
+        args = ["backup", "--json"]
+        if skip_if_unchanged:
+            args.append("--skip-if-unchanged")
+        args.append("--no-scan")
         args.extend(self._tag_args(tags))
         if force_scan:
             args.append("--force")
@@ -1078,7 +1117,9 @@ class ResticStore:
         _code, output = self._capture(["snapshots", "--json", *self._tag_args(tags)])
         return parse_snapshot_inventory(output)
 
-    def entries(self, snapshot_id: str, *, expected_tree_id: str | None = None) -> Iterator[SnapshotEntry]:
+    def entries(
+        self, snapshot_id: str, *, expected_tree_id: str | None = None, use_cached_inventory: bool = True,
+    ) -> Iterator[SnapshotEntry]:
         self._require_initialized()
         snapshot_id = _validate_snapshot_id(snapshot_id)
         from .parent_inventory import read_inventory, write_inventory
@@ -1086,12 +1127,13 @@ class ResticStore:
         if expected_tree_id is not None:
             if _REPOSITORY_ID.fullmatch(expected_tree_id) is None:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
-            cached = read_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, expected_tree_id)
-            if cached is not None and all(
-                row.entry_type != "symlink" or row.link_target is not None for row in cached
-            ):
-                yield from cached
-                return
+            if use_cached_inventory:
+                cached = read_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, expected_tree_id)
+                if cached is not None and all(
+                    row.entry_type != "symlink" or row.link_target is not None for row in cached
+                ):
+                    yield from cached
+                    return
         snapshot = self.snapshot(snapshot_id)
         if expected_tree_id is not None and snapshot.tree_id != expected_tree_id:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
@@ -1168,6 +1210,83 @@ class ResticStore:
             rows[index] = row
             yield row
         write_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, snapshot.tree_id, rows)
+
+    def tree_nodes(self, tree_id: str) -> dict[str, dict[str, Any]]:
+        """Read and validate one content-addressed Restic directory tree object."""
+        self._require_initialized()
+        tree_id = _validate_snapshot_id(tree_id)
+        _code, output = self._capture(["cat", "blob", tree_id])
+        tree = _json_object(output, max_event_bytes=self._max_capture_bytes)
+        nodes = tree.get("nodes")
+        if not isinstance(nodes, list) or len(nodes) > self._max_entries:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        by_name: dict[str, dict[str, Any]] = {}
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            node_name = node.get("name")
+            if (
+                not isinstance(node_name, str) or not node_name
+                or node_name in {".", ".."} or "/" in node_name
+                or "\\" in node_name or "\x00" in node_name
+                or node_name in by_name
+            ):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            by_name[node_name] = node
+        return by_name
+
+    def verify_file_blobs(self, blob_ids: Iterable[str]) -> tuple[int, str]:
+        """Stream and cryptographically verify one file's Restic data blobs, returning (size, sha256)."""
+        self._require_initialized()
+        file_hash = hashlib.sha256()
+        total_bytes = 0
+        for raw_id in blob_ids:
+            blob_id = _validate_snapshot_id(raw_id)
+            chunk_hash = hashlib.sha256()
+            with self._process(["cat", "blob", blob_id]) as process:
+                stdout = process.stdout
+                if stdout is None:
+                    self._terminate(process)
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                deadline = time.monotonic() + self._command_timeout
+                descriptor = _nonblocking_descriptor(stdout)
+                if descriptor is None:
+                    try:
+                        while True:
+                            if time.monotonic() >= deadline:
+                                self._terminate(process)
+                                raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
+                            chunk = stdout.read(65536)
+                            if not chunk:
+                                break
+                            chunk_hash.update(chunk)
+                            file_hash.update(chunk)
+                            total_bytes += len(chunk)
+                    except OSError:
+                        self._terminate(process)
+                        raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
+                else:
+                    while True:
+                        if time.monotonic() >= deadline:
+                            self._terminate(process)
+                            raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
+                        try:
+                            chunk = os.read(descriptor, 65536)
+                        except BlockingIOError:
+                            time.sleep(0.01)
+                            continue
+                        except OSError:
+                            self._terminate(process)
+                            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
+                        if not chunk:
+                            break
+                        chunk_hash.update(chunk)
+                        file_hash.update(chunk)
+                        total_bytes += len(chunk)
+                self._raise_exit(self._wait(process))
+            if chunk_hash.hexdigest() != blob_id:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        return total_bytes, file_hash.hexdigest()
 
     def restore(self, snapshot_id: str, destination: Path) -> None:
         self._require_initialized()

@@ -27,8 +27,8 @@ def controller_artifact_pin(receipt_value: dict, artifact: Path, release_tag: st
     if not _is_sha256_digest(artifact_digest):
         raise ValueError("controller artifact receipt artifact digest is invalid")
     rcc_version = receipt_value.get("rcc_version")
-    if not isinstance(rcc_version, str) or not re.fullmatch(r"v18\.19\.\d+", rcc_version):
-        raise ValueError("controller artifact receipt must use an allowlisted RCC v18.19.x release")
+    if not isinstance(rcc_version, str) or not re.fullmatch(r"v18\.(?:19\.\d+|20\.0)", rcc_version):
+        raise ValueError("controller artifact receipt must use an allowlisted RCC release")
     if receipt_value.get("platform") != platform:
         raise ValueError("controller artifact receipt platform does not match the requested pin")
     asset = artifact.name

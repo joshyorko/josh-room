@@ -149,6 +149,35 @@ Catalog. The review lists the restored child Rooms whose recovery points
 will change. The new Catalog point includes its root files and the updated
 child pins. Missing child Rooms keep their saved pins. **Save Child Room**
 still saves a child independently.
+
+Subsequent **Save Catalog**, **Save Child Room**, and **Refresh Catalog Child
+Pins** reuse a persistent, private Restic cache scoped to the exact provider,
+connection, dimension, encryption domain, physical bucket, namespace, and
+repository path (under `$XDG_CACHE_HOME/josh-room/composition-store/`). Unchanged
+children and parents are verified against live authenticated Restic snapshot,
+tree, and entry metadata together with committed plan evidence or private
+instance-local verification receipts (stored outside the workspace under
+`$JOSH_ROOM_INSTANCE/composition-receipts/` and carrying verified pre-promotion
+or pre-publication content digests), avoiding payload-byte reads, temporary
+staging copies, and baseline restores when nothing changed. Like ordinary Room
+Save, metadata-only unchanged verification checks live snapshot/tree identity
+and entry inventories rather than reading remote data packs, so it does not
+prove remote payload-blob recoverability; explicit **Refresh Catalog Child
+Pins** and Catalog parent publication still perform full restore proof of the
+selected child pin(s) and newly published parent snapshot. Modified children are backed up directly from their live workspace against their
+exact previous Restic snapshot parent (`--parent`) and verified post-capture by
+checking changed/added Restic tree blobs against the approved live source
+(falling back to full restore proof when baseline evidence or mode metadata is
+indeterminate), so unchanged siblings are never copied, restored, or rewritten. Legacy workspaces without private receipts fall back to full
+verified baseline restore on first inspection (with zero side effects during
+plan) and bootstrap missing receipts on apply so subsequent Saves take the fast
+path. If private receipts are missing, unsafe, or stale, if the workspace inode,
+capture policy, or component selections differ, if an entry carries an
+unsupported mode encoding, or if live snapshot verification disagrees, Save
+automatically falls back to full private baseline/post-capture verification or
+fails closed—never trusting `.josh-room.json` markers or unauthenticated cache
+state as proof.
+
 The open workspace shows the Save action for its type. Use **New Room** in
 the Rooms toolbar when opening an unbound folder, or in the toolbar's menu
 when a Room or Catalog is open.

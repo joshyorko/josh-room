@@ -49,7 +49,7 @@ def test_release_candidate_selection_is_stable_and_allowlisted():
         {"tag_name": "v18.19.8", "draft": True, "prerelease": False},
     ]
     candidates = maintenance._release_candidates(releases)
-    assert candidates == [(6, releases[0])]
+    assert candidates == [((19, 6), releases[0]), ((20, 0), releases[2])]
 
 
 def test_github_api_request_uses_workflow_token_without_printing_it(monkeypatch):

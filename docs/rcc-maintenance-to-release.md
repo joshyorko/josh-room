@@ -39,6 +39,22 @@ template version in `devcontainer-template.json` and both release locks in the
 same candidate, and its report includes each qualified JAT platform digest for
 the generated PR description.
 
+## RCC v18.20.0 adoption
+
+The controller source uses RCC provider schema v1 with Rattler for native
+packages and pip for PyPI packages. The `rcc-provider-plan-v1` dependency guard
+prevents older RCC releases from attempting to solve that plan. Rattler disables
+Conda link scripts. The candidate build solves the source plan and verifies that
+the new platform freezes retain the provider order.
+
+The [published JAT v0.1.24 runtime](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.24-jat-runtime)
+uses RCC v18.20.0. The controller source must reach `main` before maintenance
+can publish the matching controller artifacts and open the consumer promotion
+PR. That PR switches both runtime pins together and installs the verified
+freezes. Native component capture uses the selected managed RCC version.
+Recovery of v18.19.12 components still checks the original archive and artifact
+identities and verifies acquisition without rebuilding.
+
 ## RCC v18.19.12 adoption
 
 The 1.0.4 candidate consumes published [RCC v18.19.12](https://github.com/joshyorko/rcc/releases/tag/v18.19.12),
