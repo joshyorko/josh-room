@@ -1117,7 +1117,9 @@ class ResticStore:
         _code, output = self._capture(["snapshots", "--json", *self._tag_args(tags)])
         return parse_snapshot_inventory(output)
 
-    def entries(self, snapshot_id: str, *, expected_tree_id: str | None = None) -> Iterator[SnapshotEntry]:
+    def entries(
+        self, snapshot_id: str, *, expected_tree_id: str | None = None, use_cached_inventory: bool = True,
+    ) -> Iterator[SnapshotEntry]:
         self._require_initialized()
         snapshot_id = _validate_snapshot_id(snapshot_id)
         from .parent_inventory import read_inventory, write_inventory
@@ -1125,12 +1127,13 @@ class ResticStore:
         if expected_tree_id is not None:
             if _REPOSITORY_ID.fullmatch(expected_tree_id) is None:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
-            cached = read_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, expected_tree_id)
-            if cached is not None and all(
-                row.entry_type != "symlink" or row.link_target is not None for row in cached
-            ):
-                yield from cached
-                return
+            if use_cached_inventory:
+                cached = read_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, expected_tree_id)
+                if cached is not None and all(
+                    row.entry_type != "symlink" or row.link_target is not None for row in cached
+                ):
+                    yield from cached
+                    return
         snapshot = self.snapshot(snapshot_id)
         if expected_tree_id is not None and snapshot.tree_id != expected_tree_id:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)

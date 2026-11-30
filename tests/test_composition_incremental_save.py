@@ -336,8 +336,8 @@ def test_go_filemode_decoder_rejects_out_of_range_and_missing_modes(tmp_path):
         os.close(fd)
 
 
-def test_verify_captured_child_bytes_rejects_stale_nested_subtree(tmp_path):
-    """Astra High #1 follow-up: a changed root tree retaining a stale nested subtree ID after a nested same-size edit must be rejected."""
+@pytest.mark.parametrize("nested_stat", ["matching", "stale", "missing"])
+def test_verify_captured_child_bytes_checks_equal_subtree_when_stats_differ(tmp_path, nested_stat):
     import hashlib as _hl
 
     from josh_room.composition_lifecycle import _directory, _records
@@ -350,17 +350,23 @@ def test_verify_captured_child_bytes_rejects_stale_nested_subtree(tmp_path):
     nested = ws / "sub" / "nested.txt"
     nested.write_bytes(b"old-nest\n")
     old_nested_sha = _hl.sha256(b"old-nest\n").hexdigest()
+    os.utime(nested, ns=(1_000_000_000, 1_000_000_000))
     old_nested_st = nested.lstat()
-    # Apply a same-size edit to nested.txt on disk!
-    nested.write_bytes(b"NEW-nest\n")
+    if nested_stat != "matching":
+        nested.write_bytes(b"NEW-nest\n")
+        os.utime(nested, ns=(old_nested_st.st_atime_ns, old_nested_st.st_mtime_ns))
+        assert nested.stat().st_ctime_ns != old_nested_st.st_ctime_ns
     new_top_sha = _hl.sha256(b"new-top!\n").hexdigest()
 
     prev_root_id = "1" * 64
     new_root_id = "2" * 64
     stale_sub_id = "3" * 64
 
+    visited = []
+
     class StaleSubtreeStore:
         def tree_nodes(self, tid):
+            visited.append(tid)
             if tid == prev_root_id:
                 return {
                     "top.txt": {"name": "top.txt", "type": "file", "size": 9, "content": ["4" * 64]},
@@ -394,17 +400,24 @@ def test_verify_captured_child_bytes_rejects_stale_nested_subtree(tmp_path):
             "sub": SnapshotEntry("sub", "dir", None, 0o755, None),
             "sub/nested.txt": SnapshotEntry(
                 "sub/nested.txt", "file", 9, 0o644, None,
-                inode=old_nested_st.st_ino,
-                mtime_ns=old_nested_st.st_mtime_ns,
-                ctime_ns=old_nested_st.st_ctime_ns - 1,  # stale ctime from before edit
+                inode=old_nested_st.st_ino if nested_stat != "missing" else None,
+                mtime_ns=old_nested_st.st_mtime_ns if nested_stat != "missing" else None,
+                ctime_ns=old_nested_st.st_ctime_ns if nested_stat != "missing" else None,
             ),
         }
-        with pytest.raises(ValueError, match="saved child bytes differ from approved inventory"):
+        def verify():
             _verify_captured_child_bytes(
                 StaleSubtreeStore(), prev_desc, new_desc, fd, recs,
                 {"content_sha256": "a" * 64}, tmp_path,
                 baseline_content="b" * 64, post_match=True, new_entries=stale_entries,
             )
+        if nested_stat == "matching":
+            verify()
+            assert visited == [new_root_id, prev_root_id]
+        else:
+            with pytest.raises(ValueError, match="saved child bytes differ from approved inventory"):
+                verify()
+            assert stale_sub_id in visited
     finally:
         os.close(fd)
 
@@ -544,6 +557,15 @@ def test_one_modified_child_updates_only_changed_child_without_restoring_sibling
     assert updated_head != r.initial_head
 
     probe = CounterProbe(monkeypatch)
+    verify_child = composition_updates._verify_captured_child_bytes
+    verified_stats = []
+
+    def verify_with_capture_stats(*args, **kwargs):
+        entry = kwargs["new_entries"]["file.txt"]
+        verified_stats.append((entry.inode, entry.mtime_ns, entry.ctime_ns))
+        return verify_child(*args, **kwargs)
+
+    monkeypatch.setattr(composition_updates, "_verify_captured_child_bytes", verify_with_capture_stats)
     args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "one-child-edit", r.authority, r.factory, r.private)
     writes_before = r.transport.writes
 
@@ -558,6 +580,8 @@ def test_one_modified_child_updates_only_changed_child_without_restoring_sibling
     probe.reset()
     applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
     assert applied["ok"] and applied["status"] == "saved" and applied["marker_verified"]
+    file_stat = (r.root / "a/file.txt").stat()
+    assert verified_stats == [(file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_ctime_ns)]
     assert applied["retained_missing_children"] == ["d"]
     # Zero child restores: only 1 tiny post-capture parent proof restore (~root + manifest, <= 4 KiB).
     assert probe.restore_calls == 1 and probe.restore_bytes <= 4096

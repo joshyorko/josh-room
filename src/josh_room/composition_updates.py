@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import inspect
 import json
 import os
 import stat
@@ -42,6 +43,7 @@ from .composition_lifecycle import (
     _record_stat,
     _records,
     _slot,
+    _store_entries,
     _verify_descriptor_contract,
 )
 from .composition_receipt import (
@@ -1002,9 +1004,16 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                 if value['parent_logical_jat_id'] != baseline or value['workspace']['parent_snapshot_id'] != record['workspace_snapshot_id']:
                     raise ValueError('child update lineage differs')
                 new_ws = value['workspace']
-                new_entries = _validate_snapshot_entries(
-                    store.entries(new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
-                )
+                # Subtree pruning needs the captured inode and nanosecond times.
+                # The persistent inventory only retains paths, types, sizes, modes and links.
+                fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
+                if fresh_stats:
+                    rows = store.entries(
+                        new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'], use_cached_inventory=False,
+                    )
+                else:
+                    rows = _store_entries(store, new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
+                new_entries = _validate_snapshot_entries(rows)
                 if '.josh-room.json' in new_entries or '.josh-room-split.json' in new_entries:
                     raise ValueError('saved child contains reserved metadata')
                 _baseline_policy(abs_workspace, expected_policy)
@@ -1034,7 +1043,8 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                 )
                 _verify_captured_child_bytes(
                     store, previous, descriptor, fd, records, plan, private,
-                    baseline_content=known_baseline, post_match=post_match, new_entries=new_entries,
+                    baseline_content=known_baseline, post_match=post_match,
+                    new_entries=new_entries if fresh_stats else None,
                 )
                 if _snapshot_inventory is not None:
                     _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(

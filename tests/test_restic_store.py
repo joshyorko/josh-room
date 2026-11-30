@@ -1171,6 +1171,34 @@ def test_authenticated_parent_inventory_hit_skips_snapshot_and_ls_subprocesses(t
         assert len(factory.calls) == before
 
 
+def test_fresh_entries_preserve_restic_stat_metadata_on_inventory_cache_hit(tmp_path):
+    module = api()
+    from josh_room.parent_inventory import write_inventory
+
+    snapshot_id, tree_id = "1" * 64, "2" * 64
+    paths = ["/synthetic/room"]
+    snapshot = {"id": snapshot_id, "tree": tree_id, "paths": paths, "time": "2026-10-02T00:00:00Z"}
+    listing = "\n".join(map(json.dumps, [
+        {**snapshot, "struct_type": "snapshot", "message_type": "snapshot"},
+        {"struct_type": "node", "message_type": "node", "path": "/file.txt", "type": "file",
+         "size": 7, "mode": 0o600, "inode": 12, "mtime": "1970-01-01T00:00:01.123456789Z",
+         "ctime": "1970-01-01T00:00:02.987654321Z"},
+    ])).encode()
+    store, factory = initialized_store(tmp_path, [
+        FakeProcess(json.dumps([snapshot]).encode()), FakeProcess(listing),
+    ])
+    write_inventory(store._cache_dir, store._repository, "a" * 64, snapshot_id, tree_id,
+                    [module.SnapshotEntry("file.txt", "file", 7, 0o600, None)])
+    with store:
+        [cached] = store.entries(snapshot_id, expected_tree_id=tree_id)
+        assert cached.inode is None
+        [fresh] = store.entries(snapshot_id, expected_tree_id=tree_id, use_cached_inventory=False)
+        assert (fresh.inode, fresh.mtime_ns, fresh.ctime_ns) == (12, 1_123_456_789, 2_987_654_321)
+        assert factory.calls[-1].args[1:] == ["ls", "--json", snapshot_id]
+        [still_cached] = store.entries(snapshot_id, expected_tree_id=tree_id)
+        assert still_cached.inode is None
+
+
 def test_snapshot_metadata_cache_is_cleared_at_context_boundary(tmp_path):
     snapshot_id = "1" * 64
     snapshot_json = json.dumps(
