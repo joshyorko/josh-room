@@ -6,6 +6,8 @@
 - Preserve approval checks and exact child pins during incremental Save. Fall back to full verification when capture evidence is missing or inconclusive.
 - Adopt RCC v18.20.0, JAT v0.1.24, and the guarded Rattler → pip controller environment. Rattler disables Conda link scripts. Preserve existing recovery points and support reading v18.19.12 RCC component receipts.
 
+- Known Windows limitation: native OCI registry Serve still fails on blob upload with the unchanged Hauler binary in the JAT v0.1.24 runtime ([Hauler #916](https://github.com/hauler-dev/hauler/issues/916)). Native Windows OCI pull is recorded as unqualified. Windows file-only Serve and portable recovery, and the Linux OCI round trip, remain required.
+
 ## [1.0.4]
 
 - Known Windows limitation: native OCI registry Serve with official JAT v0.1.22 / Hauler v2.2.0-dev.5 fails registry upload with HTTP 500 ([Hauler #916](https://github.com/hauler-dev/hauler/issues/916)). Native Windows OCI pulls are not qualified. File-only Serve, portable capture/restore and unaffected Windows checks remain required; Linux retains the full OCI smoke test. Only the exact official binary/runtime and diagnosed failure receive a recorded known-limitation result, never an OCI pass.

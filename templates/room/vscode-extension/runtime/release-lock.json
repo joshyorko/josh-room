@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "candidate_version": "1.0.4",
+  "candidate_version": "1.0.5",
   "optional_golden_host": {
     "repository": "https://github.com/joshyorko/room-of-requirement",
     "source_sha": "1dbf4739fc0a9577a874f91cd1a95556dd353de1",
@@ -15,113 +15,113 @@
   },
   "jat": {
     "repository": "https://github.com/joshyorko/josh-all-the-things",
-    "version": "git-1d757a5a",
-    "git_sha": "1d757a5ab75e82c4132e6356e382290c31af7ebd",
+    "version": "git-240d392c",
+    "git_sha": "240d392c674c17a15daf1347ae0f3195731aabc3",
     "environment_artifact": {
-      "release_tag": "v0.1.22-jat-runtime",
-      "archive_url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.22-jat-runtime/jat-runtime-linux-amd64.rcca",
-      "archive_sha256": "210e461bb066e15f74ef8c1e9ec768f45e7cbf90c72991a2075a1a23db356af9",
-      "archive_size": 163794144,
-      "rcc_artifact_digest": "sha256:dd1c4d718ff7128b1dbf651b47d95f63a51ff07458505794df4df9b0d9b7dbcc",
-      "rcc_specification_digest": "sha256:c9e87768171676ab897cd70e339727a98d717b26fc7aa31c0914b0a64517ecc9",
-      "rcc_version": "v18.19.12",
-      "rcc_source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2",
+      "release_tag": "v0.1.24-jat-runtime",
+      "archive_url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.24-jat-runtime/jat-runtime-linux-amd64.rcca",
+      "archive_sha256": "91a93c649a6662d33f643551722f656e7e9d775fa050965979b7d92ded6566bf",
+      "archive_size": 160308110,
+      "rcc_artifact_digest": "sha256:15ff20dcce1ac99dd97a273f3d5c6f260fa0084506ba9d78a6b42abfe3508361",
+      "rcc_specification_digest": "sha256:239538124361b66536f8de497c6a3b5afa997e6f51544c15f95f7589193f4bf8",
+      "rcc_version": "v18.20.0",
+      "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
       "platform": "linux_amd64"
     },
     "environment_artifacts": {
       "linux_amd64": {
-        "rcc_artifact_digest": "sha256:dd1c4d718ff7128b1dbf651b47d95f63a51ff07458505794df4df9b0d9b7dbcc",
-        "rcc_specification_digest": "sha256:c9e87768171676ab897cd70e339727a98d717b26fc7aa31c0914b0a64517ecc9",
-        "archive_sha256": "210e461bb066e15f74ef8c1e9ec768f45e7cbf90c72991a2075a1a23db356af9",
-        "archive_size": 163794144,
-        "rcc_version": "v18.19.12",
-        "rcc_source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2"
+        "rcc_artifact_digest": "sha256:15ff20dcce1ac99dd97a273f3d5c6f260fa0084506ba9d78a6b42abfe3508361",
+        "rcc_specification_digest": "sha256:239538124361b66536f8de497c6a3b5afa997e6f51544c15f95f7589193f4bf8",
+        "archive_sha256": "91a93c649a6662d33f643551722f656e7e9d775fa050965979b7d92ded6566bf",
+        "archive_size": 160308110,
+        "rcc_version": "v18.20.0",
+        "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31"
       },
       "windows_amd64": {
-        "rcc_artifact_digest": "sha256:9f09e2e2774d0b91473135af92ad7ec89f1f4244db8be271b0011764622e0bc9",
-        "rcc_specification_digest": "sha256:1a1c777a6b6ce6da997ca56676296c4727d61cb54415fdce3e8b2472169e805b",
-        "archive_sha256": "bb854ab0bb23795d3b887f9c48c9437d37c0cbb6b7f23f0793aacbc3938aa8f7",
-        "archive_size": 96793254,
-        "rcc_version": "v18.19.12",
-        "rcc_source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2"
+        "rcc_artifact_digest": "sha256:691426d9eea4a68a6c07d1f612012019010eb15277ca9e8bf93e9f762a26a146",
+        "rcc_specification_digest": "sha256:563a38ff5a0d586b486c9d2edb4b605f92aa1e46c8823c4c3662011d802713df",
+        "archive_sha256": "14bee5fbb6962f04950c471036da1d5957a0929fcd2ec47ba875e03a8cfcce8a",
+        "archive_size": 96890435,
+        "rcc_version": "v18.20.0",
+        "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31"
       }
     },
     "rcc": {
-      "version": "v18.19.12",
-      "source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2",
+      "version": "v18.20.0",
+      "source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
       "platforms": {
         "linux-x64": {
           "asset": "rcc-linux64",
-          "sha256": "0a13e78201a71c1bbc19a2ee8ccc86dd60a67ec4ffa8cd3a9a8f254d148849ee",
-          "size": 23310498,
-          "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-linux64"
+          "sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
+          "size": 54952098,
+          "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-linux64"
         },
         "win32-x64": {
           "asset": "rcc-windows64.exe",
-          "sha256": "8502b903fe5d462f1ba3ae9fc85a2774424c8b4137c5cb442a9ffb3b71440bfc",
-          "size": 20781568,
-          "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-windows64.exe"
+          "sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
+          "size": 50986496,
+          "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-windows64.exe"
         }
       }
     },
-    "release_tag": "v0.1.22-jat-runtime",
+    "release_tag": "v0.1.24-jat-runtime",
     "producer_workflow_run": {
-      "id": 45929438432,
-      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/45929438432"
+      "id": 46509701110,
+      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/46509701110"
     }
   },
   "controller": {
     "repository": "https://github.com/joshyorko/josh-room",
-    "release_tag": "rcc-v18.19.12-controller-8a373657bd3394b14d984d33bc7eda43a1c63513-6f3f38dc520c9e5a13d103507c2495fa3fa8926c5ee5023967f52d394420d74c",
-    "source_sha": "8a373657bd3394b14d984d33bc7eda43a1c63513",
-    "rcc_version": "v18.19.12",
-    "rcc_source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2",
+    "release_tag": "rcc-v18.20.0-controller-cce7e1ef235b16c5b02f73ae96fb23c74871fa01-106d95154f8f3e9c48a1c26b37a2ec603c18f79e9bd9b21f46e3f5fab138b2c2",
+    "source_sha": "cce7e1ef235b16c5b02f73ae96fb23c74871fa01",
+    "rcc_version": "v18.20.0",
+    "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
     "platforms": {
       "linux-x64": {
-        "artifact_digest": "sha256:d4e729213074ead6f5233bf8fd5d7dddf8e57decf76169f334845f814a26097a",
-        "specification_digest": "sha256:ffd3a2a51e60aada72137653ef204020ca8bd93cffe28d87ba9c5783a432b47d",
-        "archive_sha256": "e0b2b2282327114b452b97f053be0ebf2899d207053b94549a7c63062e2fd285",
-        "archive_size": 101061963,
-        "rcc_sha256": "0a13e78201a71c1bbc19a2ee8ccc86dd60a67ec4ffa8cd3a9a8f254d148849ee",
-        "input_digest": "sha256:eaa6d05c26aa92f47eab4dd1d617593d4084e8ccc0e2bff706486d05a95dced2",
-        "freeze_sha256": "f762f2f7005bee7b9c9d9bb1623e15835605cf797c18c793f06c94ed4ce87861",
-        "freeze_size": 678
+        "artifact_digest": "sha256:af05ca49a7e66e8607bdcfe46a623d2ee87db377f4474ac863f990afbb4ce5ee",
+        "specification_digest": "sha256:5381c4b2a1cf2ffaef3abb78c1f0609d37907a2f6093a4260ba8ab5c91736839",
+        "archive_sha256": "6ac4d6c1b5297bf268a52fe1426f262b8bc9ead96078b50b94074c8071d2b516",
+        "archive_size": 101270527,
+        "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
+        "input_digest": "sha256:81ca28820ad5eaa5298a41ed1ecaa208b2d770a77b5a40ac41f4937b96819900",
+        "freeze_sha256": "809d0a3a9691595f40439982029e5693391e966490ee6aafa0b99928e67358bd",
+        "freeze_size": 956
       },
       "win32-x64": {
-        "artifact_digest": "sha256:5a914a1f8cacac694d9961eaeb81beeb80d8e97437e1b3bb9fca618acd4be279",
-        "specification_digest": "sha256:71452c5deb23792e7d90a732b1fe15a66d7a04af2443709e00a6a8c592968c68",
-        "archive_sha256": "da0d3ef59f8a3b8b59080eff87891149706707666f977329c09efd7f36ba87ee",
-        "archive_size": 77983076,
-        "rcc_sha256": "8502b903fe5d462f1ba3ae9fc85a2774424c8b4137c5cb442a9ffb3b71440bfc",
-        "input_digest": "sha256:ad271d586de2126130c429db8f539eb5e343d8e1c1b388d59ff40584f906ef7c",
-        "freeze_sha256": "1edb55d3e3bc146a8bdc3df9549b6d460496c3941481e452c20637f94335a51a",
-        "freeze_size": 619
+        "artifact_digest": "sha256:7924b8a6d5d4c76d7253a61e04316ba45f1a719b1f646533f40b5b74de23ea68",
+        "specification_digest": "sha256:3cecb543ccf9d3ab8ea0c9a944084a2c7b1ff9d37e0f71981bb2d12d6e95802b",
+        "archive_sha256": "142fc13033a653aac503af59949951ea6ce9a8ba95734fa599d2904d6627c079",
+        "archive_size": 78188875,
+        "rcc_sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
+        "input_digest": "sha256:9db0bf42a1ab08d8da1bdc9b8e763c84a6d874159e060c6c2383a30a13590d86",
+        "freeze_sha256": "5829a327e8eed366b9c5242df624ba3ee5fa52b9f229cfed74bdbe9318a60304",
+        "freeze_size": 881
       }
     }
   },
   "rcc": {
     "repository": "https://github.com/joshyorko/rcc",
-    "version": "v18.19.12",
-    "source_sha": "22f64b93130ed54c2280f790d6ee5e178c0533f2",
+    "version": "v18.20.0",
+    "source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
     "managed_asset": "rcc-linux64",
-    "managed_asset_sha256": "0a13e78201a71c1bbc19a2ee8ccc86dd60a67ec4ffa8cd3a9a8f254d148849ee",
+    "managed_asset_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
     "platforms": {
       "linux-x64": {
         "asset": "rcc-linux64",
-        "sha256": "0a13e78201a71c1bbc19a2ee8ccc86dd60a67ec4ffa8cd3a9a8f254d148849ee",
-        "size": 23310498,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-linux64"
+        "sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
+        "size": 54952098,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-linux64"
       },
       "win32-x64": {
         "asset": "rcc-windows64.exe",
-        "sha256": "8502b903fe5d462f1ba3ae9fc85a2774424c8b4137c5cb442a9ffb3b71440bfc",
-        "size": 20781568,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-windows64.exe"
+        "sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
+        "size": 50986496,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-windows64.exe"
       }
     }
   },
   "template": {
     "oci": "ghcr.io/joshyorko/josh-room/templates/room",
-    "version": "0.1.27"
+    "version": "0.1.28"
   }
 }

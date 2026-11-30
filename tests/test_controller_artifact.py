@@ -142,7 +142,7 @@ def test_checked_in_controller_manifest_and_consumers_are_exact_and_in_parity():
     template = root / "templates/room/vscode-extension/runtime/controller-artifact-manifest.json"
     assert (root / "vscode-extension/runtime/controller-artifact-manifest.json").read_bytes() == template.read_bytes()
     version = value["rcc"]["version"]
-    assert version.startswith("v18.19.") and version.removeprefix("v18.19.").isdigit()
+    assert version == "v18.20.0"
     assert set(value["rcc"]["platforms"]) == {"linux-x64", "win32-x64"}
     expected_rcc_assets = {"linux-x64": "rcc-linux64", "win32-x64": "rcc-windows64.exe"}
     for platform, asset in expected_rcc_assets.items():

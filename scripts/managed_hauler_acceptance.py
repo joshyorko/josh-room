@@ -102,17 +102,30 @@ def diagnostic(path, root):
 
 
 # Owner-authorized release limitation, not a successful native OCI pull.
-WINDOWS_JAT_ARTIFACT = "sha256:9f09e2e2774d0b91473135af92ad7ec89f1f4244db8be271b0011764622e0bc9"
+WINDOWS_AFFECTED_JAT = {
+    "v0.1.22-jat-runtime": (
+        "1d757a5ab75e82c4132e6356e382290c31af7ebd",
+        "sha256:9f09e2e2774d0b91473135af92ad7ec89f1f4244db8be271b0011764622e0bc9",
+    ),
+    "v0.1.24-jat-runtime": (
+        "240d392c674c17a15daf1347ae0f3195731aabc3",
+        "sha256:691426d9eea4a68a6c07d1f612012019010eb15277ca9e8bf93e9f762a26a146",
+    ),
+}
 WINDOWS_HAULER_SHA256 = "c813a4917f20ce96a75ba661ef44144aa917f5582ff23ef72253a65681b583a1"
+
+
+def affected_windows_runtime(env):
+    return WINDOWS_AFFECTED_JAT.get(env.get("JOSH_ROOM_JAT_RELEASE_TAG")) == (
+        env.get("JOSH_ROOM_JAT_SOURCE_SHA"), env.get("JOSH_ROOM_JAT_ARTIFACT"),
+    )
 
 
 def known_windows_registry_failure(platform, env, exit_code, result, hauler_sha256):
     details = result.get("diagnostics", "")
     return (
         platform == "nt" and exit_code == 2
-        and env.get("JOSH_ROOM_JAT_RELEASE_TAG") == "v0.1.22-jat-runtime"
-        and env.get("JOSH_ROOM_JAT_SOURCE_SHA") == "1d757a5ab75e82c4132e6356e382290c31af7ebd"
-        and env.get("JOSH_ROOM_JAT_ARTIFACT") == WINDOWS_JAT_ARTIFACT
+        and affected_windows_runtime(env)
         and hauler_sha256 == WINDOWS_HAULER_SHA256
         and result.get("operation") == "serve" and result.get("success") is False
         and result.get("exit_status") == 1 and result.get("error") == "jat serve failed with exit 1"
@@ -187,7 +200,7 @@ def verify(root):
                 result = serve_result(serve_log)
                 # Verify the actual binary within the already digest-bound JAT artifact.
                 hauler_sha256 = ""
-                if os.name == "nt" and env.get("JOSH_ROOM_JAT_ARTIFACT") == WINDOWS_JAT_ARTIFACT:
+                if os.name == "nt" and affected_windows_runtime(env):
                     identity = subprocess.run(
                         [*command("hauler-identity", jat=True), "python", "-c",
                          ("import hashlib, pathlib, shutil; "
@@ -198,7 +211,9 @@ def verify(root):
                 if known_windows_registry_failure(os.name, env, failure, result, hauler_sha256):
                     return {"status": "known-limitation", "issue": "hauler-dev/hauler#916",
                             "native_windows_oci_pull": "not-passed", "exit_status": failure,
-                            "jat_artifact": WINDOWS_JAT_ARTIFACT, "hauler_sha256": hauler_sha256,
+                            "jat_artifact": env["JOSH_ROOM_JAT_ARTIFACT"], "hauler_sha256": hauler_sha256,
+                            "jat_release_tag": env["JOSH_ROOM_JAT_RELEASE_TAG"],
+                            "jat_source_sha": env["JOSH_ROOM_JAT_SOURCE_SHA"],
                             "diagnostic": diagnostic(serve_log, root)}
                 raise RuntimeError(f"Hauler Serve readiness not recorded; exit={failure}, "
                                    f"diagnostic={diagnostic(serve_log, root) or '(no output)'}")

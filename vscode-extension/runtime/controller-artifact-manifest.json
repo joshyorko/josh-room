@@ -1,19 +1,19 @@
 {
   "schema_version": 1,
   "rcc": {
-    "version": "v18.19.12",
+    "version": "v18.20.0",
     "platforms": {
       "linux-x64": {
         "asset": "rcc-linux64",
-        "sha256": "0a13e78201a71c1bbc19a2ee8ccc86dd60a67ec4ffa8cd3a9a8f254d148849ee",
-        "size": 23310498,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-linux64"
+        "sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
+        "size": 54952098,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-linux64"
       },
       "win32-x64": {
         "asset": "rcc-windows64.exe",
-        "sha256": "8502b903fe5d462f1ba3ae9fc85a2774424c8b4137c5cb442a9ffb3b71440bfc",
-        "size": 20781568,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.19.12/rcc-windows64.exe"
+        "sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
+        "size": 50986496,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-windows64.exe"
       }
     }
   },

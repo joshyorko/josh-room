@@ -3,7 +3,6 @@ import pytest
 
 from scripts.managed_hauler_acceptance import (
     WINDOWS_HAULER_SHA256,
-    WINDOWS_JAT_ARTIFACT,
     known_windows_registry_failure,
     serve_result,
 )
@@ -15,7 +14,7 @@ def affected_case():
         "env": {
             "JOSH_ROOM_JAT_RELEASE_TAG": "v0.1.22-jat-runtime",
             "JOSH_ROOM_JAT_SOURCE_SHA": "1d757a5ab75e82c4132e6356e382290c31af7ebd",
-            "JOSH_ROOM_JAT_ARTIFACT": WINDOWS_JAT_ARTIFACT,
+            "JOSH_ROOM_JAT_ARTIFACT": "sha256:9f09e2e2774d0b91473135af92ad7ec89f1f4244db8be271b0011764622e0bc9",
         },
         "exit_code": 2,
         "hauler_sha256": WINDOWS_HAULER_SHA256,
@@ -32,6 +31,19 @@ def affected_case():
 
 def test_exact_official_windows_registry_failure_is_a_known_limitation():
     assert known_windows_registry_failure(**affected_case())
+
+
+def test_successor_receipt_matches_only_the_verified_runtime_tuple():
+    case = affected_case()
+    legacy_env = case["env"].copy()
+    case["env"] = {
+        "JOSH_ROOM_JAT_RELEASE_TAG": "v0.1.24-jat-runtime",
+        "JOSH_ROOM_JAT_SOURCE_SHA": "240d392c674c17a15daf1347ae0f3195731aabc3",
+        "JOSH_ROOM_JAT_ARTIFACT": "sha256:691426d9eea4a68a6c07d1f612012019010eb15277ca9e8bf93e9f762a26a146",
+    }
+    assert known_windows_registry_failure(**case)
+    for key, value in legacy_env.items():
+        assert not known_windows_registry_failure(**{**case, "env": {**case["env"], key: value}})
 
 
 @pytest.mark.parametrize("reference", [
