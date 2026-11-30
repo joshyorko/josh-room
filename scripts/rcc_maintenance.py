@@ -16,6 +16,8 @@ OWNER = "joshyorko"
 REPO = "rcc"
 API_ROOT = f"https://api.github.com/repos/{OWNER}/{REPO}"
 RELEASE_LINE = re.compile(r"^v18\.19\.(\d+)$")
+RATTLER_TAG = "v18.20.0"
+RATTLER_SOURCE_SHA = "734a6ed24b603ab1c32ee9246e17f04686216f31"
 SHA256 = re.compile(r"^sha256:([0-9a-f]{64})$")
 PLATFORMS = {
     "linux-x64": {"asset": "rcc-linux64", "index_field": "linux"},
@@ -44,12 +46,16 @@ def _request_json(url: str) -> Any:
         return json.load(response)
 
 
-def _release_candidates(releases: list[dict]) -> list[tuple[int, dict]]:
+def _release_candidates(releases: list[dict]) -> list[tuple[tuple[int, int], dict]]:
     candidates = []
     for release in releases:
-        match = RELEASE_LINE.fullmatch(str(release.get("tag_name", "")))
-        if match and not release.get("draft") and not release.get("prerelease"):
-            candidates.append((int(match.group(1)), release))
+        tag = str(release.get("tag_name", ""))
+        if release.get("draft") or release.get("prerelease"):
+            continue
+        if tag == RATTLER_TAG:
+            candidates.append(((20, 0), release))
+        elif match := RELEASE_LINE.fullmatch(tag):
+            candidates.append(((19, int(match.group(1))), release))
     return candidates
 
 
@@ -57,7 +63,7 @@ def fetch_release() -> dict:
     releases = _request_json(f"{API_ROOT}/releases?per_page=100")
     candidates = _release_candidates(releases)
     if not candidates:
-        raise RuntimeError("no eligible stable joshyorko/rcc v18.19.x release found")
+        raise RuntimeError("no allowlisted stable joshyorko/rcc release found")
     return max(candidates, key=lambda item: item[0])[1]
 
 
@@ -118,9 +124,11 @@ def _verify_asset(asset: dict, *, tag: str, name: str, keep_bytes: bool = False)
 
 def verify_release(release: dict) -> dict:
     tag = str(release.get("tag_name", ""))
-    if not RELEASE_LINE.fullmatch(tag) or release.get("draft") or release.get("prerelease"):
-        raise ValueError("RCC release is outside the stable v18.19.x allowlist")
+    if not _release_candidates([release]):
+        raise ValueError("RCC release is outside the stable allowlist")
     commit = resolve_tag_commit(tag)
+    if tag == RATTLER_TAG and commit != RATTLER_SOURCE_SHA:
+        raise ValueError("RCC v18.20.0 tag does not match its pinned source")
     assets = {asset.get("name"): asset for asset in release.get("assets", [])}
     index_asset = assets.get("index.json")
     if not index_asset:

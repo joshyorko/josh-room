@@ -1,12 +1,17 @@
-channels:
-  - conda-forge
-
-dependencies:
-  - python=3.13.11
-  - age=1.3.1
-  - pip
-  - pip:
-      - boto3==1.43.82
-      - robocorp-log==3.1.3
-      - robocorp-truststore==0.9.1
-      - zstandard==0.25.0
+dependencies: rcc-provider-plan-v1
+rcc:
+  schema-version: 1
+  layers:
+    - provider: rattler
+      channels:
+        - conda-forge
+      packages:
+        - python=3.13.11
+        - age=1.3.1
+        - pip
+    - provider: pip
+      packages:
+        - boto3==1.43.82
+        - robocorp-log==3.1.3
+        - robocorp-truststore==0.9.1
+        - zstandard==0.25.0

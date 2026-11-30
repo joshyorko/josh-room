@@ -363,6 +363,11 @@ def build(*, manifest_path: Path, rcc: Path, platform: str, rcc_checksum: str | 
             if not fresh_freeze.is_file():
                 raise RuntimeError(f"fresh RCC solve did not generate {freeze_name}")
             freeze_bytes = fresh_freeze.read_bytes()
+            guard = rb"(?m)^dependencies:[ \t]+rcc-provider-plan-v1[ \t]*\r?$"
+            if re.search(guard, (robot.parent / "conda.yaml").read_bytes()):
+                providers = re.findall(rb"(?m)^[ \t]+(?:-[ \t]+)?provider:[ \t]+([a-z-]+)[ \t]*\r?$", freeze_bytes)
+                if not re.search(guard, freeze_bytes) or providers != [b"rattler", b"pip"]:
+                    raise RuntimeError("fresh controller freeze did not preserve the Rattler and pip provider plan")
             (robot.parent / freeze_name).write_bytes(freeze_bytes)
             robot_text = robot.read_text(encoding="utf-8")
             robot.write_text(robot_text.replace("environmentConfigs:\n  - conda.yaml\n", f"environmentConfigs:\n  - {freeze_name}\n  - conda.yaml\n", 1), encoding="utf-8")
