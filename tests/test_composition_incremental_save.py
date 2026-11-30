@@ -333,7 +333,8 @@ def test_one_modified_child_updates_only_changed_child_without_restoring_sibling
     applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
     assert applied["ok"] and applied["status"] == "saved" and applied["marker_verified"]
     assert applied["retained_missing_children"] == ["d"]
-    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    # Zero child restores: only 1 tiny post-capture parent proof restore (~root + manifest, <= 4 KiB).
+    assert probe.restore_calls == 1 and probe.restore_bytes <= 4096
     # Only the tiny parent root (notes.txt) is staged for manifest replacement; zero child files staged!
     assert probe.staging_bytes_copied <= 128
     assert probe.backup_calls == 2  # 1 child backup + 1 parent backup
@@ -378,7 +379,7 @@ def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_
     probe.reset()
     applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
     assert applied["status"] == "saved" and applied["marker_verified"]
-    assert probe.restore_calls == 0
+    assert probe.restore_calls == 1 and probe.restore_bytes <= 4096  # parent proof only; zero child restores
     assert probe.backup_calls == 1  # parent only!
     for name in ("a", "b", "c"):
         assert context_status(r.root / name)["snapshot_id"] == r.children[name]["snapshot_id"]
@@ -412,40 +413,402 @@ def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_
 
 @pytest.mark.integration
 def test_legacy_unreceipted_workspace_fallback_then_fast_path_and_old_point_readable(multi_child_runtime, monkeypatch):
+    """Concern (1): legacy un-receipted workspaces have zero plan side effects, bootstrap receipts on apply (both no-op and 1-child edit), and converge to zero-restore fast paths for ALL hydrated children + parent."""
     r = multi_child_runtime
-    # Simulate a legacy pre-PR hydrated workspace with zero private verification receipts.
+    # Scenario A: All unchanged legacy hydrated children with valid old markers, no receipts, no child_updates.
     for receipt_file in list(r.receipt_dir.glob("*.json")):
         receipt_file.unlink()
+    assert list(r.receipt_dir.glob("*.json")) == []
     probe = CounterProbe(monkeypatch)
-    legacy_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "legacy-fallback", r.authority, r.factory, r.private)
-    # First unchanged inspection must fall back cleanly to verified baseline restore.
+    writes_before = r.transport.writes
+    legacy_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "legacy-noop", r.authority, r.factory, r.private)
+    # Plan must fall back cleanly to prove unchanged AND write zero receipts (no side effects during plan).
     plan = save_catalog_workspace(*legacy_args)
     assert plan["ok"] and not plan["changed"]
     assert probe.restore_calls >= 1
+    assert list(r.receipt_dir.glob("*.json")) == []
+    assert r.transport.writes == writes_before
 
-    # Edit child c and save through the normal incremental write path, which records fresh private receipts.
+    # Apply the no-op Catalog Save: bootstraps missing private receipts for parent + all hydrated siblings
+    # without redundant full proof restores or remote writes.
+    probe.reset()
+    applied = save_catalog_workspace(*legacy_args, approval=plan["approval_sha256"])
+    assert applied["ok"] and applied["status"] == "unchanged"
+    assert applied["snapshot_id"] == r.baseline
+    assert r.transport.writes == writes_before
+    # Preflight already proved unchanged -> apply runs one proof pass during re-plan, then bootstraps without extra proofs.
+    assert len(list(r.receipt_dir.glob("*.json"))) == 4  # parent + a + b + c
+
+    # Next Catalog Save (new operation_id, plan + apply) must now have ZERO restores, copies, backups, or writes!
+    probe.reset()
+    next_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "legacy-noop-2", r.authority, r.factory, r.private)
+    next_plan = save_catalog_workspace(*next_args)
+    assert next_plan["ok"] and not next_plan["changed"]
+    next_applied = save_catalog_workspace(*next_args, approval=next_plan["approval_sha256"])
+    assert next_applied["ok"] and next_applied["status"] == "unchanged"
+    assert next_applied["snapshot_id"] == r.baseline
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
+    for name in ("a", "b", "c"):
+        assert context_status(r.root / name)["snapshot_id"] == r.children[name]["snapshot_id"]
+
+    # Scenario B: Legacy upgrade with 1 edited child + unchanged siblings (all receipts removed).
+    for receipt_file in list(r.receipt_dir.glob("*.json")):
+        receipt_file.unlink()
     (r.root / "c/file.txt").write_text("post-legacy edit\n")
     edit_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "post-legacy-edit", r.authority, r.factory, r.private)
     e_plan = save_catalog_workspace(*edit_args)
     assert e_plan["changed"] and e_plan["children_to_update"] == ["c"]
+    assert list(r.receipt_dir.glob("*.json")) == []  # still zero side effects during plan!
     e_saved = save_catalog_workspace(*edit_args, approval=e_plan["approval_sha256"])
     assert e_saved["status"] == "saved" and e_saved["marker_verified"]
+    assert len(list(r.receipt_dir.glob("*.json"))) == 4  # parent + edited c + unchanged siblings a, b!
 
-    # Subsequent unchanged Save for child c and parent now takes the zero-restore fast path!
-    # (Re-hydrate siblings or verify child c directly after its receipt was written.)
+    # Second no-op Catalog Save across ALL children + parent now takes the zero-restore fast path!
     probe.reset()
-    c_new_pin = context_status(r.root / "c")["snapshot_id"]
-    c_fast = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], c_new_pin, "post-legacy-fast", r.authority, r.factory, r.private)
-    c_plan = save_child(*c_fast)
-    assert c_plan["ok"] and not c_plan["changed"]
-    assert save_child(*c_fast, approval=c_plan["approval_sha256"])["status"] == "unchanged"
-    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 0
+    writes_after_edit = r.transport.writes
+    fast_args = (r.root, r.dimension, NAMESPACE, "parent", e_saved["snapshot_id"], "post-legacy-fast-all", r.authority, r.factory, r.private)
+    f_plan = save_catalog_workspace(*fast_args)
+    assert f_plan["ok"] and not f_plan["changed"]
+    f_applied = save_catalog_workspace(*fast_args, approval=f_plan["approval_sha256"])
+    assert f_applied["ok"] and f_applied["status"] == "unchanged"
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_after_edit
 
     # Original pre-legacy recovery point remains cold-restorable and intact.
     cold_old = r.tmp / "verify-legacy-old"
     hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold_old, r.authority, r.factory, r.private)
     hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold_old, r.authority, r.factory, r.private, child_path="c")
     assert (cold_old / "c/file.txt").read_bytes() == b"child c original payload\n" * 64
+
+
+@pytest.mark.integration
+def test_hydrate_receipt_race_same_size_mutation_detected(multi_child_runtime, monkeypatch):
+    """Concern (2): same-size mutation injected after _restore returns and before _record_restored_receipt runs must NEVER be minted as clean."""
+    r = multi_child_runtime
+    cold = r.tmp / "hydrate-race"
+    orig_record = composition_lifecycle._record_restored_receipt
+
+    def mutate_then_record(authority, destination, **kwargs):
+        dest = Path(destination)
+        target = dest / ("notes.txt" if kwargs.get("kind") == "parent" else "file.txt")
+        original = target.read_bytes()
+        mutated = (b"Z" if original[:1] != b"Z" else b"Y") + original[1:]
+        assert len(mutated) == len(original)
+        target.write_bytes(mutated)
+        return orig_record(authority, destination, **kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_lifecycle, "_record_restored_receipt", mutate_then_record)
+        hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold, r.authority, r.factory, r.private)
+        child_a = hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold, r.authority, r.factory, r.private, child_path="a")
+
+    # Next Save must detect BOTH the mutated child and the mutated parent root!
+    c_plan = save_child(cold / "a", r.dimension, NAMESPACE, child_a["room_id"], child_a["snapshot_id"], "race-child-check", r.authority, r.factory, r.private)
+    assert c_plan["changed"] is True
+    cat_plan = save_catalog_workspace(cold, r.dimension, NAMESPACE, "parent", r.baseline, "race-cat-check", r.authority, r.factory, r.private)
+    assert cat_plan["changed"] is True and cat_plan["children_to_update"] == ["a"]
+
+
+@pytest.mark.integration
+def test_parent_publication_races_block_unapproved_payload_and_falsely_clean_receipt(multi_child_runtime, monkeypatch):
+    """Concern (3): root same-size edits between validation/staging, between stage/commit, and during bind must never publish unapproved payloads or mint falsely clean receipts."""
+    r = multi_child_runtime
+    from josh_room.composition_lifecycle import CompositionAdmissionError
+
+    def same_size_mutate(path: Path, byte: bytes):
+        raw = path.read_bytes()
+        mutated = byte + raw[1:]
+        assert len(mutated) == len(raw) and mutated != raw
+        path.write_bytes(mutated)
+        return mutated
+
+    # Race 3A: Same-size root edit between approval validation and _parent_save_view staging.
+    # Trigger parent publication by editing child a; keep root unchanged at plan time (receipt fast path!).
+    (r.root / "a/file.txt").write_text("child edit for race 3A\n")
+    args_3a = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "race-3a", r.authority, r.factory, r.private)
+    plan_3a = save_catalog_workspace(*args_3a)
+    assert plan_3a["changed"] and plan_3a["children_to_update"] == ["a"]
+    orig_parent_view = composition_updates._parent_save_view
+    orig_notes = (r.root / "notes.txt").read_bytes()
+
+    def mutate_before_stage(ws, *a, **kw):
+        same_size_mutate(Path(ws) / "notes.txt", b"Q")
+        return orig_parent_view(ws, *a, **kw)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_parent_save_view", mutate_before_stage)
+        with pytest.raises(CompositionAdmissionError):
+            save_catalog_workspace(*args_3a, approval=plan_3a["approval_sha256"])
+    # Parent must NOT have been reserved or committed with unapproved bytes!
+    env_3a, _ = r.authority.read()
+    assert "race-3a" not in env_3a["state"]["operations"]
+    # Restore original notes & finish cleanly on a fresh workspace for 3B and 3C.
+    (r.root / "notes.txt").write_bytes(orig_notes)
+    finished_3a = save_catalog_workspace(*args_3a, approval=plan_3a["approval_sha256"])
+    assert finished_3a["ok"] and finished_3a["marker_verified"]
+    base_3b = finished_3a["snapshot_id"]
+
+    # Race 3B: Same-size root edit between staging and remote parent commit (via before_publish).
+    (r.root / "b/file.txt").write_text("child edit for race 3B\n")
+    args_3b = (r.root, r.dimension, NAMESPACE, "parent", base_3b, "race-3b", r.authority, r.factory, r.private)
+    plan_3b = save_catalog_workspace(*args_3b)
+    orig_commit = composition_updates._commit
+    mutated_3b = {"done": False}
+
+    def mutate_before_parent_commit(authority, envelope, etag, state):
+        op = state.to_dict()["operations"].get("race-3b")
+        if op and op.get("phase") == "committed" and not mutated_3b["done"]:
+            mutated_3b["done"] = True
+            same_size_mutate(r.root / "notes.txt", b"W")
+        return orig_commit(authority, envelope, etag, state)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_commit", mutate_before_parent_commit)
+        with pytest.raises(CompositionAdmissionError) as err:
+            save_catalog_workspace(*args_3b, approval=plan_3b["approval_sha256"])
+        assert err.value.result["status"] == "saved-local-binding-unverified"
+    assert mutated_3b["done"]
+    # Verify committed parent contains ONLY the approved pre-edit bytes (never unapproved W...)!
+    cold_3b = r.tmp / "verify-race-3b"
+    hydrate_composition(r.dimension, NAMESPACE, "parent", plan_3b["snapshot_id"], cold_3b, r.authority, r.factory, r.private)
+    assert (cold_3b / "notes.txt").read_bytes() == orig_notes
+    # Local edit W... is preserved on disk and NO falsely clean receipt was minted for it.
+    assert (r.root / "notes.txt").read_bytes().startswith(b"W")
+    assert composition_updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+
+    # Race 3C: Same-size root edit injected inside _bind_parent_save right during marker write!
+    cold_3c = r.tmp / "race-3c-ws"
+    hydrate_composition(r.dimension, NAMESPACE, "parent", plan_3b["snapshot_id"], cold_3c, r.authority, r.factory, r.private)
+    hydrate_composition(r.dimension, NAMESPACE, "parent", plan_3b["snapshot_id"], cold_3c, r.authority, r.factory, r.private, child_path="c")
+    (cold_3c / "notes.txt").write_text("approved edit 3c\n")
+    args_3c = (cold_3c, r.dimension, NAMESPACE, "parent", plan_3b["snapshot_id"], "race-3c", r.authority, r.factory, r.private)
+    plan_3c = save_catalog_workspace(*args_3c)
+    orig_write_marker = composition_updates.write_stat_workspace_marker
+    mutated_3c = {"done": False}
+
+    def mutate_during_marker(*m_args, **m_kwargs):
+        result = orig_write_marker(*m_args, **m_kwargs)
+        if m_kwargs.get("project_id") == "parent" and not mutated_3c["done"]:
+            mutated_3c["done"] = True
+            same_size_mutate(cold_3c / "notes.txt", b"K")
+        return result
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "write_stat_workspace_marker", mutate_during_marker)
+        with pytest.raises(CompositionAdmissionError) as err:
+            save_catalog_workspace(*args_3c, approval=plan_3c["approval_sha256"])
+        assert err.value.result["status"] == "saved-local-binding-unverified"
+    assert mutated_3c["done"]
+    # Even though marker was written before mutation, no falsely clean receipt was minted -> next Save detects K...!
+    next_3c = save_catalog_workspace(cold_3c, r.dimension, NAMESPACE, "parent", plan_3c["snapshot_id"], "race-3c-after", r.authority, r.factory, r.private)
+    assert next_3c["changed"] is True
+
+
+@pytest.mark.integration
+def test_crash_retry_original_ticket_unchanged_root_edited_child_all_parent_phases(multi_child_runtime, monkeypatch):
+    """Verify original-ticket crash recovery after every parent phase (reserved, children-recorded, parent-prepared, put_descriptor, committed-before-bind) on freshly hydrated unchanged root + edited child, even when receipts & cache are wiped before retry."""
+    r = multi_child_runtime
+
+    class ProcessLoss(BaseException):
+        pass
+
+    phases = ("reserved", "children-recorded", "parent-prepared", "after-put-descriptor", "after-remote-commit")
+    current_base = r.baseline
+    for idx, phase in enumerate(phases):
+        ws = r.tmp / f"crash-{idx}"
+        hydrate_composition(r.dimension, NAMESPACE, "parent", current_base, ws, r.authority, r.factory, r.private)
+        for child_name in ("a", "b"):
+            hydrate_composition(r.dimension, NAMESPACE, "parent", current_base, ws, r.authority, r.factory, r.private, child_path=child_name)
+        # Keep parent root UNCHANGED (freshly hydrated with receipt!) and edit child 'a'.
+        expected_a = f"crash recovery payload phase {phase}\n"
+        (ws / "a/file.txt").write_text(expected_a)
+        op_id = f"crash-op-{idx}"
+        args = (ws, r.dimension, NAMESPACE, "parent", current_base, op_id, r.authority, r.factory, r.private)
+
+        # Verify approval identity is 100% invariant to receipts and Restic cache!
+        plan_warm = save_catalog_workspace(*args)
+        assert plan_warm["changed"] and plan_warm["children_to_update"] == ["a"]
+        if idx == 0:
+            for rf in list(r.receipt_dir.glob("*.json")):
+                rf.unlink()
+            shutil.rmtree(r.cache_dir)
+            r.cache_dir.mkdir(mode=0o700)
+            plan_cold = save_catalog_workspace(*args)
+            assert plan_cold["approval_sha256"] == plan_warm["approval_sha256"]
+
+        approval = plan_warm["approval_sha256"]
+        orig_commit = composition_updates._commit
+        orig_put_desc = r.authority.put_descriptor
+        orig_bind_parent = composition_updates._bind_parent_save
+        tripped = {"done": False}
+
+        with monkeypatch.context() as mp:
+            if phase in ("reserved", "children-recorded", "parent-prepared"):
+                def crash_after_commit(
+                    authority, envelope, etag, state,
+                    _target=phase, _orig=orig_commit, _op=op_id, _trip=tripped,
+                ):
+                    res = _orig(authority, envelope, etag, state)
+                    op = state.to_dict()["operations"].get(_op)
+                    if op and op.get("phase") == _target and not _trip["done"]:
+                        _trip["done"] = True
+                        raise ProcessLoss(f"crash after {_target}")
+                    return res
+                mp.setattr(composition_updates, "_commit", crash_after_commit)
+            elif phase == "after-put-descriptor":
+                def crash_after_put(descriptor, *p_args, _orig=orig_put_desc, _trip=tripped, **p_kwargs):
+                    ref = _orig(descriptor, *p_args, **p_kwargs)
+                    if descriptor.to_dict().get("room_id") == "parent" and not _trip["done"]:
+                        _trip["done"] = True
+                        raise ProcessLoss("crash after parent put_descriptor")
+                    return ref
+                mp.setattr(r.authority, "put_descriptor", crash_after_put)
+            elif phase == "after-remote-commit":
+                def crash_before_bind(*b_args, _orig=orig_bind_parent, _trip=tripped, **b_kwargs):
+                    if not _trip["done"]:
+                        _trip["done"] = True
+                        raise ProcessLoss("crash after remote parent commit before local bind")
+                    return _orig(*b_args, **b_kwargs)
+                mp.setattr(composition_updates, "_bind_parent_save", crash_before_bind)
+
+            with pytest.raises(ProcessLoss):
+                save_catalog_workspace(*args, approval=approval)
+        assert tripped["done"]
+
+        # Wipe private receipts AND Restic cache before retrying with the EXACT original ticket!
+        for rf in list(r.receipt_dir.glob("*.json")):
+            rf.unlink()
+        shutil.rmtree(r.cache_dir)
+        r.cache_dir.mkdir(mode=0o700)
+
+        recovered = save_catalog_workspace(*args, approval=approval)
+        assert recovered["ok"] and recovered["marker_verified"]
+        assert recovered["snapshot_id"] == plan_warm["snapshot_id"]
+        assert composition_updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+
+        # Cold restore proves exact output bytes!
+        verify_dir = r.tmp / f"verify-crash-{idx}"
+        hydrate_composition(r.dimension, NAMESPACE, "parent", recovered["snapshot_id"], verify_dir, r.authority, r.factory, r.private)
+        hydrate_composition(r.dimension, NAMESPACE, "parent", recovered["snapshot_id"], verify_dir, r.authority, r.factory, r.private, child_path="a")
+        assert (verify_dir / "notes.txt").read_text() == "parent root note\n"
+        assert (verify_dir / "a/file.txt").read_text() == expected_a
+        current_base = recovered["snapshot_id"]
+
+
+@pytest.mark.integration
+def test_missing_pack_and_corrupt_parent_capture_fail_closed(multi_child_runtime, monkeypatch):
+    """Concern (4): explicit Refresh Catalog Child Pins fails closed on real missing/corrupt data packs even with valid snapshot/tree/warm cache; parent post-capture proof rejects wrong same-size captured bytes."""
+    r = multi_child_runtime
+    # 1. Create a second child 'a' version first (before corrupting/aborting parent ops).
+    (r.root / "a/file.txt").write_text("child a second version for pack test\n")
+    c_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "pack-child-v2", r.authority, r.factory, r.private)
+    c_plan = save_child(*c_args)
+    c_saved = save_child(*c_args, approval=c_plan["approval_sha256"])
+    assert c_saved["status"] == "saved"
+
+    # 2. Inject wrong same-size captured bytes in parent post-capture proof -> must fail closed BEFORE publication!
+    (r.root / "notes.txt").write_text("parent edit check\n")
+    p_args = (r.dimension, NAMESPACE, "parent", r.baseline, "corrupt-parent-bytes", {}, r.authority, r.factory, r.private)
+    p_plan = composition_updates.refresh_parent(*p_args, workspace=r.root, save_root=True)
+    orig_proof = composition_updates._proof
+
+    def corrupt_parent_proof(store, descriptor, private):
+        verified = orig_proof(store, descriptor, private)
+        if descriptor.to_dict().get("room_id") == "parent":
+            notes = verified / "notes.txt"
+            raw = notes.read_bytes()
+            notes.write_bytes(b"X" + raw[1:])
+        return verified
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_proof", corrupt_parent_proof)
+        with pytest.raises(ValueError, match="refreshed parent bytes differ"):
+            composition_updates.refresh_parent(
+                *p_args, approval=p_plan["approval_sha256"], workspace=r.root, save_root=True
+            )
+    env_bad, _ = r.authority.read()
+    assert env_bad["state"]["operations"]["corrupt-parent-bytes"]["phase"] != "committed"
+
+    # 3. Real missing/corrupt data pack with valid snapshot/tree/warm cache:
+    # Warm cache already holds snapshots/trees; now delete all data packs in comp-repo/data!
+    repo_data = r.tmp / "comp-repo" / "data"
+    pack_files = [p for p in repo_data.rglob("*") if p.is_file()]
+    assert pack_files
+    for pk in pack_files:
+        pk.unlink()
+    # Explicit Refresh Catalog Child Pins (save_root=False) MUST fail closed on missing data packs!
+    from josh_room.restic_store import ResticStoreError
+    from josh_room.room_store_operations import RoomStoreOperationsError
+
+    with pytest.raises((ResticStoreError, RoomStoreOperationsError, ValueError)):
+        composition_updates.refresh_parent(
+            r.dimension, NAMESPACE, "parent", r.baseline, "explicit-pin-refresh-corrupt",
+            {"a": c_saved["snapshot_id"]}, r.authority, r.factory, r.private,
+        )
+    # Cold hydrate also fails closed on missing data packs.
+    with pytest.raises((ResticStoreError, RoomStoreOperationsError, ValueError)):
+        hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, r.tmp / "corrupt-hydrate", r.authority, r.factory, r.private)
+
+
+@pytest.mark.integration
+def test_special_posix_mode_bits_unchanged_edit_and_fallback(multi_child_runtime, monkeypatch):
+    """Concern (5): setgid/sticky special POSIX mode bits work natively on unchanged + modified child Save, mode changes are detected, and unsupported mode encodings fall back safely to _proof."""
+    r = multi_child_runtime
+    # Create a fresh child setup with special POSIX mode bits (0o2755 setgid dir, 0o1755 sticky dir, 0o2755 file).
+    sgid_dir = r.root / "c" / "shared"
+    sgid_dir.mkdir()
+    os.chmod(sgid_dir, 0o2755)
+    sticky_dir = r.root / "c" / "scratch"
+    sticky_dir.mkdir()
+    os.chmod(sticky_dir, 0o1755)
+    special_file = sgid_dir / "tool.sh"
+    special_file.write_text("#!/bin/sh\necho special\n")
+    os.chmod(special_file, 0o2755)
+
+    # 1. Save changed child containing special POSIX mode bits -> must succeed cleanly (never fail post-capture!).
+    c_args = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], r.children["c"]["snapshot_id"], "special-mode-add", r.authority, r.factory, r.private)
+    c_plan = save_child(*c_args)
+    assert c_plan["changed"] is True
+    c_saved = save_child(*c_args, approval=c_plan["approval_sha256"])
+    assert c_saved["ok"] and c_saved["status"] == "saved" and c_saved["marker_verified"]
+    pin_v2 = c_saved["snapshot_id"]
+
+    # 2. Subsequent unchanged Save with special mode bits -> zero restores, zero copies!
+    probe = CounterProbe(monkeypatch)
+    c_noop = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], pin_v2, "special-mode-noop", r.authority, r.factory, r.private)
+    n_plan = save_child(*c_noop)
+    assert n_plan["ok"] and not n_plan["changed"]
+    assert save_child(*c_noop, approval=n_plan["approval_sha256"])["status"] == "unchanged"
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 0
+
+    # 3. Changing ONLY the special mode bit (0o2755 -> 0o0755) must be detected as changed=True!
+    os.chmod(special_file, 0o0755)
+    c_mod = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], pin_v2, "special-mode-drop", r.authority, r.factory, r.private)
+    assert save_child(*c_mod)["changed"] is True
+    os.chmod(special_file, 0o2755)
+
+    # 4. Unsupported mode encoding in _entries_match_source (None) falls back cleanly to _proof without failing!
+    orig_match = composition_updates._entries_match_source
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_entries_match_source", lambda *a, **kw: None)
+        probe.reset()
+        fb_plan = save_child(r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], pin_v2, "special-fallback-noop", r.authority, r.factory, r.private)
+        assert fb_plan["ok"] and not fb_plan["changed"]
+        assert probe.restore_calls == 1
+        # Also verify modified child post-capture fallback succeeds cleanly!
+        special_file.write_text("#!/bin/sh\necho special v2\n")
+        os.chmod(special_file, 0o2755)
+        fb_edit = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], pin_v2, "special-fallback-edit", r.authority, r.factory, r.private)
+        fe_plan = save_child(*fb_edit)
+        assert fe_plan["changed"] is True
+        fe_saved = save_child(*fb_edit, approval=fe_plan["approval_sha256"])
+        assert fe_saved["ok"] and fe_saved["status"] == "saved"
+    assert orig_match is not None
 
 
 @pytest.mark.integration
@@ -544,7 +907,7 @@ def test_adversarial_edits_forged_markers_bad_receipts_and_missing_backend_fail_
     assert not res["changed"]
     assert probe.restore_calls == 1  # proved via full fallback because unsafe receipt was rejected!
 
-    # 4. Replaced workspace directory (new inode) -> falls back to full verification.
+    # 4. Replaced workspace directory (new inode) -> bypasses stat fast path and hashes full live bytes!
     c_dir = r.root / "c"
     c_backup = r.tmp / "c-copy"
     shutil.copytree(c_dir, c_backup)
@@ -552,9 +915,23 @@ def test_adversarial_edits_forged_markers_bad_receipts_and_missing_backend_fail_
     shutil.move(str(c_backup), str(c_dir))
     for receipt_file in r.receipt_dir.glob("*.json"):
         receipt_file.chmod(0o600)
-    probe.reset()
-    assert not save_child(*c_fallback)["changed"]
-    assert probe.restore_calls == 1  # inode mismatch forced fallback!
+    digest_calls = {"count": 0}
+    orig_live_digest = composition_updates._live_content_digest
+
+    def spy_live_digest(*d_args, **d_kwargs):
+        digest_calls["count"] += 1
+        return orig_live_digest(*d_args, **d_kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_live_content_digest", spy_live_digest)
+        assert not save_child(*c_fallback)["changed"]
+        assert digest_calls["count"] == 1  # inode mismatch bypassed stat fast-path and hashed live bytes!
+        # Same-size mutation inside the replaced directory is immediately caught!
+        c_file_path = c_dir / "file.txt"
+        raw_c = c_file_path.read_bytes()
+        c_file_path.write_bytes(b"Q" + raw_c[1:])
+        assert save_child(*c_fallback)["changed"] is True
+        c_file_path.write_bytes(raw_c)
 
     # 5. Missing/corrupt backend snapshot -> fails closed even when receipt & cache exist!
     orig_snapshot = ResticStore.snapshot

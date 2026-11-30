@@ -154,8 +154,7 @@ def _validate_receipt_shape(receipt: dict[str, Any], kind: str) -> None:
         raise ValueError("invalid composition receipt capture mode")
     if receipt["content_digest_algorithm"] != _CONTENT_DIGEST_ALGORITHM:
         raise ValueError("invalid composition receipt digest algorithm")
-    if receipt["content_sha256"] is not None:
-        _digest(receipt["content_sha256"])
+    _digest(receipt["content_sha256"])
     _validate_identity(receipt["source_identity"])
     if kind == "parent":
         _digest(receipt["manifest_sha256"])
@@ -182,7 +181,7 @@ def write_composition_receipt(
     source_identity: list[int],
     source_signature: str,
     source_records_sha256: str,
-    content_sha256: str | None = None,
+    content_sha256: str,
     manifest_sha256: str | None = None,
     root_files_only: bool | None = None,
 ) -> bool:

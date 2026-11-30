@@ -1610,8 +1610,13 @@ def _restore(
     before_promote=None,
     child_namespace=None,
     namespace=None,
+    *,
+    receipt_evidence_out=None,
+    root_files_only=False,
+    expected_manifest_sha256=None,
 ):
     metadata = descriptor.to_dict()
+    promoted_evidence: dict = {}
     operations = RoomStoreOperations(
         workspace=Path(destination).parent,
         repository="unused",
@@ -1650,6 +1655,62 @@ def _restore(
         if (load_capture_policy(stage).capture_mode != metadata["capture_mode"]
                 or scan.capture_policy_sha256 != metadata["capture_policy_sha256"]):
             raise ValueError("restored policy differs from descriptor")
+        if receipt_evidence_out is not None:
+            from .composition_safety import MAX_BYTES
+            from .composition_updates import (
+                _live_content_digest,
+                _live_parent_content_digest,
+                _read_regular,
+            )
+
+            staging_fd = os.open(
+                stage.parent.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent_fd
+            )
+            try:
+                stage_fd = os.open(
+                    stage.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=staging_fd
+                )
+            finally:
+                os.close(staging_fd)
+            try:
+                stage_stat = os.fstat(stage_fd)
+                stage_policy = load_capture_policy(stage, directory_fd=stage_fd)
+                is_parent = bool(namespace and not child_namespace)
+                receipt_scan = (
+                    _catalog_root_scan(stage_policy, stage_fd, [])
+                    if is_parent and root_files_only
+                    else scan
+                )
+                stage_records = _records(stage, receipt_scan.paths, stage_fd)
+                if is_parent:
+                    p_paths = set(receipt_scan.paths) - {MANIFEST, ".josh-roomignore"}
+                    if root_files_only:
+                        p_paths = {p for p in p_paths if stat.S_ISREG(stage_records[p][2])}
+                    raw_manifest = _read_regular(stage_fd, MANIFEST, MAX_BYTES)
+                    actual_manifest_sha = hashlib.sha256(raw_manifest).hexdigest()
+                    if expected_manifest_sha256 is not None and actual_manifest_sha != expected_manifest_sha256:
+                        raise ValueError("restored parent manifest differs from committed history")
+                    ignore_bytes = _read_ignore(stage, directory_fd=stage_fd) or b""
+                    content_sha256 = _live_parent_content_digest(
+                        stage_fd, p_paths, stage_records, raw_manifest, ignore_bytes
+                    )
+                else:
+                    actual_manifest_sha = None
+                    content_sha256 = _live_content_digest(stage_fd, receipt_scan.paths, stage_records)
+                if _records(stage, receipt_scan.paths, stage_fd) != stage_records:
+                    raise ValueError("restored stage changed before promotion")
+                promoted_evidence.update(
+                    source_identity=[stage_stat.st_dev, stage_stat.st_ino],
+                    marker_signature=scan.signature,
+                    source_signature=receipt_scan.signature,
+                    source_records_sha256=plan_digest({**stage_records, ".": stage_records["."][:3]}),
+                    receipt_paths=tuple(receipt_scan.paths),
+                    content_sha256=content_sha256,
+                    manifest_sha256=actual_manifest_sha,
+                    root_files_only=bool(root_files_only),
+                )
+            finally:
+                os.close(stage_fd)
         write_stat_workspace_marker(
             stage,
             dimension_id=dimension.dimension_id,
@@ -1697,6 +1758,27 @@ def _restore(
         raise ValueError("restored marker is unverified; preserve destination")
     if result.get("workspace_signature") != scan.signature:
         result["local_changes"] = True
+    if promoted_evidence and not result.get("local_changes"):
+        try:
+            dest_fd = _directory(destination)
+            try:
+                dest_stat = os.fstat(dest_fd)
+                if (
+                    [dest_stat.st_dev, dest_stat.st_ino] != promoted_evidence["source_identity"]
+                    or scan.signature != promoted_evidence["marker_signature"]
+                ):
+                    result["local_changes"] = True
+                else:
+                    dest_records = _records(destination, promoted_evidence["receipt_paths"], dest_fd)
+                    dest_evidence_sha = plan_digest({**dest_records, ".": dest_records["."][:3]})
+                    if dest_evidence_sha != promoted_evidence["source_records_sha256"]:
+                        result["local_changes"] = True
+            finally:
+                os.close(dest_fd)
+        except (OSError, ValueError):
+            result["local_changes"] = True
+    if receipt_evidence_out is not None and promoted_evidence and not result.get("local_changes"):
+        receipt_evidence_out.update(promoted_evidence)
     return result
 
 
@@ -1709,11 +1791,14 @@ def _record_restored_receipt(
     repository_id,
     record,
     descriptor,
+    evidence=None,
     manifest_sha256=None,
     root_files_only=False,
 ):
     receipt_dir = getattr(authority, "receipt_dir", None)
-    if receipt_dir is None:
+    if receipt_dir is None or not isinstance(evidence, dict) or not evidence:
+        return
+    if kind == "parent" and evidence.get("manifest_sha256") != manifest_sha256:
         return
     from .composition_receipt import write_composition_receipt
 
@@ -1721,7 +1806,9 @@ def _record_restored_receipt(
     value = descriptor.to_dict()
     fd = _directory(workspace)
     try:
-        source_identity = [os.fstat(fd).st_dev, os.fstat(fd).st_ino]
+        opened = os.fstat(fd)
+        if [opened.st_dev, opened.st_ino] != evidence.get("source_identity"):
+            return
         policy = load_capture_policy(workspace, directory_fd=fd)
         if policy.sha256 != value["capture_policy_sha256"] or policy.capture_mode != value["capture_mode"]:
             return
@@ -1730,14 +1817,11 @@ def _record_restored_receipt(
             if kind == "parent" and root_files_only
             else scan_workspace_for_status(workspace)
         )
+        if scan.signature != evidence.get("source_signature"):
+            return
         records = _records(workspace, scan.paths, fd)
-        evidence_records = {**records, ".": records["."][:3]}
-        after = (
-            _catalog_root_scan(policy, fd, [])
-            if kind == "parent" and root_files_only
-            else scan_workspace_for_status(workspace)
-        )
-        if after.signature != scan.signature or after.capture_policy_sha256 != policy.sha256:
+        evidence_sha = plan_digest({**records, ".": records["."][:3]})
+        if evidence_sha != evidence.get("source_records_sha256"):
             return
         if kind == "parent":
             from .composition_safety import MAX_BYTES
@@ -1750,6 +1834,7 @@ def _record_restored_receipt(
         return
     finally:
         os.close(fd)
+    # Persist ONLY the pre-promotion verified evidence; never mint from an arbitrary fresh scan.
     write_composition_receipt(
         receipt_dir,
         workspace,
@@ -1765,12 +1850,12 @@ def _record_restored_receipt(
         capture_mode=value["capture_mode"],
         capture_policy_sha256=value["capture_policy_sha256"],
         components=value["components"],
-        source_identity=source_identity,
-        source_signature=scan.signature,
-        source_records_sha256=plan_digest(evidence_records),
-        content_sha256=None,
-        manifest_sha256=manifest_sha256 if kind == "parent" else None,
-        root_files_only=root_files_only if kind == "parent" else None,
+        source_identity=evidence["source_identity"],
+        source_signature=evidence["source_signature"],
+        source_records_sha256=evidence["source_records_sha256"],
+        content_sha256=evidence["content_sha256"],
+        manifest_sha256=evidence["manifest_sha256"] if kind == "parent" else None,
+        root_files_only=bool(evidence["root_files_only"]) if kind == "parent" else None,
     )
 
 
@@ -1848,6 +1933,7 @@ def _hydrate_pinned_child(dimension, namespace, root, authority, store, reposito
             "marker_verified": True,
             "unit": "whole-child",
         }
+    receipt_evidence: dict = {}
     result = _restore(
         store,
         repository,
@@ -1858,8 +1944,9 @@ def _hydrate_pinned_child(dimension, namespace, root, authority, store, reposito
         "Child Room",
         parent_current,
         namespace,
+        receipt_evidence_out=receipt_evidence,
     )
-    if not result.get("local_changes"):
+    if not result.get("local_changes") and receipt_evidence:
         _record_restored_receipt(
             authority,
             target,
@@ -1868,6 +1955,7 @@ def _hydrate_pinned_child(dimension, namespace, root, authority, store, reposito
             repository_id=repository.repository_id,
             record=record,
             descriptor=descriptor,
+            evidence=receipt_evidence,
         )
     return {
         "ok": True,
@@ -1937,6 +2025,8 @@ def hydrate_composition(
         if repository.repository_id != envelope["repository_id"]:
             raise ValueError("composition repository differs")
         if not paths:
+            receipt_evidence: dict = {}
+            root_files_only = envelope["request"].get("root_files_only", False)
             result = _restore(
                 store,
                 repository,
@@ -1946,8 +2036,11 @@ def hydrate_composition(
                 dimension,
                 catalog.body["projects"][room]["display_name"],
                 namespace=namespace,
+                receipt_evidence_out=receipt_evidence,
+                root_files_only=root_files_only,
+                expected_manifest_sha256=operation["manifest_sha256"],
             )
-            if not result.get("local_changes"):
+            if not result.get("local_changes") and receipt_evidence:
                 _record_restored_receipt(
                     authority,
                     destination,
@@ -1956,8 +2049,9 @@ def hydrate_composition(
                     repository_id=repository.repository_id,
                     record=parent_record,
                     descriptor=parent_descriptor,
+                    evidence=receipt_evidence,
                     manifest_sha256=operation["manifest_sha256"],
-                    root_files_only=envelope["request"].get("root_files_only", False),
+                    root_files_only=root_files_only,
                 )
         else:
             root = Path(os.path.abspath(destination))

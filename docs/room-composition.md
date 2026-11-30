@@ -157,14 +157,23 @@ repository path (under `$XDG_CACHE_HOME/josh-room/composition-store/`). Unchange
 children and parents are verified against live authenticated Restic snapshot,
 tree, and entry metadata together with committed plan evidence or private
 instance-local verification receipts (stored outside the workspace under
-`$JOSH_ROOM_INSTANCE/composition-receipts/`), avoiding temporary staging copies
-and baseline restores when nothing changed. Modified children are backed up
-directly from their live workspace against their exact previous Restic snapshot
-parent (`--parent`) so unchanged siblings are never copied, restored, or
-rewritten. If private receipts are missing, unsafe, or stale, if the workspace
-inode or capture policy changed, if special mode bits or component selections
-differ, or if live snapshot verification disagrees, Save automatically falls
-back to full private baseline restore and byte-level content verification or
+`$JOSH_ROOM_INSTANCE/composition-receipts/` and carrying verified pre-promotion
+or pre-publication content digests), avoiding payload-byte reads, temporary
+staging copies, and baseline restores when nothing changed. Like ordinary Room
+Save, metadata-only unchanged verification checks live snapshot/tree identity
+and entry inventories rather than reading remote data packs, so it does not
+prove remote payload-blob recoverability; explicit **Refresh Catalog Child
+Pins** and Catalog parent publication still perform full restore proof of the
+selected child pin(s) and newly published parent snapshot. Modified children are
+backed up directly from their live workspace against their exact previous Restic
+snapshot parent (`--parent`) so unchanged siblings are never copied, restored,
+or rewritten. Legacy workspaces without private receipts fall back to full
+verified baseline restore on first inspection (with zero side effects during
+plan) and bootstrap missing receipts on apply so subsequent Saves take the fast
+path. If private receipts are missing, unsafe, or stale, if the workspace inode,
+capture policy, or component selections differ, if an entry carries an
+unsupported mode encoding, or if live snapshot verification disagrees, Save
+automatically falls back to full private baseline/post-capture verification or
 fails closed—never trusting `.josh-room.json` markers or unauthenticated cache
 state as proof.
 

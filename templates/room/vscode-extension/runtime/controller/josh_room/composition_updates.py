@@ -252,12 +252,32 @@ def _readlink_relative(fd, relative):
         os.close(current)
 
 
+def _go_filemode_to_posix_imode(mode: int) -> int | None:
+    """Convert Go io/fs.FileMode permission + special bits to POSIX stat.S_IMODE."""
+    if mode & 0o7000:
+        # Go io/fs.FileMode leaves bits 9..11 zero; non-zero bits indicate an unknown encoding.
+        return None
+    posix = mode & 0o777
+    if mode & (1 << 23):  # fs.ModeSetuid
+        posix |= stat.S_ISUID
+    if mode & (1 << 22):  # fs.ModeSetgid
+        posix |= stat.S_ISGID
+    if mode & (1 << 20):  # fs.ModeSticky
+        posix |= stat.S_ISVTX
+    return posix
+
+
 def _entries_match_source(entries, fd, paths, records, *, ignore_paths=frozenset()):
-    """Metadata-only comparison of Restic snapshot entries against live source records."""
+    """Metadata-only comparison of Restic snapshot entries against live source records.
+
+    Returns True on match, False on mismatch, or None if an entry carries an
+    unsupported mode encoding that requires full baseline/post-capture proof.
+    """
     entry_paths = (set(entries) - {'.'}) - set(ignore_paths)
     source_paths = set(paths) - set(ignore_paths)
     if entry_paths != source_paths:
         return False
+    unsupported = False
     for rel in source_paths:
         row = entries.get(rel)
         rec = records.get(rel)
@@ -265,9 +285,6 @@ def _entries_match_source(entries, fd, paths, records, *, ignore_paths=frozenset
             return False
         mode = rec[2]
         perm = stat.S_IMODE(mode)
-        if perm & 0o7000:
-            # Special POSIX bits (suid/sgid/sticky) have different bit positions in Go fs.FileMode.
-            return False
         if stat.S_ISDIR(mode):
             if row.entry_type != 'dir':
                 return False
@@ -284,9 +301,15 @@ def _entries_match_source(entries, fd, paths, records, *, ignore_paths=frozenset
                 return False
         else:
             return False
-        if row.mode is not None and (row.mode & 0o777) != (perm & 0o777):
-            return False
-    return True
+        if row.mode is not None:
+            converted = _go_filemode_to_posix_imode(row.mode)
+            if converted is None:
+                unsupported = True
+            elif converted != perm:
+                return False
+        elif perm & 0o7000:
+            unsupported = True
+    return None if unsupported else True
 
 
 def _live_content_digest(fd, paths, records, *, overrides=None):
@@ -367,15 +390,6 @@ def _committed_child_evidence(state, room, baseline, descriptor_sha256):
         ):
             return plan
     return None
-
-
-def _verified_unchanged_placeholder(kind, baseline, tree_id, descriptor_sha256):
-    return plan_digest({
-        'verified_unchanged': kind,
-        'baseline': baseline,
-        'tree_id': tree_id,
-        'descriptor_sha256': descriptor_sha256,
-    })
 
 
 def _claim(authority, envelope, etag, slot):
@@ -582,7 +596,7 @@ def _binding_failure(namespace, room, snapshot, operation_id, new_snapshot):
 
 def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                authority, store_factory, private, *, approval=None, component_options=None, before_publish=None,
-               _shared_store=None, _snapshot_inventory=None, _preflight=None):
+               _shared_store=None, _snapshot_inventory=None, _preflight=None, _preflight_meta=None):
     """Plan or apply an independent child Save; never refresh a parent implicitly."""
     _identifier(operation_id)
     envelope, etag, state = _open(authority, namespace)
@@ -637,8 +651,29 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
             receipt_dir = getattr(authority, 'receipt_dir', None)
             prev_ws = prev_body['workspace']
             fast_unchanged = False
+            has_receipt = False
             verified_content_sha256 = None
-            if old is None and not component_change and entries_match:
+            if old is None and not component_change and entries_match is True:
+                receipt = read_composition_receipt(
+                    receipt_dir,
+                    abs_workspace,
+                    binding=authority.binding,
+                    namespace=namespace,
+                    repository_id=envelope['repository_id'],
+                    kind='child',
+                    room_id=room,
+                    snapshot_id=baseline,
+                    descriptor_sha256=record['ciphertext_sha256'],
+                    workspace_snapshot_id=prev_ws['snapshot_id'],
+                    tree_id=prev_ws['tree_id'],
+                    capture_mode=mode,
+                    capture_policy_sha256=expected_policy,
+                    components=prior_components,
+                    source_identity=plan['source_identity'],
+                    source_signature=plan['source_signature'],
+                    source_records_sha256=plan['source_records_sha256'],
+                )
+                has_receipt = receipt is not None
                 if (
                     remote_evidence is not None
                     and remote_evidence.get('source_path_sha256') == plan['source_path_sha256']
@@ -651,36 +686,12 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     fast_unchanged = True
                     verified_content_sha256 = remote_evidence['content_sha256']
                     plan['content_sha256'] = verified_content_sha256
-                else:
-                    receipt = read_composition_receipt(
-                        receipt_dir,
-                        abs_workspace,
-                        binding=authority.binding,
-                        namespace=namespace,
-                        repository_id=envelope['repository_id'],
-                        kind='child',
-                        room_id=room,
-                        snapshot_id=baseline,
-                        descriptor_sha256=record['ciphertext_sha256'],
-                        workspace_snapshot_id=prev_ws['snapshot_id'],
-                        tree_id=prev_ws['tree_id'],
-                        capture_mode=mode,
-                        capture_policy_sha256=expected_policy,
-                        components=prior_components,
-                        source_identity=plan['source_identity'],
-                        source_signature=plan['source_signature'],
-                        source_records_sha256=plan['source_records_sha256'],
-                    )
-                    if receipt is not None:
-                        fast_unchanged = True
-                        verified_content_sha256 = receipt['content_sha256']
-                        plan['content_sha256'] = (
-                            verified_content_sha256
-                            if verified_content_sha256 is not None
-                            else _verified_unchanged_placeholder(
-                                'child', baseline, prev_ws['tree_id'], record['ciphertext_sha256']
-                            )
-                        )
+                elif receipt is not None:
+                    fast_unchanged = True
+                    verified_content_sha256 = receipt['content_sha256']
+                    plan['content_sha256'] = verified_content_sha256
+            if _preflight_meta is not None:
+                _preflight_meta['has_receipt'] = has_receipt
             if fast_unchanged:
                 after_scan = scan_workspace_for_status(abs_workspace)
                 if after_scan.signature != scan.signature or after_scan.capture_policy_sha256 != expected_policy:
@@ -716,7 +727,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     if after_scan.signature != scan.signature or after_scan.capture_policy_sha256 != expected_policy:
                         raise ValueError('child changed during inspection')
                     verified_content_sha256 = plan['content_sha256']
-                    if component_change or not entries_match:
+                    if component_change or entries_match is False:
                         changed = True
                     else:
                         baseline_content = (
@@ -739,7 +750,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                                 components=prior_components,
                             )
                         )
-                        if baseline_content is not None:
+                        if baseline_content is not None and entries_match is True:
                             changed = plan['content_sha256'] != baseline_content
                         else:
                             proof = _proof(store, previous, private)
@@ -757,12 +768,16 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
             _baseline_policy(abs_workspace, expected_policy)
             if not changed and old is None:
                 if (
-                    fast_unchanged
-                    and marker.get('snapshot_id') == baseline
+                    marker.get('snapshot_id') == baseline
                     and marker.get('workspace_signature') == scan.signature
                 ):
                     try:
                         _recheck_source(abs_workspace, fd, plan)
+                        if not has_receipt and verified_content_sha256 is not None:
+                            _write_child_receipt(
+                                abs_workspace, authority, namespace, room, baseline, plan,
+                                previous, record, envelope['repository_id'], verified_content_sha256,
+                            )
                     except (OSError, ValueError):
                         return _binding_failure(namespace, room, baseline, operation_id, False)
                     return {'ok': True, 'status': 'unchanged', 'snapshot_id': baseline,
@@ -819,8 +834,13 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     raise ValueError('saved child contains reserved metadata')
                 _baseline_policy(abs_workspace, expected_policy)
                 _recheck_source(abs_workspace, fd, plan)
-                if not _entries_match_source(new_entries, fd, scan.paths, records):
+                post_match = _entries_match_source(new_entries, fd, scan.paths, records)
+                if post_match is False:
                     raise ValueError('saved child inventory differs from approved source')
+                if post_match is None:
+                    verified = _proof(store, descriptor, private)
+                    if _content_digest(verified) != plan['content_sha256']:
+                        raise ValueError('saved child bytes differ from approved inventory')
                 if _snapshot_inventory is not None:
                     _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(
                         new_ws['snapshot_id'], new_ws['tree_id'], value['created_at'], new_ws.get('parent_snapshot_id'),
@@ -1019,12 +1039,10 @@ def _parent_save_view(workspace, private, manifest, policy_sha256, root_files_on
         ignore, modes = _copy_paths(workspace, view, paths, source_fd=fd, records=records)
         ignore_path = view / '.josh-roomignore'
         ignore_path.write_text(ignore)
-        if '.josh-roomignore' in records:
-            ignore_path.chmod(stat.S_IMODE(records['.josh-roomignore'][2]))
+        ignore_path.chmod(stat.S_IMODE(records['.josh-roomignore'][2]) if '.josh-roomignore' in records else 0o644)
         manifest_path = view / MANIFEST
         manifest_path.write_bytes(canonical(manifest))
-        if MANIFEST in records:
-            manifest_path.chmod(stat.S_IMODE(records[MANIFEST][2]))
+        manifest_path.chmod(stat.S_IMODE(records[MANIFEST][2]) if MANIFEST in records else 0o644)
         _finish_view(view, paths | {'.josh-roomignore', MANIFEST}, modes)
         if load_capture_policy(view).sha256 != policy_sha256:
             raise ValueError('staged Catalog capture policy differs')
@@ -1040,22 +1058,34 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                       previous_op, committed_manifest, content_sha256, replace_manifest=None,
                       *, descriptor=None, record=None, repository_id=None, saved_content_sha256=None,
                       expected_manifest_sha256=None):
+    workspace = Path(os.path.abspath(workspace))
     fd = _directory(workspace)
     try:
         opened = os.fstat(fd)
         scan = scan_workspace_for_status(workspace)
-        alt = (parse_manifest(replace_manifest),) if committed_manifest and replace_manifest else ()
-        inspect_fd, abs_ws, _policy, p_scan, p_records, p_paths, _ev, _sid, _raw_m, p_ignore = _inspect_parent_source(
-            workspace, original_manifest, policy_sha256, root_files_only, *alt
+        policy = load_capture_policy(workspace, directory_fd=fd)
+        if policy.sha256 != policy_sha256 or any(
+            not policy.is_excluded(row['path']) for row in original_manifest['children']
+        ):
+            raise ValueError('Catalog capture policy differs from the saved parent')
+        accepted_manifests = (canonical(original_manifest),) + (
+            (canonical(parse_manifest(replace_manifest)),) if committed_manifest and replace_manifest else ()
         )
-        try:
-            live_digest = _live_parent_content_digest(
-                inspect_fd, p_paths, p_records, canonical(original_manifest), p_ignore
-            )
-            if _records(abs_ws, p_scan.paths, inspect_fd) != p_records:
-                raise ValueError('Catalog source changed during verification')
-        finally:
-            os.close(inspect_fd)
+        if _read_regular(fd, MANIFEST, MAX_BYTES) not in accepted_manifests:
+            raise ValueError('local Catalog manifest differs from the saved parent')
+        p_scan = _catalog_root_scan(policy, fd, []) if root_files_only else scan
+        p_records = _records(workspace, p_scan.paths, fd)
+        p_paths = set(p_scan.paths) - {MANIFEST, '.josh-roomignore'}
+        if root_files_only:
+            p_paths = {p for p in p_paths if stat.S_ISREG(p_records[p][2])}
+        for p in p_paths:
+            validate_payload_path(p, allow_nested_policy=True)
+        p_ignore = _read_ignore(workspace, directory_fd=fd) or b''
+        live_digest = _live_parent_content_digest(
+            fd, p_paths, p_records, canonical(original_manifest), p_ignore
+        )
+        if _records(workspace, p_scan.paths, fd) != p_records:
+            raise ValueError('Catalog source changed during verification')
         after = scan_workspace_for_status(workspace)
         _verify_parent_workspace(workspace, authority, room, accepted, previous_op, *committed_manifest)
         current = workspace.lstat()
@@ -1076,7 +1106,31 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                     os.replace(temporary, held / MANIFEST)
                 finally:
                     temporary.unlink(missing_ok=True)
-            after = scan_workspace_for_status(workspace)
+        final_manifest_raw = _read_regular(fd, MANIFEST, MAX_BYTES)
+        actual_manifest_sha = hashlib.sha256(final_manifest_raw).hexdigest()
+        if expected_manifest_sha256 is not None and actual_manifest_sha != expected_manifest_sha256:
+            raise ValueError('Catalog was saved, but its local manifest changed before binding')
+        post_policy = load_capture_policy(workspace, directory_fd=fd)
+        after = scan_workspace_for_status(workspace)
+        post_scan = _catalog_root_scan(post_policy, fd, []) if root_files_only else after
+        post_records = _records(workspace, post_scan.paths, fd)
+        post_paths = set(post_scan.paths) - {MANIFEST, '.josh-roomignore'}
+        if root_files_only:
+            post_paths = {p for p in post_paths if stat.S_ISREG(post_records[p][2])}
+        post_ignore = _read_ignore(workspace, directory_fd=fd) or b''
+        expected_post_content = saved_content_sha256 if saved_content_sha256 is not None else content_sha256
+        post_live_digest = _live_parent_content_digest(
+            fd, post_paths, post_records, final_manifest_raw, post_ignore
+        )
+        current_post = workspace.lstat()
+        if (
+            post_policy.sha256 != policy_sha256
+            or after.capture_policy_sha256 != policy_sha256
+            or post_live_digest != expected_post_content
+            or _records(workspace, post_scan.paths, fd) != post_records
+            or (current_post.st_dev, current_post.st_ino) != (opened.st_dev, opened.st_ino)
+        ):
+            raise ValueError('Catalog was saved, but its local files changed before the marker could be updated')
         write_stat_workspace_marker(held, dimension_id=dimension.dimension_id,
             encryption_domain_id=authority.binding['encryption_domain_id'], project_id=room, snapshot_id=snapshot,
             display_name=display_name,
@@ -1084,16 +1138,22 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
             capture_policy_sha256=after.capture_policy_sha256, path_binding=workspace, composition_namespace=namespace)
         os.fsync(fd)
         if descriptor is not None and record is not None and repository_id is not None:
-            post_policy = load_capture_policy(workspace, directory_fd=fd)
-            post_scan = _catalog_root_scan(post_policy, fd, []) if root_files_only else scan_workspace_for_status(workspace)
-            post_records = _records(workspace, post_scan.paths, fd)
+            # Verify no live mutation slipped in during marker write before persisting verified receipt.
+            # Strip '.' mtime/ctime because write_stat_workspace_marker updates '.josh-room.json' in '.'.
+            end_stat = workspace.lstat()
             post_evidence = {**post_records, '.': post_records['.'][:3]}
-            final_manifest_raw = _read_regular(fd, MANIFEST, MAX_BYTES)
-            final_manifest_sha = expected_manifest_sha256 or hashlib.sha256(final_manifest_raw).hexdigest()
+            end_records = _records(workspace, post_scan.paths, fd)
+            end_evidence = {**end_records, '.': end_records['.'][:3]}
+            if (
+                (end_stat.st_dev, end_stat.st_ino) != (opened.st_dev, opened.st_ino)
+                or end_evidence != post_evidence
+                or _read_regular(fd, MANIFEST, MAX_BYTES) != final_manifest_raw
+            ):
+                raise ValueError('Catalog was saved, but its local files changed before the receipt could be recorded')
             desc_body = descriptor.to_dict()
             write_composition_receipt(
                 getattr(authority, 'receipt_dir', None),
-                Path(workspace),
+                workspace,
                 binding=authority.binding,
                 namespace=namespace,
                 repository_id=repository_id,
@@ -1109,8 +1169,8 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                 source_identity=[opened.st_dev, opened.st_ino],
                 source_signature=post_scan.signature,
                 source_records_sha256=plan_digest(post_evidence),
-                content_sha256=saved_content_sha256 if saved_content_sha256 is not None else content_sha256,
-                manifest_sha256=final_manifest_sha,
+                content_sha256=expected_post_content,
+                manifest_sha256=actual_manifest_sha,
                 root_files_only=root_files_only,
             )
     finally:
@@ -1176,8 +1236,12 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
         for path, snapshot in sorted(pins.items()):
             portable_path(path)
             _, child = _descriptor(authority, state, rows[path]['room_id'], snapshot)
-            # Prove live availability and exact tree/inventory of each selected child pin.
-            _verify_snapshot_metadata(store, child, snapshot_inventory=_snapshot_inventory)
+            if save_root:
+                # Catalog Save already verified/saved these child pins; confirm snapshot/tree metadata.
+                _verify_snapshot_metadata(store, child, snapshot_inventory=_snapshot_inventory)
+            else:
+                # Explicit Refresh Catalog Child Pins proves full restorability of each selected pin.
+                _proof(store, child, private)
             rows[path]['snapshot_id'] = snapshot
         manifest = validate_manifest(manifest)
         changed = canonical(manifest) != raw
@@ -1204,7 +1268,7 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                 parent_entries_match = _entries_match_source(
                     prev_entries, p_fd, check_paths, p_records, ignore_paths=ignore_paths
                 )
-                if old is None and parent_entries_match:
+                if old is None and parent_entries_match is True:
                     receipt = read_composition_receipt(
                         receipt_dir,
                         abs_ws,
@@ -1229,13 +1293,7 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                     if receipt is not None:
                         fast_root_unchanged = True
                         verified_root_content_sha256 = receipt['content_sha256']
-                        request['content_sha256'] = (
-                            verified_root_content_sha256
-                            if verified_root_content_sha256 is not None
-                            else _verified_unchanged_placeholder(
-                                'parent', baseline, prev_ws['tree_id'], prev_record['ciphertext_sha256']
-                            )
-                        )
+                        request['content_sha256'] = verified_root_content_sha256
                 if not fast_root_unchanged:
                     request['content_sha256'] = _live_parent_content_digest(
                         p_fd, p_paths, p_records, raw, p_ignore
@@ -1243,7 +1301,20 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                     if _records(abs_ws, p_scan.paths, p_fd) != p_records:
                         raise ValueError('Catalog source changed during inspection')
                     verified_root_content_sha256 = request['content_sha256']
-                    if not parent_entries_match:
+                    preflight_req = (
+                        _preflight_root.get('request')
+                        if isinstance(_preflight_root, dict)
+                        else None
+                    )
+                    if (
+                        old is None
+                        and preflight_req is not None
+                        and preflight_req.get('baseline') == baseline
+                        and preflight_req.get('room_id') == room
+                        and preflight_req.get('content_sha256') == request['content_sha256']
+                    ):
+                        changed = changed or bool(_preflight_root.get('changed', True))
+                    elif parent_entries_match is False:
                         changed = True
                     else:
                         baseline_content = read_baseline_content_sha256(
@@ -1264,7 +1335,7 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                             manifest_sha256=previous_op['manifest_sha256'],
                             root_files_only=root_files_only,
                         )
-                        if baseline_content is not None:
+                        if baseline_content is not None and parent_entries_match is True:
                             changed = changed or request['content_sha256'] != baseline_content
                         else:
                             proof_view = _proof(store, previous, private)
@@ -1304,14 +1375,20 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                 )
             return {'ok': True, 'status': 'unchanged', 'snapshot_id': baseline, 'catalog_writes': False,
                     **({'marker_verified': True} if save_root else {})}
+        staged_original_digest = None
         if save_root:
             view = _parent_save_view(workspace, private, original_manifest, policy_sha256, root_files_only,
                                      *((manifest,) if committed_manifest else ()))
+            # Bind staged original-manifest bytes to exact approved digest BEFORE any reservation or publication.
+            staged_original_digest = _content_digest(view)
+            if staged_original_digest != request['content_sha256']:
+                raise ValueError('Catalog root files changed after approval')
         else:
             view = _proof(store, previous, private)
             if (view / MANIFEST).read_bytes() != raw:
                 raise ValueError('saved parent manifest differs from committed history')
         (view / MANIFEST).write_bytes(canonical(manifest))
+        expected_saved_content = _content_digest(view)
         scan = scan_workspace_for_status(view)
         plan = _parent_plan(request, scan.capture_policy_sha256, previous.to_dict()["capture_mode"], output,
                             manifest["children"])
@@ -1338,7 +1415,6 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
         state = prepare_parent(state, operation_id, plan_digest(plan), policy_sha256=scan.capture_policy_sha256)
         if canonical(state.to_dict()) != canonical(envelope['state']):
             envelope, etag = _commit(authority, envelope, etag, state)
-        saved_parent_content = None
         if state.to_dict()['operations'][operation_id]['phase'] != 'committed':
             slot = {'room_id': room, 'logical_jat_id': output}
             def claim():
@@ -1346,19 +1422,16 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                 envelope, etag = _claim(authority, envelope, etag, slot)
             descriptor, saved_scan = _capture(view, store, private, slot, dimension,
                 authority.binding['encryption_domain_id'], claim=claim, parent=previous)
-            new_ws = descriptor.to_dict()['workspace']
-            new_entries = _validate_snapshot_entries(
-                store.entries(new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
-            )
+            verified = _proof(store, descriptor, private)
             if any(
-                path == row['path'] or path.startswith(row['path'] + '/')
+                (verified / row['path']).exists() or (verified / row['path']).is_symlink()
                 for row in manifest['children']
-                for path in new_entries
             ):
                 raise ValueError('refreshed parent contains child payload')
-            if (view / MANIFEST).read_bytes() != canonical(manifest):
+            if (verified / MANIFEST).read_bytes() != canonical(manifest):
                 raise ValueError('refreshed parent manifest differs')
-            saved_parent_content = _content_digest(view) if save_root else None
+            if _content_digest(verified) != expected_saved_content:
+                raise ValueError('refreshed parent bytes differ from approved capture')
             ref = authority.put_descriptor(descriptor)
             state = record_parent(state, operation_id, plan_digest(plan), descriptor=descriptor,
                 object_ref=ref, workspace_signature=saved_scan.signature,
@@ -1370,34 +1443,17 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
             committed_record = state.to_dict()['dimension_catalog']['projects'][room]['snapshots'][output]
         else:
             committed_record, committed_descriptor = _descriptor(authority, state, room, output)
-            if _content_digest(_proof(store, committed_descriptor, private)) != _content_digest(view):
+            if _content_digest(_proof(store, committed_descriptor, private)) != expected_saved_content:
                 raise ValueError('committed parent output differs; preserve history')
-            saved_parent_content = _content_digest(view) if save_root else None
         if save_root:
-            if fast_root_unchanged:
-                # Recompute live digest against original manifest for _bind_parent_save verification.
-                bind_fd = _directory(workspace)
-                try:
-                    bind_policy = load_capture_policy(workspace, directory_fd=bind_fd)
-                    bind_scan = _catalog_root_scan(bind_policy, bind_fd, []) if root_files_only else scan_workspace_for_status(workspace)
-                    bind_records = _records(workspace, bind_scan.paths, bind_fd)
-                    bind_paths = set(bind_scan.paths) - {MANIFEST, '.josh-roomignore'}
-                    if root_files_only:
-                        bind_paths = {p for p in bind_paths if stat.S_ISREG(bind_records[p][2])}
-                    bind_ignore = _read_ignore(workspace, directory_fd=bind_fd) or b''
-                    bind_content = _live_parent_content_digest(bind_fd, bind_paths, bind_records, raw, bind_ignore)
-                finally:
-                    os.close(bind_fd)
-            else:
-                bind_content = request['content_sha256']
             _bind_parent_save(
                 workspace, dimension, authority, namespace, room, output, display_name,
                 private, original_manifest, policy_sha256, root_files_only, accepted,
-                previous_op, committed_manifest, bind_content,
+                previous_op, committed_manifest, staged_original_digest,
                 canonical(manifest) if canonical(manifest) != raw else None,
                 descriptor=committed_descriptor, record=committed_record,
                 repository_id=envelope['repository_id'],
-                saved_content_sha256=saved_parent_content,
+                saved_content_sha256=expected_saved_content,
                 expected_manifest_sha256=hashlib.sha256(canonical(manifest)).hexdigest(),
             )
         return {'ok': True, 'status': 'saved', 'namespace': namespace, 'room_id': room,
@@ -1573,15 +1629,16 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
         reviews = []
         for row, child_operation, child_baseline in candidates:
             args = workspace / row['path'], dimension, namespace, row['room_id'], child_baseline, child_operation
-            preview = save_child(*args, *runtime, **shared_kwargs)
-            reviews.append((row, args, preview))
-        pins = {row['path']: preview['snapshot_id'] for row, _, preview in reviews
+            meta = {}
+            preview = save_child(*args, *runtime, _preflight_meta=meta, **shared_kwargs)
+            reviews.append((row, args, preview, meta))
+        pins = {row['path']: preview['snapshot_id'] for row, _, preview, _ in reviews
                 if preview['snapshot_id'] != previous[row['path']]}
         request = {'action': 'save-catalog', 'binding': authority.binding, 'namespace': namespace,
                    'operation_id': operation_id, 'room_id': room, 'baseline': baseline,
                    'root_approval': root_approval, 'retained_missing_children': missing,
                    'children': [{'path': row['path'], 'approval_sha256': preview['approval_sha256'],
-                                 'snapshot_id': preview['snapshot_id']} for row, _, preview in reviews]}
+                                 'snapshot_id': preview['snapshot_id']} for row, _, preview, _ in reviews]}
         digest = plan_digest(request)
         changed = root_preview['changed'] or bool(pins)
         output = 'jat-' + _slot(namespace, 'parent-save:' + operation_id) if changed else baseline
@@ -1604,18 +1661,18 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                 "parent_plan_sha256": plan_digest(parent_plan),
                 "children": [{"path": row["path"], "room_id": row["room_id"], "operation_id": args[-1],
                                "approved_output": preview["snapshot_id"], "approval_sha256": preview["approval_sha256"],
-                               "writes_snapshot": preview["changed"]} for row, args, preview in reviews],
+                               "writes_snapshot": preview["changed"]} for row, args, preview, _ in reviews],
             }
             writer = _start_save(authority, envelope, etag, intent,
-                                 {args[-1]: preview["request"]["plan"] for _, args, preview in reviews}, parent_plan)
+                                 {args[-1]: preview["request"]["plan"] for _, args, preview, _ in reviews}, parent_plan)
             runtime = writer, store_factory, private
 
         def check_occupancy(*, terminal=False):
             current, _, _ = _open(authority, namespace)
             present, still_missing = _admit_aggregate_children(workspace, manifest, current, operation_id)
-            if still_missing != missing or [row["path"] for row, _, _ in present] != [row["path"] for row, _, _ in reviews]:
+            if still_missing != missing or [row["path"] for row, _, _ in present] != [row["path"] for row, _, _, _ in reviews]:
                 raise ValueError("Catalog child occupancy changed after approval")
-            for _, args, preview in reviews:
+            for _, args, preview, _ in reviews:
                 snapshot = context_status(args[0]).get("snapshot_id")
                 expected = {preview["snapshot_id"]}
                 if not terminal:
@@ -1623,7 +1680,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                 if snapshot not in expected:
                     raise ValueError("Catalog child marker changed after approval")
 
-        ordered = [(row, args, preview) for row, args, preview in reviews if row['path'] in pins]
+        ordered = [(row, args, preview) for row, args, preview, _ in reviews if row['path'] in pins]
         try:
             check_occupancy()
             for index, (_, args, preview) in enumerate(ordered):
@@ -1635,14 +1692,15 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                     )
                     if not saved.get('ok') or not saved.get('marker_verified') or saved['snapshot_id'] != preview['snapshot_id']:
                         raise ValueError('one child recovery point requires reconciliation before publishing the Catalog')
-            # A byte-identical rewrite can make the stat marker stale. Rebind it
-            # against the already verified descriptor without publishing a point.
-            for row, args, preview in reviews:
+            # A byte-identical rewrite can make the stat marker stale, or a legacy
+            # hydrated child may lack a private verification receipt. Rebind/bootstrap
+            # against the already verified preflight evidence without publishing a point.
+            for row, args, preview, meta in reviews:
                 if preview["changed"]:
                     continue
                 marker = context_status(args[0])
                 plan = preview["request"]["plan"]
-                if marker.get("workspace_signature") != plan["source_signature"]:
+                if marker.get("workspace_signature") != plan["source_signature"] or not meta.get("has_receipt"):
                     saved = save_child(
                         *args, *runtime, approval=preview["approval_sha256"],
                         _preflight=preview, **shared_kwargs,
@@ -1656,7 +1714,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
             result = refresh_parent(
                 *parent_args, pins, *runtime, approval=parent_approval,
                 expected_content=content, before_publish=lambda: check_occupancy(terminal=True),
-                **root_options, **shared_kwargs,
+                _preflight_root=root_preview, **root_options, **shared_kwargs,
             )
             if writer is not None and result.get("ok") and result.get("marker_verified"):
                 terminal, terminal_etag = authority.read()
