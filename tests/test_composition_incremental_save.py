@@ -1062,6 +1062,7 @@ def test_changed_child_wrong_same_size_captured_bytes_rejected_before_publicatio
 @pytest.mark.integration
 def test_parent_binding_preserves_concurrent_local_manifest_edit(multi_child_runtime, monkeypatch):
     """Astra Medium #2: a concurrent local manifest edit between initial verification and os.replace must be preserved and report saved-local-binding-unverified."""
+    from josh_room.composition import MANIFEST
     from josh_room.composition_lifecycle import CompositionAdmissionError
 
     r = multi_child_runtime
@@ -1070,7 +1071,7 @@ def test_parent_binding_preserves_concurrent_local_manifest_edit(multi_child_run
     plan = save_catalog_workspace(*args)
     assert plan["changed"] and plan["children_to_update"] == ["a"]
 
-    manifest_path = r.root / ".josh-room-catalog.json"
+    manifest_path = r.root / MANIFEST
     local_edit_bytes = b'{"local_edit":"preserve-me"}\n'
     orig_fsync = os.fsync
     mutated = {"done": False}
@@ -1095,6 +1096,51 @@ def test_parent_binding_preserves_concurrent_local_manifest_edit(multi_child_run
     assert mutated["done"]
     # Local manifest edit must NOT have been overwritten!
     assert manifest_path.read_bytes() == local_edit_bytes
+
+    # Also verify in-place edit > MAX_BYTES raced directly across os.replace is restored in full without truncation!
+    from josh_room.composition_safety import MAX_BYTES
+
+    big_edit = b"{" + (b"x" * (MAX_BYTES + 4096)) + b"}\n"
+    ws2 = r.tmp / "manifest-big-race"
+    hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, ws2, r.authority, r.factory, r.private)
+    # Direct _bind_parent_save check on ws2 for an in-place edit > MAX_BYTES raced across os.replace!
+    manifest2 = ws2 / MANIFEST
+    orig_manifest_bytes = manifest2.read_bytes()
+    orig_manifest_obj = json.loads(orig_manifest_bytes)
+    new_manifest_bytes = orig_manifest_bytes + b" "
+    orig_replace = os.replace
+    raced = {"done": False}
+
+    def race_inplace_across_replace(src, dst):
+        if str(dst).endswith(MANIFEST) and not raced["done"]:
+            raced["done"] = True
+            # Write > MAX_BYTES in-place to the existing manifest inode right BEFORE os.replace!
+            with manifest2.open("r+b") as stream:
+                stream.write(big_edit)
+                stream.flush()
+        return orig_replace(src, dst)
+
+    env_now, _ = r.authority.read()
+    op_key, prev_op = next(
+        (k, op) for k, op in env_now["state"]["operations"].items()
+        if op["phase"] == "committed" and op["parent_pin"]["logical_jat_id"] == r.baseline
+    )
+    assert op_key
+    prev_rec = env_now["state"]["dimension_catalog"]["projects"]["parent"]["snapshots"][r.baseline]
+    prev_desc = r.authority.descriptor(prev_rec)
+    pol_sha = prev_desc.to_dict()["capture_policy_sha256"]
+    live_root_sha = composition_updates._content_digest(ws2)
+    with monkeypatch.context() as mp:
+        mp.setattr(os, "replace", race_inplace_across_replace)
+        with pytest.raises(ValueError, match="local manifest changed before binding"):
+            composition_updates._bind_parent_save(
+                ws2, r.dimension, r.authority, NAMESPACE, "parent", r.baseline, "Catalog",
+                r.private, orig_manifest_obj, pol_sha, False, r.baseline, prev_op, (),
+                live_root_sha, new_manifest_bytes,
+            )
+    assert raced["done"]
+    assert len(manifest2.read_bytes()) == len(big_edit)
+    assert manifest2.read_bytes() == big_edit
 
 
 @pytest.mark.integration

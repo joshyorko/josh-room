@@ -381,19 +381,20 @@ def _rfc3339_ns(value):
         return None
 
 
-def _subtree_live_stats_match_entries(rel_dir, records, new_entries):
-    """Return True only if every live regular file under rel_dir matches new_entries stat metadata."""
-    if not isinstance(new_entries, dict):
-        return False
-    prefix = rel_dir + '/'
+def _mismatched_stat_ancestors(records, new_entries):
+    """Return the set of directory paths containing any live file with missing or mismatched stat in new_entries.
+
+    Computed once in O(total entries * depth) so subtree checks are O(1) lookups.
+    """
+    ancestors: set[str] = set()
+    has_entries = isinstance(new_entries, dict)
     for path, rec in records.items():
-        if not path.startswith(prefix) or not stat.S_ISREG(rec[2]):
+        if path == '.' or not stat.S_ISREG(rec[2]):
             continue
-        entry = new_entries.get(path)
-        if entry is None:
-            return False
+        entry = new_entries.get(path) if has_entries else None
         if (
-            entry.inode is None
+            entry is None
+            or entry.inode is None
             or entry.mtime_ns is None
             or entry.ctime_ns is None
             or entry.inode != rec[1]
@@ -401,8 +402,10 @@ def _subtree_live_stats_match_entries(rel_dir, records, new_entries):
             or entry.mtime_ns != rec[4]
             or entry.ctime_ns != rec[5]
         ):
-            return False
-    return True
+            parts = path.split('/')
+            for depth in range(1, len(parts)):
+                ancestors.add('/'.join(parts[:depth]))
+    return ancestors
 
 
 def _verify_captured_child_bytes(
@@ -430,6 +433,7 @@ def _verify_captured_child_bytes(
         if plan['content_sha256'] != baseline_content:
             raise ValueError('saved child bytes differ from approved inventory')
         return
+    dirty_ancestors = _mismatched_stat_ancestors(records, new_entries)
     stack = [('', prev_tree_id, new_tree_id)]
     while stack:
         prefix, prev_tid, new_tid = stack.pop()
@@ -446,7 +450,7 @@ def _verify_captured_child_bytes(
                     if isinstance(prev_node, dict) and prev_node.get('type') == 'dir'
                     else None
                 )
-                if sub_new != sub_prev or not _subtree_live_stats_match_entries(rel, records, new_entries):
+                if sub_new != sub_prev or rel in dirty_ancestors:
                     stack.append((rel, sub_prev, sub_new))
             elif ntype == 'file':
                 new_content = node.get('content') or []
@@ -1308,20 +1312,27 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                         ):
                             raise ValueError('Catalog was saved, but its local manifest changed before binding')
                         os.replace(temporary, held / MANIFEST)
-                        # Detect an in-place write to orig_fd raced across os.replace and restore it.
+                        # Detect an in-place write to orig_fd raced across os.replace and restore
+                        # the full file without truncation (streaming to EOF).
                         # Note: unlinking orig_fd via os.replace updates st_ctime_ns (st_nlink 1->0),
-                        # so compare bytes, size, and mtime_ns rather than ctime_ns.
+                        # so compare size, mtime_ns, and full bytes rather than ctime_ns.
                         after_orig_stat = os.fstat(orig_fd)
-                        raced_bytes = os.pread(orig_fd, MAX_BYTES + 1, 0)
+                        raced_probe = os.pread(orig_fd, len(orig_bytes) + 1, 0)
                         if (
                             after_orig_stat.st_size != orig_stat.st_size
                             or after_orig_stat.st_mtime_ns != orig_stat.st_mtime_ns
-                            or raced_bytes != orig_bytes
+                            or raced_probe != orig_bytes
                         ):
                             with tempfile.NamedTemporaryFile(prefix='.catalog-restore-', dir=held, delete=False) as restore_handle:
                                 restore_tmp = Path(restore_handle.name)
                                 try:
-                                    restore_handle.write(raced_bytes)
+                                    offset = 0
+                                    while True:
+                                        chunk = os.pread(orig_fd, 1024 * 1024, offset)
+                                        if not chunk:
+                                            break
+                                        restore_handle.write(chunk)
+                                        offset += len(chunk)
                                     restore_handle.flush()
                                     os.fsync(restore_handle.fileno())
                                     restore_tmp.chmod(stat.S_IMODE(after_orig_stat.st_mode))

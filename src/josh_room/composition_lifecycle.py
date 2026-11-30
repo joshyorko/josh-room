@@ -759,10 +759,9 @@ def _composition_cache_directory(
     ):
         raise ValueError("composition cache must be outside the capture workspace")
     if sys.platform.startswith("linux") and (resolved_workspace is not None or resolved_private is not None):
-        # Create missing cache directories step-by-step via dir_fd + O_NOFOLLOW so a concurrent
-        # ancestor symlink redirect cannot cause mkdir to create directories inside the workspace.
-        from .private_paths import protect_private_directory
-
+        # Create missing cache directories step-by-step via dir_fd + O_NOFOLLOW and apply
+        # permissions directly through the held fd so a concurrent ancestor symlink redirect
+        # cannot create or chmod any directory inside the workspace.
         ws_dev_ino = None
         if resolved_workspace is not None and resolved_workspace.exists():
             ws_st = resolved_workspace.lstat()
@@ -815,7 +814,12 @@ def _composition_cache_directory(
                 final_path == resolved_private or final_path.is_relative_to(resolved_private)
             ):
                 raise ValueError("composition cache and private runtime directory must be separate")
-            protect_private_directory(directory)
+            final_st = os.fstat(cur_fd)
+            if not stat.S_ISDIR(final_st.st_mode) or final_st.st_uid != os.geteuid():
+                raise ValueError("composition cache directory ownership is unsafe")
+            os.fchmod(cur_fd, 0o700)
+            if os.fstat(cur_fd).st_mode & 0o077:
+                raise ValueError("composition cache directory permissions are unsafe")
             return directory
         finally:
             os.close(cur_fd)
