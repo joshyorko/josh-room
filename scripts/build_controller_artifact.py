@@ -14,7 +14,7 @@ import tempfile
 from pathlib import Path
 
 SHA256_LENGTH = 64
-RCC_RELEASE = re.compile(r"^v18\.19\.\d+$")
+RCC_RELEASE = re.compile(r"^v18\.(?:19\.\d+|20\.0)$")
 RCC_ASSETS = {"linux-x64": "rcc-linux64", "win32-x64": "rcc-windows64.exe"}
 
 
@@ -53,7 +53,7 @@ def load_manifest(path: Path) -> dict:
         raise ValueError("controller artifact manifest schema must be 1")
     expected_rcc = value.get("rcc", {}).get("version")
     if not isinstance(expected_rcc, str) or not RCC_RELEASE.fullmatch(expected_rcc):
-        raise ValueError("controller artifact manifest requires an allowlisted RCC v18.19.x release")
+        raise ValueError("controller artifact manifest requires an allowlisted RCC release")
     controller = value.get("controller", {})
     if not controller.get("artifact_asset") and not controller.get("artifact_assets"):
         raise ValueError("controller artifact manifest is missing artifact asset naming")
@@ -63,7 +63,7 @@ def load_manifest(path: Path) -> dict:
 def resolve_rcc_pin(manifest: dict, platform: str, checksum: str | None = None) -> dict:
     expected_rcc = manifest.get("rcc", {}).get("version")
     if not isinstance(expected_rcc, str) or not RCC_RELEASE.fullmatch(expected_rcc):
-        raise ValueError("controller artifact manifest requires an allowlisted RCC v18.19.x release")
+        raise ValueError("controller artifact manifest requires an allowlisted RCC release")
     pin = manifest.get("rcc", {}).get("platforms", {}).get(platform)
     if not isinstance(pin, dict):
         raise TypeError(f"no RCC pin for {platform}")
@@ -82,7 +82,7 @@ def resolve_rcc_pin(manifest: dict, platform: str, checksum: str | None = None) 
 def _reports_expected_rcc_version(output: str, expected: str) -> bool:
     found = {
         f"v{match.group(1)}"
-        for match in re.finditer(r"(?<![A-Za-z0-9.])v?(18\.19\.\d+)(?![A-Za-z0-9.])", output)
+        for match in re.finditer(r"(?<![A-Za-z0-9.])v?(18\.(?:19\.\d+|20\.0))(?![A-Za-z0-9.])", output)
     }
     return found == {expected}
 
