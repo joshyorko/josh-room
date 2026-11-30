@@ -502,9 +502,10 @@ async function main() {
         { env: environment, stdio: ["ignore", "pipe", "inherit"], encoding: "utf8", timeout: 240000 },
       ).trim());
       const documentedWindowsLimitation = platform === "win32-x64"
-        && manifest.jat.release_tag === "v0.1.22-jat-runtime"
-        && manifest.jat.git_sha === "1d757a5ab75e82c4132e6356e382290c31af7ebd"
-        && jat.artifact === "sha256:9f09e2e2774d0b91473135af92ad7ec89f1f4244db8be271b0011764622e0bc9"
+        && haulerRoundTrip.jat_release_tag === manifest.jat.release_tag
+        && haulerRoundTrip.jat_source_sha === manifest.jat.git_sha
+        && haulerRoundTrip.jat_artifact === jat.artifact
+        && haulerRoundTrip.hauler_sha256 === "c813a4917f20ce96a75ba661ef44144aa917f5582ff23ef72253a65681b583a1"
         && haulerRoundTrip.status === "known-limitation"
         && haulerRoundTrip.issue === "hauler-dev/hauler#916"
         && haulerRoundTrip.native_windows_oci_pull === "not-passed";

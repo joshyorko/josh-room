@@ -55,6 +55,14 @@ freezes. Native component capture uses the selected managed RCC version.
 Recovery of v18.19.12 components still checks the original archive and artifact
 identities and verifies acquisition without rebuilding.
 
+JAT v0.1.24 carries the same affected Windows Hauler binary as v0.1.22.
+The Windows OCI round trip still runs. Only the exact published runtime
+identity, binary digest, and observed blob-upload failure can record the
+[Hauler #916](https://github.com/hauler-dev/hauler/issues/916) limitation.
+Native Windows OCI pull remains unqualified. File-only Serve and portable
+recovery remain required on Windows, and Linux still runs the full OCI
+round trip.
+
 ## RCC v18.19.12 adoption
 
 The 1.0.4 candidate consumes published [RCC v18.19.12](https://github.com/joshyorko/rcc/releases/tag/v18.19.12),
@@ -84,7 +92,7 @@ The [upstream issue](https://github.com/hauler-dev/hauler/issues/916) and
 [controlled native Windows A/B](https://github.com/joshyorko/josh-all-the-things/actions/runs/45994681751/job/140491000109)
 explain the limitation, not successful native Windows OCI serving. Release
 notes must retain this distinction. The older v0.1.21-only historical exception
-is separate; other JAT versions receive no new exception.
+is separate. The v0.1.24 case is documented above.
 
 ## RCC v18.19.11 adoption
 
