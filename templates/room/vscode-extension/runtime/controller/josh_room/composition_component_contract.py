@@ -57,7 +57,11 @@ def verify_component_snapshots(store, descriptor, private):
     value = descriptor.to_dict()
     if not any(value["components"].values()):
         return
-    repository = store.open_existing()
+    repository = (
+        store.repository_info
+        if getattr(store, "_repository_info", None) is not None
+        else store.open_existing()
+    )
     workspace = value["workspace"]
     if (repository.repository_id != workspace["repository_id"]
             or repository.repository_format != workspace["repository_format"]):

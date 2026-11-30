@@ -62,7 +62,7 @@ def dimension_binding(dimension, domain):
 class CompositionAuthority:
     """Specific S3-compatible encrypted CAS; deliberately no deletion API."""
 
-    def __init__(self, backend, dimension, namespace, material, private_dir):
+    def __init__(self, backend, dimension, namespace, material, private_dir, *, receipt_dir=None):
         self.client = backend.client
         self.bucket = dimension.bucket
         self.namespace = namespace
@@ -70,6 +70,7 @@ class CompositionAuthority:
         self.binding = dimension_binding(dimension, material.encryption_domain_id)
         self.material = material
         self.private = Path(private_dir)
+        self.receipt_dir = Path(receipt_dir) if receipt_dir is not None else self.private / "composition-receipts"
         self.recipients = list(
             dict.fromkeys([material.recipient, *material.keyset.recovery_recipients])
         )

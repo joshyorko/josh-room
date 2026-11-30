@@ -958,6 +958,7 @@ class ResticStore:
         on_progress: Callable[[BackupProgress], None] | None = None,
         cancellation: CancellationToken | None = None,
         tags: tuple[str, ...] = (),
+        skip_if_unchanged: bool = True,
     ) -> BackupSummary:
         self._require_initialized()
         root = self._validate_workspace(workspace, excludes)
@@ -969,7 +970,9 @@ class ResticStore:
             raise ResticStoreError(ResticStoreErrorCode.CANCELLED)
         # Restic otherwise auto-selects a matching snapshot from another Room.
         force_scan = parent is None or sys.platform.startswith("win")
-        args = ["backup", "--json", "--skip-if-unchanged", "--no-scan"]
+        args = ["backup", "--json", "--no-scan"]
+        if skip_if_unchanged:
+            args.append("--skip-if-unchanged")
         args.extend(self._tag_args(tags))
         if force_scan:
             args.append("--force")

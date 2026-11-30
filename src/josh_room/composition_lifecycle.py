@@ -6,6 +6,7 @@ import copy
 import errno
 import fnmatch
 import hashlib
+import inspect
 import os
 import secrets
 import shutil
@@ -702,6 +703,47 @@ def _staging_space_error(required, available):
         f"The largest safe staging location has {available / gib:.2f} GiB free.")
 
 
+def _composition_cache_directory(
+    dimension,
+    encryption_domain_id,
+    namespace,
+    repository,
+    *,
+    cache_root=None,
+):
+    from .encryption_domain import physical_bucket_identity
+    from .room_store_bridge import _private_cache
+
+    if cache_root is None:
+        if os.name == "nt":
+            base = (
+                Path(os.environ.get("LOCALAPPDATA", Path.home() / "AppData" / "Local"))
+                / "josh-room"
+                / "cache"
+            )
+        else:
+            base = (
+                Path(os.environ.get("XDG_CACHE_HOME", Path.home() / ".cache"))
+                / "josh-room"
+            )
+    else:
+        base = Path(cache_root)
+    scope = {
+        "provider": dimension.provider,
+        "connection_id": dimension.connection_id or dimension.dimension_id,
+        "dimension_id": dimension.dimension_id,
+        "encryption_domain_id": encryption_domain_id,
+        "physical_bucket": physical_bucket_identity(
+            dimension.provider, dimension.endpoint, dimension.bucket
+        ),
+        "namespace": namespace,
+        "repository": repository,
+    }
+    directory = base / "composition-store" / plan_digest(scope)
+    _private_cache(directory)
+    return directory
+
+
 @contextmanager
 def provider_runtime(instance, dimension, material, namespace, *, authority_session=None, authority_only=False,
                      capture_workspace=None, staging_bytes=0):
@@ -725,6 +767,7 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
     legacy = _repository_locator(dimension)
     root = legacy.rsplit("/room-store/v1", 1)[0]
     repository = root + "/" + namespace_prefix(namespace) + "payload-restic-v1"
+    receipt_dir = Path(instance) / "composition-receipts"
     with _private_operation_directory() as private, ExitStack() as staging:
         authority = CompositionAuthority(
             _create_backend(dimension, instance),
@@ -732,6 +775,7 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
             namespace,
             material,
             private,
+            receipt_dir=receipt_dir,
         )
         if authority_only:
             yield authority, None, private
@@ -749,8 +793,21 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
                 payload = Path(staging.enter_context(tempfile.TemporaryDirectory(
                     prefix="josh-room-catalog-", dir=alternative)))
         password = private / "password"
-        cache = private / "cache"
-        cache.mkdir(mode=0o700)
+        cache = _composition_cache_directory(
+            dimension, material.encryption_domain_id, namespace, repository
+        )
+        resolved_cache = cache.resolve()
+        resolved_private = private.resolve()
+        if (
+            resolved_cache == resolved_private
+            or resolved_cache.is_relative_to(resolved_private)
+            or resolved_private.is_relative_to(resolved_cache)
+        ):
+            raise ValueError("composition cache and private runtime directory must be separate")
+        if capture_workspace is not None:
+            resolved_workspace = Path(capture_workspace).resolve()
+            if resolved_cache == resolved_workspace or resolved_cache.is_relative_to(resolved_workspace):
+                raise ValueError("composition cache must be outside the capture workspace")
         executable = _verified_restic_executable(
             runtime_root=Path(instance).parent / "josh-room-runtime", install=True
         )
@@ -818,6 +875,16 @@ def _content_digest(root):
     return digest.hexdigest()
 
 
+def _store_entries(store, snapshot_id, *, expected_tree_id=None):
+    if expected_tree_id is not None:
+        params = inspect.signature(store.entries).parameters
+        if "expected_tree_id" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            return store.entries(snapshot_id, expected_tree_id=expected_tree_id)
+    return store.entries(snapshot_id)
+
+
 def _capture(root, store, private, slot, dimension, domain, *, claim, parent=None, inherited_policy=None,
              component_options=None, component_workspace=None, component_claim=None):
     from .room_store_bridge import _room_version, _source_platform
@@ -830,27 +897,56 @@ def _capture(root, store, private, slot, dimension, domain, *, claim, parent=Non
     prior = store.snapshots(tags=tag)
     if len(prior) > 1:
         raise ValueError("ambiguous capture inventory; no snapshot was deleted")
-    excludes = private / "excludes"
+    excludes = private / ("excludes-" + uuid.uuid4().hex)
     excludes.write_text("\n".join(policy.resolved_restic_excludes(root)) + "\n")
-    if prior:
-        snapshot = store.snapshot(prior[0].snapshot_id)
-        summary = store.snapshot_backup_summary(snapshot.snapshot_id)
-        proof = private / ("capture-reconcile-" + uuid.uuid4().hex)
-        _validate_snapshot_entries(store.entries(snapshot.snapshot_id))
-        store.restore(snapshot.snapshot_id, proof)
-        if _content_digest(proof) != _content_digest(root):
-            raise ValueError(
-                "interrupted capture differs from approved payload; preserve namespace"
+    reused_parent_snapshot = False
+    try:
+        if prior:
+            snapshot = store.snapshot(prior[0].snapshot_id)
+            summary = store.snapshot_backup_summary(snapshot.snapshot_id)
+            proof = private / ("capture-reconcile-" + uuid.uuid4().hex)
+            _validate_snapshot_entries(_store_entries(store, snapshot.snapshot_id, expected_tree_id=snapshot.tree_id))
+            store.restore(snapshot.snapshot_id, proof)
+            if _content_digest(proof) != _content_digest(root):
+                raise ValueError(
+                    "interrupted capture differs from approved payload; preserve namespace"
+                )
+        else:
+            claim()
+            parent_snapshot_id = parent.to_dict()['workspace']['snapshot_id'] if parent else None
+            backup_params = inspect.signature(store.backup).parameters
+            backup_extra = (
+                {"skip_if_unchanged": False}
+                if "skip_if_unchanged" in backup_params
+                or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in backup_params.values())
+                else {}
             )
-    else:
-        claim()
-        summary = store.backup(root, parent=parent.to_dict()['workspace']['snapshot_id'] if parent else None,
-                               excludes=excludes, tags=tag)
-        snapshot = store.snapshot(summary.snapshot_id)
+            summary = store.backup(
+                root,
+                parent=parent_snapshot_id,
+                excludes=excludes,
+                tags=tag,
+                **backup_extra,
+            )
+            if summary.snapshot_id is None:
+                if parent is None or summary.force_scan:
+                    raise ValueError("Restic reported a no-op without a verified parent snapshot")
+                if summary.effective_parent_id != parent_snapshot_id:
+                    raise ValueError("Restic no-op parent differs from selected baseline")
+                snapshot = store.snapshot(parent_snapshot_id)
+                if snapshot.tree_id != parent.to_dict()["workspace"]["tree_id"]:
+                    raise ValueError("selected parent tree differs from repository")
+                reused_parent_snapshot = True
+            else:
+                snapshot = store.snapshot(summary.snapshot_id)
+    finally:
+        excludes.unlink(missing_ok=True)
     expected_parent = parent.to_dict()['workspace']['snapshot_id'] if parent else None
-    if snapshot.parent_snapshot_id != expected_parent:
+    if not reused_parent_snapshot and snapshot.parent_snapshot_id != expected_parent:
         raise ValueError("captured snapshot ancestry differs from selected baseline")
-    entries = _validate_snapshot_entries(store.entries(snapshot.snapshot_id))
+    entries = _validate_snapshot_entries(
+        _store_entries(store, snapshot.snapshot_id, expected_tree_id=snapshot.tree_id)
+    )
     after = scan_workspace_for_status(root)
     if (
         before.signature != after.signature
@@ -859,8 +955,16 @@ def _capture(root, store, private, slot, dimension, domain, *, claim, parent=Non
         raise ValueError(
             "source changed during capture; retained snapshot requires reconciliation"
         )
-    if set(entries) - {"."} != set(before.paths):
+    logical_bytes = sum(
+        row.size or 0 for row in entries.values() if row.entry_type == "file"
+    )
+    if set(entries) - {"."} != set(before.paths) or logical_bytes != before.logical_bytes:
         raise ValueError("captured inventory differs from validated source")
+    repository_info = (
+        store.repository_info
+        if getattr(store, "_repository_info", None) is not None
+        else store.open_existing()
+    )
     value = {
         "format_version": 1,
         "payload_kind": "room-store-v1",
@@ -873,7 +977,7 @@ def _capture(root, store, private, slot, dimension, domain, *, claim, parent=Non
         "capture_mode": policy.capture_mode,
         "workspace": {
             "engine": "restic",
-            "repository_id": store.open_existing().repository_id,
+            "repository_id": repository_info.repository_id,
             "repository_format": 2,
             "snapshot_id": snapshot.snapshot_id,
             "tree_id": snapshot.tree_id,
@@ -1596,6 +1700,80 @@ def _restore(
     return result
 
 
+def _record_restored_receipt(
+    authority,
+    destination,
+    *,
+    kind,
+    namespace,
+    repository_id,
+    record,
+    descriptor,
+    manifest_sha256=None,
+    root_files_only=False,
+):
+    receipt_dir = getattr(authority, "receipt_dir", None)
+    if receipt_dir is None:
+        return
+    from .composition_receipt import write_composition_receipt
+
+    workspace = Path(os.path.abspath(destination))
+    value = descriptor.to_dict()
+    fd = _directory(workspace)
+    try:
+        source_identity = [os.fstat(fd).st_dev, os.fstat(fd).st_ino]
+        policy = load_capture_policy(workspace, directory_fd=fd)
+        if policy.sha256 != value["capture_policy_sha256"] or policy.capture_mode != value["capture_mode"]:
+            return
+        scan = (
+            _catalog_root_scan(policy, fd, [])
+            if kind == "parent" and root_files_only
+            else scan_workspace_for_status(workspace)
+        )
+        records = _records(workspace, scan.paths, fd)
+        evidence_records = {**records, ".": records["."][:3]}
+        after = (
+            _catalog_root_scan(policy, fd, [])
+            if kind == "parent" and root_files_only
+            else scan_workspace_for_status(workspace)
+        )
+        if after.signature != scan.signature or after.capture_policy_sha256 != policy.sha256:
+            return
+        if kind == "parent":
+            from .composition_safety import MAX_BYTES
+            from .composition_updates import _read_regular
+
+            raw_manifest = _read_regular(fd, MANIFEST, MAX_BYTES)
+            if hashlib.sha256(raw_manifest).hexdigest() != manifest_sha256:
+                return
+    except (OSError, ValueError, RuntimeError):
+        return
+    finally:
+        os.close(fd)
+    write_composition_receipt(
+        receipt_dir,
+        workspace,
+        binding=authority.binding,
+        namespace=namespace,
+        repository_id=repository_id,
+        kind=kind,
+        room_id=value["room_id"],
+        snapshot_id=value["logical_jat_id"],
+        descriptor_sha256=record["ciphertext_sha256"],
+        workspace_snapshot_id=value["workspace"]["snapshot_id"],
+        tree_id=value["workspace"]["tree_id"],
+        capture_mode=value["capture_mode"],
+        capture_policy_sha256=value["capture_policy_sha256"],
+        components=value["components"],
+        source_identity=source_identity,
+        source_signature=scan.signature,
+        source_records_sha256=plan_digest(evidence_records),
+        content_sha256=None,
+        manifest_sha256=manifest_sha256 if kind == "parent" else None,
+        root_files_only=root_files_only if kind == "parent" else None,
+    )
+
+
 def _hydrate_pinned_child(dimension, namespace, root, authority, store, repository,
                           private, catalog, state, child, pin, parent_current):
     policy = load_capture_policy(root)
@@ -1681,6 +1859,16 @@ def _hydrate_pinned_child(dimension, namespace, root, authority, store, reposito
         parent_current,
         namespace,
     )
+    if not result.get("local_changes"):
+        _record_restored_receipt(
+            authority,
+            target,
+            kind="child",
+            namespace=namespace,
+            repository_id=repository.repository_id,
+            record=record,
+            descriptor=descriptor,
+        )
     return {
         "ok": True,
         "status": "hydrated",
@@ -1759,6 +1947,18 @@ def hydrate_composition(
                 catalog.body["projects"][room]["display_name"],
                 namespace=namespace,
             )
+            if not result.get("local_changes"):
+                _record_restored_receipt(
+                    authority,
+                    destination,
+                    kind="parent",
+                    namespace=namespace,
+                    repository_id=repository.repository_id,
+                    record=parent_record,
+                    descriptor=parent_descriptor,
+                    manifest_sha256=operation["manifest_sha256"],
+                    root_files_only=envelope["request"].get("root_files_only", False),
+                )
         else:
             root = Path(os.path.abspath(destination))
             fd = _directory(root)
@@ -1805,7 +2005,13 @@ def hydrate_composition(
                 != parent_workspace["tree_id"]
             ):
                 raise ValueError("parent snapshot tree differs from descriptor")
-            _validate_snapshot_entries(store.entries(parent_workspace["snapshot_id"]))
+            _validate_snapshot_entries(
+                _store_entries(
+                    store,
+                    parent_workspace["snapshot_id"],
+                    expected_tree_id=parent_workspace["tree_id"],
+                )
+            )
             store.restore(parent_workspace["snapshot_id"], proof)
             raw = (proof / MANIFEST).read_bytes()
             if hashlib.sha256(raw).hexdigest() != operation["manifest_sha256"]:

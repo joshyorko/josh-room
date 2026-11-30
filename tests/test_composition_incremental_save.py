@@ -1,0 +1,468 @@
+"""Incremental Catalog Save & child Save parity regressions (issue #254).
+
+Uses real pinned Restic 0.19.1 + real age with synthetic data and deterministic
+operation/byte-count assertions. No production storage or network access.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+from collections import Counter
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from test_composition_live_tools import DOMAIN, NAMESPACE, SQLiteS3
+
+from josh_room import composition_lifecycle, composition_updates
+from josh_room.composition_authority import CompositionAuthority
+from josh_room.composition_lifecycle import (
+    _composition_cache_directory,
+    capture_plan,
+    hydrate_composition,
+    provider_runtime,
+    save_composition,
+)
+from josh_room.composition_updates import save_catalog_workspace, save_child
+from josh_room.config import DimensionConfig
+from josh_room.crypto import derive_recipient, generate_identity
+from josh_room.restic_store import BackupSummary, ResticStore, SnapshotInfo
+from josh_room.workspace_state import context_status, local_status
+
+pytest_plugins = ("test_composition_live_tools",)
+
+
+class CounterProbe:
+    """Record exact Restic subprocesses, restores, staging copies, and bytes."""
+
+    def __init__(self, monkeypatch):
+        self.reset()
+        orig_spawn = ResticStore._spawn
+        orig_restore = ResticStore.restore
+        orig_backup = ResticStore.backup
+        orig_copy = composition_lifecycle._copy_paths
+
+        def wrapped_spawn(store_self, args, *, cwd=None):
+            cmd = args[2] if args and args[0] == "-o" and len(args) >= 3 else (args[0] if args else "unknown")
+            self.restic_cmds[cmd] += 1
+            return orig_spawn(store_self, args, cwd=cwd)
+
+        def wrapped_restore(store_self, snapshot_id, destination):
+            self.restore_calls += 1
+            result = orig_restore(store_self, snapshot_id, destination)
+            for root, _dirs, files in os.walk(destination):
+                for name in files:
+                    path = Path(root) / name
+                    if not path.is_symlink():
+                        self.restore_bytes += path.stat().st_size
+            return result
+
+        def wrapped_backup(store_self, *args, **kwargs):
+            self.backup_calls += 1
+            summary = orig_backup(store_self, *args, **kwargs)
+            self.backup_data_added += summary.data_added
+            return summary
+
+        def wrapped_copy(source, target, paths, *args, **kwargs):
+            self.staging_copy_calls += 1
+            result = orig_copy(source, target, paths, *args, **kwargs)
+            for rel in paths:
+                path = Path(target) / rel
+                if path.is_file() and not path.is_symlink():
+                    self.staging_bytes_copied += path.stat().st_size
+            return result
+
+        monkeypatch.setattr(ResticStore, "_spawn", wrapped_spawn)
+        monkeypatch.setattr(ResticStore, "restore", wrapped_restore)
+        monkeypatch.setattr(ResticStore, "backup", wrapped_backup)
+        monkeypatch.setattr(composition_lifecycle, "_copy_paths", wrapped_copy)
+        monkeypatch.setattr(composition_updates, "_copy_paths", wrapped_copy)
+
+    def reset(self):
+        self.restic_cmds = Counter()
+        self.restore_calls = 0
+        self.restore_bytes = 0
+        self.backup_calls = 0
+        self.backup_data_added = 0
+        self.staging_copy_calls = 0
+        self.staging_bytes_copied = 0
+
+
+@pytest.fixture
+def multi_child_runtime(tmp_path):
+    if not all(shutil.which(tool) for tool in ("restic", "age", "age-keygen")):
+        pytest.skip("requires actual local Restic and age")
+    executable = os.environ.get("JOSH_ROOM_TEST_RESTIC", shutil.which("restic"))
+    version = subprocess.run([executable, "version"], capture_output=True, text=True, check=False)
+    if version.returncode or version.stdout.split()[:2] != ["restic", "0.19.1"]:
+        pytest.skip("requires the repository-pinned Restic 0.19.1; set JOSH_ROOM_TEST_RESTIC")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    receipt_dir = tmp_path / "receipts"
+    receipt_dir.mkdir(mode=0o700)
+    cache_dir = tmp_path / "cache"
+    cache_dir.mkdir(mode=0o700)
+    identity = generate_identity(private / "op.age")
+    recovery = generate_identity(private / "rec.age")
+    material = SimpleNamespace(
+        identity=identity,
+        recipient=derive_recipient(identity),
+        encryption_domain_id=DOMAIN,
+        keyset=SimpleNamespace(recovery_recipients=(derive_recipient(recovery),)),
+    )
+    dimension = DimensionConfig(
+        "dimension", "Synthetic", "minio", "https://storage.example.invalid",
+        "synthetic-bucket", "synthetic-profile",
+        encryption_domain_id=DOMAIN, connection_id="connection",
+    )
+    transport = SQLiteS3(tmp_path / "objects.sqlite")
+    authority = CompositionAuthority(
+        SimpleNamespace(client=transport), dimension, NAMESPACE, material, private, receipt_dir=receipt_dir
+    )
+
+    def factory(secret):
+        pw = private / "password"
+        pw.write_text(secret)
+        pw.chmod(0o600)
+        return ResticStore(
+            repository=tmp_path / "comp-repo",
+            password_file=pw,
+            cache_dir=cache_dir,
+            executable=executable,
+        )
+
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "notes.txt").write_text("parent root note\n")
+    for name in ("a", "b", "c", "d"):
+        (source / name).mkdir()
+        (source / name / "file.txt").write_bytes(f"child {name} original payload\n".encode() * 64)
+        (source / name / "extra.bin").write_bytes(os.urandom(16 * 1024))
+    assignments = [
+        {"path": ".", "outcome": "local-only"},
+        {"path": "notes.txt", "outcome": "parent"},
+        {"path": "a", "outcome": "child"},
+        {"path": "b", "outcome": "child"},
+        {"path": "c", "outcome": "child"},
+        {"path": "d", "outcome": "child"},
+    ]
+    preview = capture_plan(source, dimension, NAMESPACE, "parent", assignments)
+    saved = save_composition(source, dimension, NAMESPACE, "parent", assignments, preview["approval_sha256"], authority, factory, private)
+    baseline = saved["parent_snapshot_id"]
+    root = tmp_path / "entered"
+    hydrate_composition(dimension, NAMESPACE, "parent", baseline, root, authority, factory, private)
+    children = {}
+    # Hydrate a, b, c; leave d unhydrated/missing.
+    for name in ("a", "b", "c"):
+        children[name] = hydrate_composition(dimension, NAMESPACE, "parent", baseline, root, authority, factory, private, child_path=name)
+    yield SimpleNamespace(
+        tmp=tmp_path, root=root, baseline=baseline, children=children,
+        dimension=dimension, authority=authority, factory=factory,
+        private=private, receipt_dir=receipt_dir, cache_dir=cache_dir,
+        transport=transport, executable=executable,
+    )
+    transport.db.close()
+
+
+def test_composition_cache_directory_is_private_and_isolated_by_scope(tmp_path):
+    dim_a = DimensionConfig(
+        "dim-a", "A", "minio", "https://storage-a.example.invalid", "bucket-a", "prof-a",
+        encryption_domain_id=DOMAIN, connection_id="conn-a",
+    )
+    dim_b = DimensionConfig(
+        "dim-b", "B", "minio", "https://storage-b.example.invalid", "bucket-b", "prof-b",
+        encryption_domain_id=DOMAIN, connection_id="conn-b",
+    )
+    ns1 = "1" * 32
+    ns2 = "2" * 32
+    repo1 = f"s3:https://storage-a.example.invalid/bucket-a/composition/v1/{ns1}/payload-restic-v1"
+    repo2 = f"s3:https://storage-a.example.invalid/bucket-a/composition/v1/{ns2}/payload-restic-v1"
+    repo_b = f"s3:https://storage-b.example.invalid/bucket-b/composition/v1/{ns1}/payload-restic-v1"
+    c1 = _composition_cache_directory(dim_a, DOMAIN, ns1, repo1, cache_root=tmp_path)
+    c1_again = _composition_cache_directory(dim_a, DOMAIN, ns1, repo1, cache_root=tmp_path)
+    c2 = _composition_cache_directory(dim_a, DOMAIN, ns2, repo2, cache_root=tmp_path)
+    c3 = _composition_cache_directory(dim_a, "00000000-0000-4000-8000-000000000002", ns1, repo1, cache_root=tmp_path)
+    c4 = _composition_cache_directory(dim_b, DOMAIN, ns1, repo_b, cache_root=tmp_path)
+    assert c1 == c1_again
+    assert len({c1, c2, c3, c4}) == 4
+    for path in (c1, c2, c3, c4):
+        assert path.is_dir()
+        assert (path.stat().st_mode & 0o077) == 0
+
+
+def test_provider_runtime_uses_persistent_scoped_cache_and_receipt_dir(tmp_path, monkeypatch):
+    from josh_room import room_store_bridge
+
+    instance = tmp_path / "instance"
+    instance.mkdir(mode=0o700)
+    cache_home = tmp_path / "xdg-cache"
+    cache_home.mkdir(mode=0o700)
+    config_home = tmp_path / "xdg-config"
+    config_home.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(cache_home))
+    monkeypatch.setenv("JOSH_ROOM_CONFIG_DIR", str(config_home))
+
+    dim = DimensionConfig(
+        "dim", "Synthetic", "minio", "https://storage.example.invalid", "bucket", "prof",
+        encryption_domain_id=DOMAIN, connection_id="conn",
+    )
+    material = SimpleNamespace(
+        identity=tmp_path / "id.age",
+        recipient="age1syntheticop",
+        encryption_domain_id=DOMAIN,
+        keyset=SimpleNamespace(recovery_recipients=("age1syntheticrec",), binding="minio|https://storage.example.invalid|bucket"),
+    )
+    observed = []
+    monkeypatch.setattr(room_store_bridge, "_resolve_material", lambda d, m, s, **kw: (m, None))
+    monkeypatch.setattr(room_store_bridge, "_scope", lambda d, m: DOMAIN)
+    monkeypatch.setattr(room_store_bridge, "_create_backend", lambda d, i: SimpleNamespace(client=None))
+    monkeypatch.setattr(room_store_bridge, "_provider_environment", lambda d: {"AWS_ACCESS_KEY_ID": "a", "AWS_SECRET_ACCESS_KEY": "b"})
+    monkeypatch.setattr(room_store_bridge, "_verified_restic_executable", lambda **kw: Path("/usr/bin/true"))
+    monkeypatch.setattr(room_store_bridge, "_restic_store_factory", lambda **kw: observed.append(kw) or kw)
+
+    for _ in range(2):
+        with provider_runtime(instance, dim, material, NAMESPACE) as (authority, factory, private):
+            assert authority.receipt_dir == instance / "composition-receipts"
+            factory("A" * 43)
+            assert observed[-1]["cache_dir"] != private / "cache"
+            assert observed[-1]["cache_dir"].is_relative_to(cache_home / "josh-room" / "composition-store")
+    assert observed[0]["cache_dir"] == observed[1]["cache_dir"]
+    assert observed[0]["cache_dir"].is_dir()
+
+
+@pytest.mark.integration
+def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    probe = CounterProbe(monkeypatch)
+    args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "noop-multi", r.authority, r.factory, r.private)
+    writes_before = r.transport.writes
+
+    plan = save_catalog_workspace(*args)
+    assert plan["ok"] and not plan["changed"]
+    assert plan["children_to_update"] == []
+    assert plan["retained_missing_children"] == ["d"]
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
+
+    probe.reset()
+    applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
+    assert applied["ok"] and applied["status"] == "unchanged"
+    assert applied["snapshot_id"] == r.baseline
+    assert applied["retained_missing_children"] == ["d"]
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
+
+
+@pytest.mark.integration
+def test_one_modified_child_updates_only_changed_child_without_restoring_siblings(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    (r.root / "a/file.txt").write_text("edited child a payload\n")
+    probe = CounterProbe(monkeypatch)
+    args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "one-child-edit", r.authority, r.factory, r.private)
+    writes_before = r.transport.writes
+
+    plan = save_catalog_workspace(*args)
+    assert plan["changed"] and plan["children_to_update"] == ["a"]
+    assert plan["retained_missing_children"] == ["d"]
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
+
+    probe.reset()
+    applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
+    assert applied["ok"] and applied["status"] == "saved" and applied["marker_verified"]
+    assert applied["retained_missing_children"] == ["d"]
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    # Only the tiny parent root (notes.txt) is staged for manifest replacement; zero child files staged!
+    assert probe.staging_bytes_copied <= 128
+    assert probe.backup_calls == 2  # 1 child backup + 1 parent backup
+    # Unchanged siblings keep exact original pins.
+    assert context_status(r.root / "b")["snapshot_id"] == r.children["b"]["snapshot_id"]
+    assert context_status(r.root / "c")["snapshot_id"] == r.children["c"]["snapshot_id"]
+    assert context_status(r.root / "a")["snapshot_id"] != r.children["a"]["snapshot_id"]
+
+    # Restore both old and new Catalog points and verify exact bytes & pins.
+    for label, pin, expected_a in (("old", r.baseline, "child a original payload\n" * 64), ("new", applied["snapshot_id"], "edited child a payload\n")):
+        cold = r.tmp / f"verify-{label}"
+        hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private)
+        ca = hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private, child_path="a")
+        cb = hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private, child_path="b")
+        assert (cold / "a/file.txt").read_text() == expected_a
+        assert cb["snapshot_id"] == r.children["b"]["snapshot_id"]
+        assert not (cold / "d").exists()
+        assert (ca["snapshot_id"] == r.children["a"]["snapshot_id"]) == (label == "old")
+
+
+@pytest.mark.integration
+def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    # 1. Parent-only edit: zero child backups, zero child staging/restores.
+    (r.root / "notes.txt").write_text("edited parent root only\n")
+    probe = CounterProbe(monkeypatch)
+    args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "parent-only", r.authority, r.factory, r.private)
+    plan = save_catalog_workspace(*args)
+    assert plan["changed"] and plan["children_to_update"] == []
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0
+
+    probe.reset()
+    applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
+    assert applied["status"] == "saved" and applied["marker_verified"]
+    assert probe.restore_calls == 0
+    assert probe.backup_calls == 1  # parent only!
+    assert context_status(r.root / "a")["snapshot_id"] == r.children["a"]["snapshot_id"]
+    assert not (r.root / "d").exists()
+
+    # 2. Individual unchanged child Save: zero copies/restores/writes.
+    probe.reset()
+    writes = r.transport.writes
+    c_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "indiv-noop", r.authority, r.factory, r.private)
+    c_plan = save_child(*c_args)
+    assert not c_plan["changed"]
+    assert save_child(*c_args, approval=c_plan["approval_sha256"])["status"] == "unchanged"
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 0
+    assert r.transport.writes == writes
+
+    # 3. Individual changed child Save: zero copies/restores, parent pin unchanged.
+    (r.root / "a/file.txt").write_text("individual child edit\n")
+    probe.reset()
+    c_edit_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "indiv-edit", r.authority, r.factory, r.private)
+    ce_plan = save_child(*c_edit_args)
+    assert ce_plan["changed"]
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0
+    ce_res = save_child(*c_edit_args, approval=ce_plan["approval_sha256"])
+    assert ce_res["status"] == "saved" and not ce_res["parent_refreshed"]
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 1
+    assert context_status(r.root)["snapshot_id"] == applied["snapshot_id"]
+
+
+@pytest.mark.integration
+def test_adversarial_edits_forged_markers_bad_receipts_and_missing_backend_fail_closed(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+
+    # 1. Same-size edit with preserved mtime (ctime still changes -> must detect!)
+    target_file = r.root / "a/file.txt"
+    before_bytes = target_file.read_bytes()
+    before_stat = target_file.stat()
+    mutated = b"X" + before_bytes[1:]
+    assert len(mutated) == len(before_bytes)
+    target_file.write_bytes(mutated)
+    os.utime(target_file, ns=(before_stat.st_atime_ns, before_stat.st_mtime_ns))
+    c_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "same-size", r.authority, r.factory, r.private)
+    assert save_child(*c_args)["changed"] is True
+
+    # Restore exact bytes and test forged .josh-room.json marker on child b:
+    # Attacker edits b/file.txt AND rewrites b/.josh-room.json with new signature!
+    target_file.write_bytes(before_bytes)
+    b_file = r.root / "b/file.txt"
+    b_file.write_text("tampered content with forged marker\n")
+    from josh_room.room_store_operations import scan_workspace_for_status
+    forged_scan = scan_workspace_for_status(r.root / "b")
+    marker_path = r.root / "b/.josh-room.json"
+    marker_data = json.loads(marker_path.read_text())
+    marker_data["workspace_signature"] = forged_scan.signature
+    marker_path.write_text(json.dumps(marker_data))
+    assert local_status(r.root / "b")["state"] == "clean"  # marker claims clean!
+    b_args = (r.root / "b", r.dimension, NAMESPACE, r.children["b"]["room_id"], r.children["b"]["snapshot_id"], "forged-marker", r.authority, r.factory, r.private)
+    assert save_child(*b_args)["changed"] is True  # private receipt + live scan catch the tamper!
+
+    # 2. Mode change on child c -> detected!
+    c_file = r.root / "c/file.txt"
+    orig_mode = c_file.stat().st_mode & 0o777
+    c_file.chmod(0o755 if orig_mode != 0o755 else 0o600)
+    c_check = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], r.children["c"]["snapshot_id"], "mode-change", r.authority, r.factory, r.private)
+    assert save_child(*c_check)["changed"] is True
+    c_file.chmod(orig_mode)
+
+    # 3. Tampered / world-writable receipt -> falls back cleanly (never trusts unsafe receipt).
+    for receipt_file in r.receipt_dir.glob("*.json"):
+        receipt_file.chmod(0o666)
+    c_fallback = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], r.children["c"]["snapshot_id"], "unsafe-receipt-fallback", r.authority, r.factory, r.private)
+    probe = CounterProbe(monkeypatch)
+    res = save_child(*c_fallback)
+    assert not res["changed"]
+    assert probe.restore_calls == 1  # proved via full fallback because unsafe receipt was rejected!
+
+    # 4. Replaced workspace directory (new inode) -> falls back to full verification.
+    c_dir = r.root / "c"
+    c_backup = r.tmp / "c-copy"
+    shutil.copytree(c_dir, c_backup)
+    shutil.rmtree(c_dir)
+    shutil.move(str(c_backup), str(c_dir))
+    for receipt_file in r.receipt_dir.glob("*.json"):
+        receipt_file.chmod(0o600)
+    probe.reset()
+    assert not save_child(*c_fallback)["changed"]
+    assert probe.restore_calls == 1  # inode mismatch forced fallback!
+
+    # 5. Missing/corrupt backend snapshot -> fails closed even when receipt & cache exist!
+    orig_snapshot = ResticStore.snapshot
+    monkeypatch.setattr(
+        ResticStore, "snapshot",
+        lambda store_self, sid: SnapshotInfo(sid, "0" * 64, None, "2026-01-01T00:00:00Z", (".",)),
+    )
+    with pytest.raises(ValueError, match="tree differs"):
+        save_child(*c_fallback)
+    monkeypatch.setattr(ResticStore, "snapshot", orig_snapshot)
+
+
+def test_capture_handles_restic_noop_null_snapshot_id_safely(tmp_path, monkeypatch):
+    """_capture must never blindly call store.snapshot(None) if a backend returns snapshot_id=None."""
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    (ws / "f.txt").write_text("hello\n")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    from josh_room.logical_jat import LogicalJat
+    from josh_room.restic_store import RepositoryInfo, SnapshotEntry
+    from josh_room.workspace_policy import load_capture_policy
+
+    policy = load_capture_policy(ws)
+    parent_snap = "a" * 64
+    parent_tree = "b" * 64
+    repo_id = "c" * 64
+    parent_desc = LogicalJat.from_dict({
+        "format_version": 1, "payload_kind": "room-store-v1", "logical_jat_id": "jat-parent",
+        "dimension_id": "dim", "encryption_domain_id": DOMAIN, "room_id": "child",
+        "created_at": "2026-01-01T00:00:00Z", "capture_policy_sha256": policy.sha256,
+        "capture_mode": policy.capture_mode,
+        "workspace": {
+            "engine": "restic", "repository_id": repo_id, "repository_format": 2,
+            "snapshot_id": parent_snap, "tree_id": parent_tree, "source_path": ".",
+            "logical_bytes": 6, "data_added": 0, "data_added_packed": 0,
+        },
+        "components": {"rcc_environment": None, "homebrew_recovery": None, "hauler_content": None},
+        "source": {}, "producer": {"josh_room_version": "1.0.4", "restic_version": "0.19.1", "source_platform": "linux-x64", "restore_platforms": ["linux-x64"]},
+    })
+
+    class FakeNoopStore:
+        _repository_info = RepositoryInfo(repo_id, 2)
+        repository_info = _repository_info
+
+        def snapshots(self, **_kw):
+            return ()
+
+        def backup(self, *_a, **_kw):
+            return BackupSummary(None, 0, 0, 1, 0, 0, 6, 0, force_scan=False, effective_parent_id=parent_snap)
+
+        def snapshot(self, sid):
+            assert sid == parent_snap, "must never call snapshot(None)"
+            return SnapshotInfo(parent_snap, parent_tree, None, "2026-01-01T00:00:00Z", (".",))
+
+        def entries(self, sid, *, expected_tree_id=None):
+            return [SnapshotEntry(".", "dir", None, 0o755, None), SnapshotEntry("f.txt", "file", 6, 0o644, None)]
+
+    dim = DimensionConfig("dim", "D", "minio", "https://example.invalid", "b", "p", encryption_domain_id=DOMAIN)
+    monkeypatch.setenv("JOSH_ROOM_EXTENSION_VERSION", "1.0.4")
+    desc, _scan = composition_lifecycle._capture(
+        ws, FakeNoopStore(), private, {"room_id": "child", "logical_jat_id": "jat-next"},
+        dim, DOMAIN, claim=lambda: None, parent=parent_desc,
+    )
+    assert desc.to_dict()["workspace"]["snapshot_id"] == parent_snap
+    assert desc.to_dict()["workspace"]["tree_id"] == parent_tree
