@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
 import json
 import os
@@ -1172,6 +1173,59 @@ class ResticStore:
             rows[index] = row
             yield row
         write_inventory(self._cache_dir, self._repository, self._repository_info.repository_id, snapshot_id, snapshot.tree_id, rows)
+
+    def tree_nodes(self, tree_id: str) -> dict[str, dict[str, Any]]:
+        """Read and validate one content-addressed Restic directory tree object."""
+        self._require_initialized()
+        tree_id = _validate_snapshot_id(tree_id)
+        _code, output = self._capture(["cat", "blob", tree_id])
+        tree = _json_object(output, max_event_bytes=self._max_capture_bytes)
+        nodes = tree.get("nodes")
+        if not isinstance(nodes, list) or len(nodes) > self._max_entries:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        by_name: dict[str, dict[str, Any]] = {}
+        for node in nodes:
+            if not isinstance(node, dict):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            node_name = node.get("name")
+            if (
+                not isinstance(node_name, str) or not node_name
+                or node_name in {".", ".."} or "/" in node_name
+                or "\\" in node_name or "\x00" in node_name
+                or node_name in by_name
+            ):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            by_name[node_name] = node
+        return by_name
+
+    def verify_file_blobs(self, blob_ids: Iterable[str]) -> tuple[int, str]:
+        """Stream and cryptographically verify one file's Restic data blobs, returning (size, sha256)."""
+        self._require_initialized()
+        file_hash = hashlib.sha256()
+        total_bytes = 0
+        for raw_id in blob_ids:
+            blob_id = _validate_snapshot_id(raw_id)
+            chunk_hash = hashlib.sha256()
+            with self._process(["cat", "blob", blob_id]) as process:
+                stdout = process.stdout
+                if stdout is None:
+                    self._terminate(process)
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                try:
+                    while True:
+                        chunk = stdout.read(65536)
+                        if not chunk:
+                            break
+                        chunk_hash.update(chunk)
+                        file_hash.update(chunk)
+                        total_bytes += len(chunk)
+                except OSError:
+                    self._terminate(process)
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
+                self._raise_exit(self._wait(process))
+            if chunk_hash.hexdigest() != blob_id:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        return total_bytes, file_hash.hexdigest()
 
     def restore(self, snapshot_id: str, destination: Path) -> None:
         self._require_initialized()

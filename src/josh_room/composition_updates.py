@@ -252,10 +252,17 @@ def _readlink_relative(fd, relative):
         os.close(current)
 
 
+_GO_ALLOWED_FILEMODE_BITS = (
+    0o777 | (1 << 20) | (1 << 22) | (1 << 23) | (1 << 27) | (1 << 31)
+)
+
+
 def _go_filemode_to_posix_imode(mode: int) -> int | None:
     """Convert Go io/fs.FileMode permission + special bits to POSIX stat.S_IMODE."""
-    if mode & 0o7000:
-        # Go io/fs.FileMode leaves bits 9..11 zero; non-zero bits indicate an unknown encoding.
+    if type(mode) is not int or mode < 0 or mode > 0xFFFFFFFF:
+        return None
+    if mode & ~_GO_ALLOWED_FILEMODE_BITS:
+        # Reject unknown bits (including raw POSIX 0o7000 or non-standard Go mode bits).
         return None
     posix = mode & 0o777
     if mode & (1 << 23):  # fs.ModeSetuid
@@ -270,8 +277,8 @@ def _go_filemode_to_posix_imode(mode: int) -> int | None:
 def _entries_match_source(entries, fd, paths, records, *, ignore_paths=frozenset()):
     """Metadata-only comparison of Restic snapshot entries against live source records.
 
-    Returns True on match, False on mismatch, or None if an entry carries an
-    unsupported mode encoding that requires full baseline/post-capture proof.
+    Returns True on match, False on mismatch, or None if an entry carries a
+    missing or unsupported mode encoding that requires full proof.
     """
     entry_paths = (set(entries) - {'.'}) - set(ignore_paths)
     source_paths = set(paths) - set(ignore_paths)
@@ -301,15 +308,153 @@ def _entries_match_source(entries, fd, paths, records, *, ignore_paths=frozenset
                 return False
         else:
             return False
-        if row.mode is not None:
+        if row.mode is None:
+            unsupported = True
+        else:
             converted = _go_filemode_to_posix_imode(row.mode)
             if converted is None:
                 unsupported = True
             elif converted != perm:
                 return False
-        elif perm & 0o7000:
-            unsupported = True
     return None if unsupported else True
+
+
+def _live_file_size_and_sha256(fd, relative, records):
+    """Read and hash one live regular file through held dir fd with O_NOFOLLOW + record verification."""
+    parts = Path(relative).parts
+    current = os.dup(fd)
+    try:
+        for index, part in enumerate(parts[:-1]):
+            child_fd = os.open(
+                part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=current
+            )
+            expected_ancestor = records.get('/'.join(parts[: index + 1]))
+            if expected_ancestor is None or _record_stat(os.fstat(child_fd)) != expected_ancestor:
+                os.close(child_fd)
+                raise ValueError('child ancestor changed during post-capture verification')
+            os.close(current)
+            current = child_fd
+        info = os.stat(parts[-1], dir_fd=current, follow_symlinks=False)
+        expected = records.get(relative)
+        if expected is None or _record_stat(info) != expected or not stat.S_ISREG(info.st_mode):
+            raise ValueError('child entry changed during post-capture verification')
+        opened = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=current)
+        digest = hashlib.sha256()
+        size = 0
+        with os.fdopen(opened, 'rb') as stream:
+            if _record_stat(os.fstat(stream.fileno())) != expected:
+                raise ValueError('child file changed while opening for verification')
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                size += len(chunk)
+                digest.update(chunk)
+            if size != info.st_size or _record_stat(os.fstat(stream.fileno())) != expected:
+                raise ValueError('child file changed while verifying')
+        return size, digest.hexdigest()
+    finally:
+        os.close(current)
+
+
+def _rfc3339_ns(value):
+    if not isinstance(value, str) or 'T' not in value:
+        return None
+    from datetime import datetime
+
+    try:
+        tz_pos = value.rfind('Z')
+        if tz_pos != -1:
+            main, tz = value[:tz_pos], '+00:00'
+        else:
+            plus = value.rfind('+')
+            minus = value.rfind('-', value.index('T'))
+            split = max(plus, minus)
+            if split == -1:
+                return None
+            main, tz = value[:split], value[split:]
+        if '.' in main:
+            sec_part, frac = main.split('.', 1)
+            nanos = int(frac.ljust(9, '0')[:9])
+        else:
+            sec_part, nanos = main, 0
+        dt = datetime.fromisoformat(sec_part + tz)
+        return int(dt.timestamp()) * 1_000_000_000 + nanos
+    except (ValueError, TypeError):
+        return None
+
+
+def _verify_captured_child_bytes(
+    store, previous, descriptor, fd, records, plan, private, *, baseline_content=None, post_match=True
+):
+    """Verify newly captured child bytes match approved live source before descriptor publication.
+
+    Uses Merkle tree diff + streaming Restic blob verification for changed/added/tampered
+    files when backed by ResticStore with verified baseline content; falls back to full
+    _proof restore whenever metadata is indeterminate, baseline content is unavailable, or
+    the store adapter does not expose tree/blob verification.
+    """
+    tree_nodes = getattr(store, 'tree_nodes', None)
+    verify_blobs = getattr(store, 'verify_file_blobs', None)
+    if post_match is None or baseline_content is None or not (callable(tree_nodes) and callable(verify_blobs)):
+        verified = _proof(store, descriptor, private)
+        if _content_digest(verified) != plan['content_sha256']:
+            raise ValueError('saved child bytes differ from approved inventory')
+        return
+    prev_tree_id = previous.to_dict()['workspace']['tree_id']
+    new_tree_id = descriptor.to_dict()['workspace']['tree_id']
+    if new_tree_id == prev_tree_id:
+        if plan['content_sha256'] != baseline_content:
+            raise ValueError('saved child bytes differ from approved inventory')
+        return
+    stack = [('', prev_tree_id, new_tree_id)]
+    while stack:
+        prefix, prev_tid, new_tid = stack.pop()
+        new_nodes = tree_nodes(new_tid)
+        prev_nodes = tree_nodes(prev_tid) if prev_tid else {}
+        for name, node in new_nodes.items():
+            rel = name if not prefix else f'{prefix}/{name}'
+            prev_node = prev_nodes.get(name)
+            ntype = node.get('type')
+            if ntype == 'dir':
+                sub_new = node.get('subtree')
+                sub_prev = (
+                    prev_node.get('subtree')
+                    if isinstance(prev_node, dict) and prev_node.get('type') == 'dir'
+                    else None
+                )
+                if sub_new != sub_prev:
+                    stack.append((rel, sub_prev, sub_new))
+            elif ntype == 'file':
+                new_content = node.get('content') or []
+                prev_content = (
+                    (prev_node.get('content') or [])
+                    if isinstance(prev_node, dict) and prev_node.get('type') == 'file'
+                    else None
+                )
+                if new_content != prev_content:
+                    stored_size, stored_sha = verify_blobs(new_content)
+                    live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
+                    if (stored_size, stored_sha) != (live_size, live_sha):
+                        raise ValueError('saved child bytes differ from approved inventory')
+                elif len(new_content) == 1:
+                    live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
+                    if live_sha != new_content[0] or live_size != node.get('size'):
+                        raise ValueError('saved child bytes differ from approved inventory')
+                elif len(new_content) > 1:
+                    rec = records.get(rel)
+                    prev_mtime = _rfc3339_ns(prev_node.get('mtime')) if isinstance(prev_node, dict) else None
+                    prev_ctime = _rfc3339_ns(prev_node.get('ctime')) if isinstance(prev_node, dict) else None
+                    stat_unchanged = (
+                        rec is not None
+                        and isinstance(prev_node, dict)
+                        and prev_node.get('inode') == rec[1]
+                        and prev_node.get('size') == rec[3]
+                        and prev_mtime == rec[4]
+                        and prev_ctime == rec[5]
+                    )
+                    if not stat_unchanged:
+                        stored_size, stored_sha = verify_blobs(new_content)
+                        live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
+                        if (stored_size, stored_sha) != (live_size, live_sha):
+                            raise ValueError('saved child bytes differ from approved inventory')
 
 
 def _live_content_digest(fd, paths, records, *, overrides=None):
@@ -837,10 +982,30 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                 post_match = _entries_match_source(new_entries, fd, scan.paths, records)
                 if post_match is False:
                     raise ValueError('saved child inventory differs from approved source')
-                if post_match is None:
-                    verified = _proof(store, descriptor, private)
-                    if _content_digest(verified) != plan['content_sha256']:
-                        raise ValueError('saved child bytes differ from approved inventory')
+                known_baseline = (
+                    remote_evidence['content_sha256']
+                    if remote_evidence is not None
+                    else read_baseline_content_sha256(
+                        receipt_dir,
+                        abs_workspace,
+                        binding=authority.binding,
+                        namespace=namespace,
+                        repository_id=envelope['repository_id'],
+                        kind='child',
+                        room_id=room,
+                        snapshot_id=baseline,
+                        descriptor_sha256=record['ciphertext_sha256'],
+                        workspace_snapshot_id=prev_ws['snapshot_id'],
+                        tree_id=prev_ws['tree_id'],
+                        capture_mode=mode,
+                        capture_policy_sha256=expected_policy,
+                        components=prior_components,
+                    )
+                )
+                _verify_captured_child_bytes(
+                    store, previous, descriptor, fd, records, plan, private,
+                    baseline_content=known_baseline, post_match=post_match,
+                )
                 if _snapshot_inventory is not None:
                     _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(
                         new_ws['snapshot_id'], new_ws['tree_id'], value['created_at'], new_ws.get('parent_snapshot_id'),
@@ -1094,18 +1259,28 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                 or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino)):
             raise ValueError('Catalog was saved, but its local files changed before the marker could be updated')
         held = Path(f'/proc/{os.getpid()}/fd/{fd}')
-        if replace_manifest and _read_regular(fd, MANIFEST, MAX_BYTES) != replace_manifest:
-            with tempfile.NamedTemporaryFile(prefix='.catalog-manifest-', dir=held, delete=False) as handle:
-                temporary = Path(handle.name)
-                try:
-                    handle.write(replace_manifest)
-                    handle.flush()
-                    os.fsync(handle.fileno())
-                    if MANIFEST in p_records:
-                        temporary.chmod(stat.S_IMODE(p_records[MANIFEST][2]))
-                    os.replace(temporary, held / MANIFEST)
-                finally:
-                    temporary.unlink(missing_ok=True)
+        if replace_manifest:
+            current_manifest = _read_regular(fd, MANIFEST, MAX_BYTES)
+            if current_manifest != replace_manifest:
+                if current_manifest != canonical(original_manifest):
+                    raise ValueError('Catalog was saved, but its local manifest changed before binding')
+                with tempfile.NamedTemporaryFile(prefix='.catalog-manifest-', dir=held, delete=False) as handle:
+                    temporary = Path(handle.name)
+                    try:
+                        handle.write(replace_manifest)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+                        if MANIFEST in p_records:
+                            temporary.chmod(stat.S_IMODE(p_records[MANIFEST][2]))
+                        live_manifest_stat = os.stat(MANIFEST, dir_fd=fd, follow_symlinks=False)
+                        if (
+                            (MANIFEST in p_records and _record_stat(live_manifest_stat) != p_records[MANIFEST])
+                            or _read_regular(fd, MANIFEST, MAX_BYTES) != canonical(original_manifest)
+                        ):
+                            raise ValueError('Catalog was saved, but its local manifest changed before binding')
+                        os.replace(temporary, held / MANIFEST)
+                    finally:
+                        temporary.unlink(missing_ok=True)
         final_manifest_raw = _read_regular(fd, MANIFEST, MAX_BYTES)
         actual_manifest_sha = hashlib.sha256(final_manifest_raw).hexdigest()
         if expected_manifest_sha256 is not None and actual_manifest_sha != expected_manifest_sha256:

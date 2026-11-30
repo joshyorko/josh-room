@@ -710,6 +710,8 @@ def _composition_cache_directory(
     repository,
     *,
     cache_root=None,
+    capture_workspace=None,
+    private_dir=None,
 ):
     from .encryption_domain import physical_bucket_identity
     from .room_store_bridge import _private_cache
@@ -740,6 +742,24 @@ def _composition_cache_directory(
         "repository": repository,
     }
     directory = base / "composition-store" / plan_digest(scope)
+    # Check workspace and private-runtime containment BEFORE creating any directories on disk.
+    resolved_candidate = directory.resolve(strict=False)
+    if private_dir is not None:
+        resolved_private = Path(private_dir).resolve(strict=False)
+        if (
+            resolved_candidate == resolved_private
+            or resolved_candidate.is_relative_to(resolved_private)
+            or resolved_private.is_relative_to(resolved_candidate)
+        ):
+            raise ValueError("composition cache and private runtime directory must be separate")
+    if capture_workspace is not None:
+        resolved_workspace = Path(capture_workspace).resolve(strict=False)
+        if (
+            resolved_candidate == resolved_workspace
+            or resolved_candidate.is_relative_to(resolved_workspace)
+            or resolved_workspace.is_relative_to(resolved_candidate)
+        ):
+            raise ValueError("composition cache must be outside the capture workspace")
     _private_cache(directory)
     return directory
 
@@ -794,7 +814,12 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
                     prefix="josh-room-catalog-", dir=alternative)))
         password = private / "password"
         cache = _composition_cache_directory(
-            dimension, material.encryption_domain_id, namespace, repository
+            dimension,
+            material.encryption_domain_id,
+            namespace,
+            repository,
+            capture_workspace=capture_workspace,
+            private_dir=private,
         )
         resolved_cache = cache.resolve()
         resolved_private = private.resolve()
@@ -806,7 +831,11 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
             raise ValueError("composition cache and private runtime directory must be separate")
         if capture_workspace is not None:
             resolved_workspace = Path(capture_workspace).resolve()
-            if resolved_cache == resolved_workspace or resolved_cache.is_relative_to(resolved_workspace):
+            if (
+                resolved_cache == resolved_workspace
+                or resolved_cache.is_relative_to(resolved_workspace)
+                or resolved_workspace.is_relative_to(resolved_cache)
+            ):
                 raise ValueError("composition cache must be outside the capture workspace")
         executable = _verified_restic_executable(
             runtime_root=Path(instance).parent / "josh-room-runtime", install=True

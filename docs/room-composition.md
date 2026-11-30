@@ -164,10 +164,11 @@ Save, metadata-only unchanged verification checks live snapshot/tree identity
 and entry inventories rather than reading remote data packs, so it does not
 prove remote payload-blob recoverability; explicit **Refresh Catalog Child
 Pins** and Catalog parent publication still perform full restore proof of the
-selected child pin(s) and newly published parent snapshot. Modified children are
-backed up directly from their live workspace against their exact previous Restic
-snapshot parent (`--parent`) so unchanged siblings are never copied, restored,
-or rewritten. Legacy workspaces without private receipts fall back to full
+selected child pin(s) and newly published parent snapshot. Modified children are backed up directly from their live workspace against their
+exact previous Restic snapshot parent (`--parent`) and verified post-capture by
+checking changed/added Restic tree blobs against the approved live source
+(falling back to full restore proof when baseline evidence or mode metadata is
+indeterminate), so unchanged siblings are never copied, restored, or rewritten. Legacy workspaces without private receipts fall back to full
 verified baseline restore on first inspection (with zero side effects during
 plan) and bootstrap missing receipts on apply so subsequent Saves take the fast
 path. If private receipts are missing, unsafe, or stale, if the workspace inode,

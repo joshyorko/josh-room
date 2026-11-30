@@ -1929,7 +1929,13 @@ def dispatch(args, instance: Path) -> dict:
             encoded = getattr(args, 'component_options', None)
             options = _composition_component_options(encoded) if encoded is not None else None
             try:
-                with provider_runtime(instance, dimension, getattr(args, '_selected_encryption_material', None), args.namespace) as (authority, factory, private):
+                with provider_runtime(
+                    instance,
+                    dimension,
+                    getattr(args, '_selected_encryption_material', None),
+                    args.namespace,
+                    capture_workspace=getattr(args, 'workspace', None),
+                ) as (authority, factory, private):
                     if args.composition_command in ('plan-whole-catalog-save', 'save-whole-catalog'):
                         return save_catalog_workspace(args.workspace, dimension, args.namespace, args.parent_room,
                             args.parent_snapshot, args.operation_id, authority, factory, private,

@@ -249,6 +249,78 @@ def test_provider_runtime_uses_persistent_scoped_cache_and_receipt_dir(tmp_path,
     assert observed[0]["cache_dir"].is_dir()
 
 
+def test_provider_runtime_refuses_cache_inside_workspace_without_creating_directory(tmp_path, monkeypatch):
+    """Astra Medium #3: cache containment must fail closed BEFORE creating any directory inside workspace."""
+    from josh_room import room_store_bridge
+
+    ws = tmp_path / "workspace"
+    ws.mkdir()
+    inside_cache = ws / "nested-xdg-cache"
+    instance = tmp_path / "instance"
+    instance.mkdir(mode=0o700)
+    config_home = tmp_path / "xdg-config"
+    config_home.mkdir(mode=0o700)
+    monkeypatch.setenv("XDG_CACHE_HOME", str(inside_cache))
+    monkeypatch.setenv("JOSH_ROOM_CONFIG_DIR", str(config_home))
+    dim = DimensionConfig(
+        "dim", "Synthetic", "minio", "https://storage.example.invalid", "bucket", "prof",
+        encryption_domain_id=DOMAIN, connection_id="conn",
+    )
+    material = SimpleNamespace(
+        identity=tmp_path / "id.age",
+        recipient="age1syntheticop",
+        encryption_domain_id=DOMAIN,
+        keyset=SimpleNamespace(recovery_recipients=("age1syntheticrec",), binding="minio|https://storage.example.invalid|bucket"),
+    )
+    monkeypatch.setattr(room_store_bridge, "_resolve_material", lambda d, m, s, **kw: (m, None))
+    monkeypatch.setattr(room_store_bridge, "_scope", lambda d, m: DOMAIN)
+    monkeypatch.setattr(room_store_bridge, "_create_backend", lambda d, i: SimpleNamespace(client=None))
+    with (
+        pytest.raises(ValueError, match="outside the capture workspace"),
+        provider_runtime(instance, dim, material, NAMESPACE, capture_workspace=ws),
+    ):
+        pass
+    assert not inside_cache.exists()
+
+
+def test_go_filemode_decoder_rejects_out_of_range_and_missing_modes(tmp_path):
+    """Astra Medium #4: real mode decoder rejects >32-bit, raw POSIX 0o7000, and missing modes so they route to full proof."""
+    from josh_room.composition_lifecycle import _directory, _records
+    from josh_room.composition_updates import (
+        _entries_match_source,
+        _go_filemode_to_posix_imode,
+    )
+    from josh_room.restic_store import SnapshotEntry
+
+    assert _go_filemode_to_posix_imode((1 << 32) | 0o755) is None
+    assert _go_filemode_to_posix_imode(-1) is None
+    assert _go_filemode_to_posix_imode(0o2755) is None  # raw POSIX special bits
+    assert _go_filemode_to_posix_imode((1 << 22) | 0o755) == 0o2755
+    assert _go_filemode_to_posix_imode((1 << 23) | 0o755) == 0o4755
+    assert _go_filemode_to_posix_imode((1 << 20) | 0o755) == 0o1755
+
+    ws = tmp_path / "mode-ws"
+    ws.mkdir()
+    f = ws / "app.txt"
+    f.write_text("hello\n")
+    os.chmod(f, 0o644)
+    fd = _directory(ws)
+    try:
+        recs = _records(ws, ["app.txt"], fd)
+        # >32-bit mode -> indeterminate (None), routing to full proof!
+        assert _entries_match_source(
+            {"app.txt": SnapshotEntry("app.txt", "file", 6, (1 << 32) | 0o644, None)},
+            fd, ["app.txt"], recs,
+        ) is None
+        # Missing mode (None) on ordinary file -> indeterminate (None), routing to full proof!
+        assert _entries_match_source(
+            {"app.txt": SnapshotEntry("app.txt", "file", 6, None, None)},
+            fd, ["app.txt"], recs,
+        ) is None
+    finally:
+        os.close(fd)
+
+
 @pytest.mark.integration
 def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_child_runtime, monkeypatch):
     r = multi_child_runtime
@@ -792,10 +864,21 @@ def test_special_posix_mode_bits_unchanged_edit_and_fallback(multi_child_runtime
     assert save_child(*c_mod)["changed"] is True
     os.chmod(special_file, 0o2755)
 
-    # 4. Unsupported mode encoding in _entries_match_source (None) falls back cleanly to _proof without failing!
-    orig_match = composition_updates._entries_match_source
+    # 4. Real decoder fallback: feed >32-bit mode and missing mode through actual store.entries (not mocked comparator)!
+    from dataclasses import replace as dc_replace
+    orig_entries = ResticStore.entries
+
+    def entries_with_unsupported_mode(store_self, snapshot_id, *, expected_tree_id=None):
+        for row in orig_entries(store_self, snapshot_id, expected_tree_id=expected_tree_id):
+            if row.path == "file.txt":
+                yield dc_replace(row, mode=(1 << 32) | 0o644)
+            elif row.path == "extra.bin":
+                yield dc_replace(row, mode=None)
+            else:
+                yield row
+
     with monkeypatch.context() as mp:
-        mp.setattr(composition_updates, "_entries_match_source", lambda *a, **kw: None)
+        mp.setattr(ResticStore, "entries", entries_with_unsupported_mode)
         probe.reset()
         fb_plan = save_child(r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], pin_v2, "special-fallback-noop", r.authority, r.factory, r.private)
         assert fb_plan["ok"] and not fb_plan["changed"]
@@ -808,7 +891,68 @@ def test_special_posix_mode_bits_unchanged_edit_and_fallback(multi_child_runtime
         assert fe_plan["changed"] is True
         fe_saved = save_child(*fb_edit, approval=fe_plan["approval_sha256"])
         assert fe_saved["ok"] and fe_saved["status"] == "saved"
-    assert orig_match is not None
+
+
+@pytest.mark.integration
+def test_changed_child_wrong_same_size_captured_bytes_rejected_before_publication(multi_child_runtime, monkeypatch):
+    """Astra High #1: a changed child whose captured bytes differ (same size, matching metadata) must be rejected BEFORE put_descriptor."""
+    r = multi_child_runtime
+    (r.root / "a/file.txt").write_text("approved child edit bytes\n")
+    c_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "wrong-child-bytes", r.authority, r.factory, r.private)
+    c_plan = save_child(*c_args)
+    assert c_plan["changed"] is True
+
+    # Inject wrong same-size blob SHA-256 on verify_file_blobs (simulating a corrupt/wrong same-size captured file!).
+    put_called = {"count": 0}
+    orig_put = r.authority.put_descriptor
+
+    def spy_put(*p_args, **p_kwargs):
+        put_called["count"] += 1
+        return orig_put(*p_args, **p_kwargs)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(r.authority, "put_descriptor", spy_put)
+        mp.setattr(ResticStore, "verify_file_blobs", lambda self, blob_ids: (26, "0" * 64))
+        with pytest.raises(ValueError, match="saved child bytes differ from approved inventory"):
+            save_child(*c_args, approval=c_plan["approval_sha256"])
+    assert put_called["count"] == 0
+    env, _ = r.authority.read()
+    assert env["state"]["child_updates"]["wrong-child-bytes"]["phase"] != "committed"
+
+
+@pytest.mark.integration
+def test_parent_binding_preserves_concurrent_local_manifest_edit(multi_child_runtime, monkeypatch):
+    """Astra Medium #2: a concurrent local manifest edit between initial verification and os.replace must be preserved and report saved-local-binding-unverified."""
+    from josh_room.composition_lifecycle import CompositionAdmissionError
+
+    r = multi_child_runtime
+    (r.root / "a/file.txt").write_text("edit child to trigger parent manifest replace\n")
+    args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "manifest-race-op", r.authority, r.factory, r.private)
+    plan = save_catalog_workspace(*args)
+    assert plan["changed"] and plan["children_to_update"] == ["a"]
+
+    manifest_path = r.root / ".josh-room-catalog.json"
+    local_edit_bytes = b'{"local_edit":"preserve-me"}\n'
+    orig_verify_parent_ws = composition_updates._verify_parent_workspace
+    mutated = {"done": False}
+
+    def edit_manifest_after_verify(ws, *v_args, **v_kwargs):
+        result = orig_verify_parent_ws(ws, *v_args, **v_kwargs)
+        # Trigger only during _bind_parent_save (after parent is committed remotely).
+        env_now, _ = r.authority.read()
+        if env_now["state"]["operations"].get("manifest-race-op", {}).get("phase") == "committed" and not mutated["done"]:
+            mutated["done"] = True
+            manifest_path.write_bytes(local_edit_bytes)
+        return result
+
+    with monkeypatch.context() as mp:
+        mp.setattr(composition_updates, "_verify_parent_workspace", edit_manifest_after_verify)
+        with pytest.raises(CompositionAdmissionError) as err:
+            save_catalog_workspace(*args, approval=plan["approval_sha256"])
+        assert err.value.result["status"] == "saved-local-binding-unverified"
+    assert mutated["done"]
+    # Local manifest edit must NOT have been overwritten!
+    assert manifest_path.read_bytes() == local_edit_bytes
 
 
 @pytest.mark.integration
