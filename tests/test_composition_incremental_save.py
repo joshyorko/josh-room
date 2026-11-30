@@ -140,6 +140,22 @@ def multi_child_runtime(tmp_path):
         (source / name).mkdir()
         (source / name / "file.txt").write_bytes(f"child {name} original payload\n".encode() * 64)
         (source / name / "extra.bin").write_bytes(os.urandom(16 * 1024))
+    # Give child 'a' an executable script and real Git repo, and child 'b' a relative symlink.
+    script = source / "a" / "run.sh"
+    script.write_text("#!/bin/sh\necho v1\n")
+    script.chmod(0o755)
+    git_env = {
+        **os.environ,
+        "GIT_AUTHOR_NAME": "Synthetic",
+        "GIT_AUTHOR_EMAIL": "synthetic@example.invalid",
+        "GIT_COMMITTER_NAME": "Synthetic",
+        "GIT_COMMITTER_EMAIL": "synthetic@example.invalid",
+    }
+    subprocess.run(["git", "init", "-q"], cwd=source / "a", env=git_env, check=True)
+    subprocess.run(["git", "add", "."], cwd=source / "a", env=git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "initial"], cwd=source / "a", env=git_env, check=True)
+    initial_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=source / "a", text=True).strip()
+    os.symlink("file.txt", source / "b" / "link.txt")
     assignments = [
         {"path": ".", "outcome": "local-only"},
         {"path": "notes.txt", "outcome": "parent"},
@@ -162,6 +178,7 @@ def multi_child_runtime(tmp_path):
         dimension=dimension, authority=authority, factory=factory,
         private=private, receipt_dir=receipt_dir, cache_dir=cache_dir,
         transport=transport, executable=executable,
+        initial_head=initial_head, git_env=git_env,
     )
     transport.db.close()
 
@@ -238,6 +255,11 @@ def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_chil
     probe = CounterProbe(monkeypatch)
     args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "noop-multi", r.authority, r.factory, r.private)
     writes_before = r.transport.writes
+    env_before, _ = r.authority.read()
+    snap_counts_before = {
+        room: len(entry["snapshots"])
+        for room, entry in env_before["state"]["dimension_catalog"]["projects"].items()
+    }
 
     plan = save_catalog_workspace(*args)
     assert plan["ok"] and not plan["changed"]
@@ -257,12 +279,44 @@ def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_chil
     assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
     assert probe.backup_calls == 0
     assert r.transport.writes == writes_before
+    # Exact child pins remain unchanged, absent child is not hydrated, and no extra recovery points exist.
+    for name in ("a", "b", "c"):
+        assert context_status(r.root / name)["snapshot_id"] == r.children[name]["snapshot_id"]
+    assert not (r.root / "d").exists()
+    env_after, _ = r.authority.read()
+    snap_counts_after = {
+        room: len(entry["snapshots"])
+        for room, entry in env_after["state"]["dimension_catalog"]["projects"].items()
+    }
+    assert snap_counts_after == snap_counts_before
+
+    # Cold Restic cache unchanged fast path: wipe cache dir and verify still zero restores/staging/backups.
+    shutil.rmtree(r.cache_dir)
+    r.cache_dir.mkdir(mode=0o700)
+    probe.reset()
+    cold_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "noop-cold-cache", r.authority, r.factory, r.private)
+    cold_plan = save_catalog_workspace(*cold_args)
+    assert cold_plan["ok"] and not cold_plan["changed"]
+    cold_applied = save_catalog_workspace(*cold_args, approval=cold_plan["approval_sha256"])
+    assert cold_applied["ok"] and cold_applied["status"] == "unchanged"
+    assert cold_applied["snapshot_id"] == r.baseline
+    assert probe.restore_calls == 0 and probe.restore_bytes == 0
+    assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
+    assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
 
 
 @pytest.mark.integration
 def test_one_modified_child_updates_only_changed_child_without_restoring_siblings(multi_child_runtime, monkeypatch):
     r = multi_child_runtime
     (r.root / "a/file.txt").write_text("edited child a payload\n")
+    (r.root / "a/run.sh").write_text("#!/bin/sh\necho v2\n")
+    (r.root / "a/run.sh").chmod(0o755)
+    subprocess.run(["git", "add", "file.txt", "run.sh"], cwd=r.root / "a", env=r.git_env, check=True)
+    subprocess.run(["git", "commit", "-q", "-m", "v2"], cwd=r.root / "a", env=r.git_env, check=True)
+    updated_head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=r.root / "a", text=True).strip()
+    assert updated_head != r.initial_head
+
     probe = CounterProbe(monkeypatch)
     args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "one-child-edit", r.authority, r.factory, r.private)
     writes_before = r.transport.writes
@@ -283,21 +337,31 @@ def test_one_modified_child_updates_only_changed_child_without_restoring_sibling
     # Only the tiny parent root (notes.txt) is staged for manifest replacement; zero child files staged!
     assert probe.staging_bytes_copied <= 128
     assert probe.backup_calls == 2  # 1 child backup + 1 parent backup
-    # Unchanged siblings keep exact original pins.
+    # Unchanged siblings keep exact original pins; absent child stays absent.
     assert context_status(r.root / "b")["snapshot_id"] == r.children["b"]["snapshot_id"]
     assert context_status(r.root / "c")["snapshot_id"] == r.children["c"]["snapshot_id"]
     assert context_status(r.root / "a")["snapshot_id"] != r.children["a"]["snapshot_id"]
+    assert not (r.root / "d").exists()
 
-    # Restore both old and new Catalog points and verify exact bytes & pins.
-    for label, pin, expected_a in (("old", r.baseline, "child a original payload\n" * 64), ("new", applied["snapshot_id"], "edited child a payload\n")):
+    # Restore both old and new Catalog points and verify bytes, modes, symlinks, pins, and Git integrity.
+    for label, pin, expected_a, expected_head in (
+        ("old", r.baseline, "child a original payload\n" * 64, r.initial_head),
+        ("new", applied["snapshot_id"], "edited child a payload\n", updated_head),
+    ):
         cold = r.tmp / f"verify-{label}"
         hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private)
         ca = hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private, child_path="a")
         cb = hydrate_composition(r.dimension, NAMESPACE, "parent", pin, cold, r.authority, r.factory, r.private, child_path="b")
         assert (cold / "a/file.txt").read_text() == expected_a
+        assert ((cold / "a/run.sh").stat().st_mode & 0o777) == 0o755
+        assert (cold / "b/link.txt").is_symlink()
+        assert os.readlink(cold / "b/link.txt") == "file.txt"
         assert cb["snapshot_id"] == r.children["b"]["snapshot_id"]
         assert not (cold / "d").exists()
         assert (ca["snapshot_id"] == r.children["a"]["snapshot_id"]) == (label == "old")
+        subprocess.run(["git", "fsck", "--full"], cwd=cold / "a", check=True, capture_output=True)
+        assert subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=cold / "a", text=True).strip() == expected_head
+        assert subprocess.check_output(["git", "status", "--short", "--untracked-files=no"], cwd=cold / "a", text=True).strip() == ""
 
 
 @pytest.mark.integration
@@ -316,7 +380,8 @@ def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_
     assert applied["status"] == "saved" and applied["marker_verified"]
     assert probe.restore_calls == 0
     assert probe.backup_calls == 1  # parent only!
-    assert context_status(r.root / "a")["snapshot_id"] == r.children["a"]["snapshot_id"]
+    for name in ("a", "b", "c"):
+        assert context_status(r.root / name)["snapshot_id"] == r.children[name]["snapshot_id"]
     assert not (r.root / "d").exists()
 
     # 2. Individual unchanged child Save: zero copies/restores/writes.
@@ -329,7 +394,7 @@ def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_
     assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 0
     assert r.transport.writes == writes
 
-    # 3. Individual changed child Save: zero copies/restores, parent pin unchanged.
+    # 3. Individual changed child Save: zero copies/restores, parent & sibling pins unchanged, no implicit hydration.
     (r.root / "a/file.txt").write_text("individual child edit\n")
     probe.reset()
     c_edit_args = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "indiv-edit", r.authority, r.factory, r.private)
@@ -340,6 +405,96 @@ def test_parent_only_edit_and_individual_child_save_are_incremental(multi_child_
     assert ce_res["status"] == "saved" and not ce_res["parent_refreshed"]
     assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 1
     assert context_status(r.root)["snapshot_id"] == applied["snapshot_id"]
+    assert context_status(r.root / "b")["snapshot_id"] == r.children["b"]["snapshot_id"]
+    assert context_status(r.root / "c")["snapshot_id"] == r.children["c"]["snapshot_id"]
+    assert not (r.root / "d").exists()
+
+
+@pytest.mark.integration
+def test_legacy_unreceipted_workspace_fallback_then_fast_path_and_old_point_readable(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    # Simulate a legacy pre-PR hydrated workspace with zero private verification receipts.
+    for receipt_file in list(r.receipt_dir.glob("*.json")):
+        receipt_file.unlink()
+    probe = CounterProbe(monkeypatch)
+    legacy_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "legacy-fallback", r.authority, r.factory, r.private)
+    # First unchanged inspection must fall back cleanly to verified baseline restore.
+    plan = save_catalog_workspace(*legacy_args)
+    assert plan["ok"] and not plan["changed"]
+    assert probe.restore_calls >= 1
+
+    # Edit child c and save through the normal incremental write path, which records fresh private receipts.
+    (r.root / "c/file.txt").write_text("post-legacy edit\n")
+    edit_args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "post-legacy-edit", r.authority, r.factory, r.private)
+    e_plan = save_catalog_workspace(*edit_args)
+    assert e_plan["changed"] and e_plan["children_to_update"] == ["c"]
+    e_saved = save_catalog_workspace(*edit_args, approval=e_plan["approval_sha256"])
+    assert e_saved["status"] == "saved" and e_saved["marker_verified"]
+
+    # Subsequent unchanged Save for child c and parent now takes the zero-restore fast path!
+    # (Re-hydrate siblings or verify child c directly after its receipt was written.)
+    probe.reset()
+    c_new_pin = context_status(r.root / "c")["snapshot_id"]
+    c_fast = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], c_new_pin, "post-legacy-fast", r.authority, r.factory, r.private)
+    c_plan = save_child(*c_fast)
+    assert c_plan["ok"] and not c_plan["changed"]
+    assert save_child(*c_fast, approval=c_plan["approval_sha256"])["status"] == "unchanged"
+    assert probe.restore_calls == 0 and probe.staging_copy_calls == 0 and probe.backup_calls == 0
+
+    # Original pre-legacy recovery point remains cold-restorable and intact.
+    cold_old = r.tmp / "verify-legacy-old"
+    hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold_old, r.authority, r.factory, r.private)
+    hydrate_composition(r.dimension, NAMESPACE, "parent", r.baseline, cold_old, r.authority, r.factory, r.private, child_path="c")
+    assert (cold_old / "c/file.txt").read_bytes() == b"child c original payload\n" * 64
+
+
+@pytest.mark.integration
+def test_symlink_target_edit_stale_pin_and_component_change_bypass_fast_path(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+
+    # 1. Symlink target edit on child b must be detected as changed (never false unchanged).
+    link = r.root / "b/link.txt"
+    assert link.is_symlink() and os.readlink(link) == "file.txt"
+    link.unlink()
+    os.symlink("extra.bin", link)
+    b_args = (r.root / "b", r.dimension, NAMESPACE, r.children["b"]["room_id"], r.children["b"]["snapshot_id"], "symlink-edit", r.authority, r.factory, r.private)
+    assert save_child(*b_args)["changed"] is True
+    link.unlink()
+    os.symlink("file.txt", link)
+
+    # 2. Stale pin / stale latest on fast path must fail closed even when receipts exist.
+    (r.root / "a/file.txt").write_text("advance latest\n")
+    a_adv = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "advance-a", r.authority, r.factory, r.private)
+    adv_plan = save_child(*a_adv)
+    adv_res = save_child(*a_adv, approval=adv_plan["approval_sha256"])
+    assert adv_res["status"] == "saved"
+    # Now try saving again with the OLD (stale) snapshot_id baseline!
+    a_stale = (r.root / "a", r.dimension, NAMESPACE, r.children["a"]["room_id"], r.children["a"]["snapshot_id"], "stale-a", r.authority, r.factory, r.private)
+    with pytest.raises(ValueError, match="latest|baseline|current"):
+        save_child(*a_stale)
+
+    # 3. Component change with unchanged workspace bytes must bypass unchanged fast path and advance pin.
+    from josh_room import room_store_bridge
+    from josh_room.component_selection import COMPONENTS
+    from josh_room.room_store_hauler_runner import _preflight_brew_archive
+
+    class LocalValidator:
+        validate_brew_archive = staticmethod(_preflight_brew_archive)
+
+    monkeypatch.setattr(room_store_bridge, "create_managed_hauler_adapter", lambda *a, **kw: LocalValidator())
+    monkeypatch.setenv("JOSH_ROOM_JAT_ROOT", str(r.private))
+    recipe = r.tmp / "brew-recipe"
+    recipe.mkdir()
+    (recipe / "Brewfile").write_text('brew "jq"\n')
+    modes = dict.fromkeys(COMPONENTS, "omit")
+    modes["homebrew_recovery"] = "refresh"
+    comp_opts = {"component_selection": {"format_version": 1, "components": modes}, "homebrew_directory": str(recipe)}
+    c_comp = (r.root / "c", r.dimension, NAMESPACE, r.children["c"]["room_id"], r.children["c"]["snapshot_id"], "comp-refresh", r.authority, r.factory, r.private)
+    comp_plan = save_child(*c_comp, component_options=comp_opts)
+    assert comp_plan["changed"] is True
+    comp_saved = save_child(*c_comp, component_options=comp_opts, approval=comp_plan["approval_sha256"])
+    assert comp_saved["status"] == "saved"
+    assert comp_saved["snapshot_id"] != r.children["c"]["snapshot_id"]
 
 
 @pytest.mark.integration

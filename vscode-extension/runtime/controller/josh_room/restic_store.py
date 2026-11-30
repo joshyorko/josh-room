@@ -970,9 +970,10 @@ class ResticStore:
             raise ResticStoreError(ResticStoreErrorCode.CANCELLED)
         # Restic otherwise auto-selects a matching snapshot from another Room.
         force_scan = parent is None or sys.platform.startswith("win")
-        args = ["backup", "--json", "--no-scan"]
+        args = ["backup", "--json"]
         if skip_if_unchanged:
             args.append("--skip-if-unchanged")
+        args.append("--no-scan")
         args.extend(self._tag_args(tags))
         if force_scan:
             args.append("--force")

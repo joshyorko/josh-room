@@ -149,6 +149,25 @@ Catalog. The review lists the restored child Rooms whose recovery points
 will change. The new Catalog point includes its root files and the updated
 child pins. Missing child Rooms keep their saved pins. **Save Child Room**
 still saves a child independently.
+
+Subsequent **Save Catalog**, **Save Child Room**, and **Refresh Catalog Child
+Pins** reuse a persistent, private Restic cache scoped to the exact provider,
+connection, dimension, encryption domain, physical bucket, namespace, and
+repository path (under `$XDG_CACHE_HOME/josh-room/composition-store/`). Unchanged
+children and parents are verified against live authenticated Restic snapshot,
+tree, and entry metadata together with committed plan evidence or private
+instance-local verification receipts (stored outside the workspace under
+`$JOSH_ROOM_INSTANCE/composition-receipts/`), avoiding temporary staging copies
+and baseline restores when nothing changed. Modified children are backed up
+directly from their live workspace against their exact previous Restic snapshot
+parent (`--parent`) so unchanged siblings are never copied, restored, or
+rewritten. If private receipts are missing, unsafe, or stale, if the workspace
+inode or capture policy changed, if special mode bits or component selections
+differ, or if live snapshot verification disagrees, Save automatically falls
+back to full private baseline restore and byte-level content verification or
+fails closed—never trusting `.josh-room.json` markers or unauthenticated cache
+state as proof.
+
 The open workspace shows the Save action for its type. Use **New Room** in
 the Rooms toolbar when opening an unbound folder, or in the toolbar's menu
 when a Room or Catalog is open.
