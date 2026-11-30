@@ -321,6 +321,145 @@ def test_go_filemode_decoder_rejects_out_of_range_and_missing_modes(tmp_path):
         os.close(fd)
 
 
+def test_verify_captured_child_bytes_rejects_stale_nested_subtree(tmp_path):
+    """Astra High #1 follow-up: a changed root tree retaining a stale nested subtree ID after a nested same-size edit must be rejected."""
+    import hashlib as _hl
+
+    from josh_room.composition_lifecycle import _directory, _records
+    from josh_room.composition_updates import _verify_captured_child_bytes
+    from josh_room.restic_store import SnapshotEntry
+
+    ws = tmp_path / "nested-ws"
+    (ws / "sub").mkdir(parents=True)
+    (ws / "top.txt").write_bytes(b"new-top!\n")
+    nested = ws / "sub" / "nested.txt"
+    nested.write_bytes(b"old-nest\n")
+    old_nested_sha = _hl.sha256(b"old-nest\n").hexdigest()
+    old_nested_st = nested.lstat()
+    # Apply a same-size edit to nested.txt on disk!
+    nested.write_bytes(b"NEW-nest\n")
+    new_top_sha = _hl.sha256(b"new-top!\n").hexdigest()
+
+    prev_root_id = "1" * 64
+    new_root_id = "2" * 64
+    stale_sub_id = "3" * 64
+
+    class StaleSubtreeStore:
+        def tree_nodes(self, tid):
+            if tid == prev_root_id:
+                return {
+                    "top.txt": {"name": "top.txt", "type": "file", "size": 9, "content": ["4" * 64]},
+                    "sub": {"name": "sub", "type": "dir", "subtree": stale_sub_id},
+                }
+            if tid == new_root_id:
+                return {
+                    "top.txt": {"name": "top.txt", "type": "file", "size": 9, "content": [new_top_sha]},
+                    "sub": {"name": "sub", "type": "dir", "subtree": stale_sub_id},
+                }
+            if tid == stale_sub_id:
+                return {
+                    "nested.txt": {"name": "nested.txt", "type": "file", "size": 9, "content": [old_nested_sha]},
+                }
+            raise AssertionError(tid)
+
+        def verify_file_blobs(self, blob_ids):
+            if blob_ids == [new_top_sha]:
+                return 9, new_top_sha
+            if blob_ids == [old_nested_sha]:
+                return 9, old_nested_sha
+            raise AssertionError(blob_ids)
+
+    prev_desc = SimpleNamespace(to_dict=lambda: {"workspace": {"tree_id": prev_root_id}})
+    new_desc = SimpleNamespace(to_dict=lambda: {"workspace": {"tree_id": new_root_id}})
+    fd = _directory(ws)
+    try:
+        recs = _records(ws, ["top.txt", "sub", "sub/nested.txt"], fd)
+        stale_entries = {
+            "top.txt": SnapshotEntry("top.txt", "file", 9, 0o644, None),
+            "sub": SnapshotEntry("sub", "dir", None, 0o755, None),
+            "sub/nested.txt": SnapshotEntry(
+                "sub/nested.txt", "file", 9, 0o644, None,
+                inode=old_nested_st.st_ino,
+                mtime_ns=old_nested_st.st_mtime_ns,
+                ctime_ns=old_nested_st.st_ctime_ns - 1,  # stale ctime from before edit
+            ),
+        }
+        with pytest.raises(ValueError, match="saved child bytes differ from approved inventory"):
+            _verify_captured_child_bytes(
+                StaleSubtreeStore(), prev_desc, new_desc, fd, recs,
+                {"content_sha256": "a" * 64}, tmp_path,
+                baseline_content="b" * 64, post_match=True, new_entries=stale_entries,
+            )
+    finally:
+        os.close(fd)
+
+
+def test_verify_file_blobs_enforces_command_timeout(tmp_path):
+    """Astra Medium #4 follow-up: a stalled restic cat blob pipe must time out cleanly."""
+    import time as _time
+
+    from josh_room.restic_store import (
+        RepositoryInfo,
+        ResticStoreError,
+        ResticStoreErrorCode,
+    )
+
+    pw = tmp_path / "pw"
+    pw.write_text("secret\n")
+    pw.chmod(0o600)
+    cache = tmp_path / "cache"
+    cache.mkdir(mode=0o700)
+    r_fd, w_fd = os.pipe()
+    terminated = {"called": False}
+
+    class StalledProc:
+        def __init__(self):
+            self.stdout = os.fdopen(r_fd, "rb", buffering=0)
+            self.stderr = None
+            self.returncode = None
+
+        def poll(self):
+            return self.returncode
+
+        def terminate(self):
+            terminated["called"] = True
+            self.returncode = -15
+
+        def kill(self):
+            terminated["called"] = True
+            self.returncode = -9
+
+        def wait(self, timeout=None):
+            return self.returncode or 0
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_a):
+            self.stdout.close()
+
+    store = ResticStore(
+        repository=tmp_path / "repo",
+        password_file=pw,
+        cache_dir=cache,
+        executable="/usr/bin/true",
+        command_timeout=0.05,
+        terminate_process=lambda p: p.terminate(),
+    )
+    store._process = lambda args, cwd=None: StalledProc()
+    try:
+        t0 = _time.monotonic()
+        with store:
+            store._repository_info = RepositoryInfo("a" * 64, 2)
+            with pytest.raises(ResticStoreError) as err:
+                store.verify_file_blobs(["a" * 64])
+        assert err.value.code == ResticStoreErrorCode.TIMED_OUT
+        assert terminated["called"]
+        assert (_time.monotonic() - t0) < 2.0
+    finally:
+        os.close(w_fd)
+
+
 @pytest.mark.integration
 def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_child_runtime, monkeypatch):
     r = multi_child_runtime
@@ -933,20 +1072,23 @@ def test_parent_binding_preserves_concurrent_local_manifest_edit(multi_child_run
 
     manifest_path = r.root / ".josh-room-catalog.json"
     local_edit_bytes = b'{"local_edit":"preserve-me"}\n'
-    orig_verify_parent_ws = composition_updates._verify_parent_workspace
+    orig_fsync = os.fsync
     mutated = {"done": False}
 
-    def edit_manifest_after_verify(ws, *v_args, **v_kwargs):
-        result = orig_verify_parent_ws(ws, *v_args, **v_kwargs)
-        # Trigger only during _bind_parent_save (after parent is committed remotely).
-        env_now, _ = r.authority.read()
-        if env_now["state"]["operations"].get("manifest-race-op", {}).get("phase") == "committed" and not mutated["done"]:
+    def edit_manifest_right_before_replace(fd_num):
+        result = orig_fsync(fd_num)
+        # Trigger inside _bind_parent_save right after temp manifest fsync, immediately before orig_fd + os.replace!
+        try:
+            fd_target = os.readlink(f"/proc/self/fd/{fd_num}")
+        except OSError:
+            fd_target = ""
+        if ".catalog-manifest-" in fd_target and not mutated["done"]:
             mutated["done"] = True
             manifest_path.write_bytes(local_edit_bytes)
         return result
 
     with monkeypatch.context() as mp:
-        mp.setattr(composition_updates, "_verify_parent_workspace", edit_manifest_after_verify)
+        mp.setattr(os, "fsync", edit_manifest_right_before_replace)
         with pytest.raises(CompositionAdmissionError) as err:
             save_catalog_workspace(*args, approval=plan["approval_sha256"])
         assert err.value.result["status"] == "saved-local-binding-unverified"

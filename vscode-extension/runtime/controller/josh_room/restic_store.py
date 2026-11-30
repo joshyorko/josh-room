@@ -183,6 +183,9 @@ class SnapshotEntry:
     size: int | None
     mode: int | None
     link_target: str | None
+    inode: int | None = field(default=None, compare=False, repr=False)
+    mtime_ns: int | None = field(default=None, compare=False, repr=False)
+    ctime_ns: int | None = field(default=None, compare=False, repr=False)
 
 
 @dataclass(frozen=True, slots=True)
@@ -478,6 +481,31 @@ def _normalize_virtual_path(path: object, max_event_bytes: int) -> str:
     return "/".join(components)
 
 
+def _parse_rfc3339_ns(value: Any) -> int | None:
+    if not isinstance(value, str) or "T" not in value:
+        return None
+    try:
+        tz_pos = value.rfind("Z")
+        if tz_pos != -1:
+            main, tz = value[:tz_pos], "+00:00"
+        else:
+            plus = value.rfind("+")
+            minus = value.rfind("-", value.index("T"))
+            split = max(plus, minus)
+            if split == -1:
+                return None
+            main, tz = value[:split], value[split:]
+        if "." in main:
+            sec_part, frac = main.split(".", 1)
+            nanos = int(frac.ljust(9, "0")[:9])
+        else:
+            sec_part, nanos = main, 0
+        dt = datetime.fromisoformat(sec_part + tz)
+        return int(dt.timestamp()) * 1_000_000_000 + nanos
+    except (ValueError, TypeError):
+        return None
+
+
 def parse_snapshot_entries(
     events: Iterable[bytes | str],
     expected_snapshot: SnapshotInfo,
@@ -543,7 +571,13 @@ def parse_snapshot_entries(
         entry_count += 1
         if entry_count > max_entries:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-        yield SnapshotEntry(path, entry_type, size, mode, link_target)
+        inode = _nonnegative_integer(event.get("inode"), optional=True)
+        mtime_ns = _parse_rfc3339_ns(event.get("mtime"))
+        ctime_ns = _parse_rfc3339_ns(event.get("ctime"))
+        yield SnapshotEntry(
+            path, entry_type, size, mode, link_target,
+            inode=inode, mtime_ns=mtime_ns, ctime_ns=ctime_ns,
+        )
     if not header_seen:
         raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
 
@@ -1211,17 +1245,41 @@ class ResticStore:
                 if stdout is None:
                     self._terminate(process)
                     raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-                try:
+                deadline = time.monotonic() + self._command_timeout
+                descriptor = _nonblocking_descriptor(stdout)
+                if descriptor is None:
+                    try:
+                        while True:
+                            if time.monotonic() >= deadline:
+                                self._terminate(process)
+                                raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
+                            chunk = stdout.read(65536)
+                            if not chunk:
+                                break
+                            chunk_hash.update(chunk)
+                            file_hash.update(chunk)
+                            total_bytes += len(chunk)
+                    except OSError:
+                        self._terminate(process)
+                        raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
+                else:
                     while True:
-                        chunk = stdout.read(65536)
+                        if time.monotonic() >= deadline:
+                            self._terminate(process)
+                            raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
+                        try:
+                            chunk = os.read(descriptor, 65536)
+                        except BlockingIOError:
+                            time.sleep(0.01)
+                            continue
+                        except OSError:
+                            self._terminate(process)
+                            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
                         if not chunk:
                             break
                         chunk_hash.update(chunk)
                         file_hash.update(chunk)
                         total_bytes += len(chunk)
-                except OSError:
-                    self._terminate(process)
-                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
                 self._raise_exit(self._wait(process))
             if chunk_hash.hexdigest() != blob_id:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)

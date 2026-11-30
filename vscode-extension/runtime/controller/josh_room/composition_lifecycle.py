@@ -744,22 +744,81 @@ def _composition_cache_directory(
     directory = base / "composition-store" / plan_digest(scope)
     # Check workspace and private-runtime containment BEFORE creating any directories on disk.
     resolved_candidate = directory.resolve(strict=False)
-    if private_dir is not None:
-        resolved_private = Path(private_dir).resolve(strict=False)
-        if (
-            resolved_candidate == resolved_private
-            or resolved_candidate.is_relative_to(resolved_private)
-            or resolved_private.is_relative_to(resolved_candidate)
-        ):
-            raise ValueError("composition cache and private runtime directory must be separate")
-    if capture_workspace is not None:
-        resolved_workspace = Path(capture_workspace).resolve(strict=False)
-        if (
-            resolved_candidate == resolved_workspace
-            or resolved_candidate.is_relative_to(resolved_workspace)
-            or resolved_workspace.is_relative_to(resolved_candidate)
-        ):
-            raise ValueError("composition cache must be outside the capture workspace")
+    resolved_private = Path(private_dir).resolve(strict=False) if private_dir is not None else None
+    resolved_workspace = Path(capture_workspace).resolve(strict=False) if capture_workspace is not None else None
+    if resolved_private is not None and (
+        resolved_candidate == resolved_private
+        or resolved_candidate.is_relative_to(resolved_private)
+        or resolved_private.is_relative_to(resolved_candidate)
+    ):
+        raise ValueError("composition cache and private runtime directory must be separate")
+    if resolved_workspace is not None and (
+        resolved_candidate == resolved_workspace
+        or resolved_candidate.is_relative_to(resolved_workspace)
+        or resolved_workspace.is_relative_to(resolved_candidate)
+    ):
+        raise ValueError("composition cache must be outside the capture workspace")
+    if sys.platform.startswith("linux") and (resolved_workspace is not None or resolved_private is not None):
+        # Create missing cache directories step-by-step via dir_fd + O_NOFOLLOW so a concurrent
+        # ancestor symlink redirect cannot cause mkdir to create directories inside the workspace.
+        from .private_paths import protect_private_directory
+
+        ws_dev_ino = None
+        if resolved_workspace is not None and resolved_workspace.exists():
+            ws_st = resolved_workspace.lstat()
+            ws_dev_ino = (ws_st.st_dev, ws_st.st_ino)
+        priv_dev_ino = None
+        if resolved_private is not None and resolved_private.exists():
+            priv_st = resolved_private.lstat()
+            priv_dev_ino = (priv_st.st_dev, priv_st.st_ino)
+        probe = directory
+        missing_parts: list[str] = []
+        while not probe.exists() and probe != probe.parent:
+            missing_parts.append(probe.name)
+            probe = probe.parent
+        missing_parts.reverse()
+        cur_fd = os.open(probe, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            opened_path = Path(os.readlink(f"/proc/self/fd/{cur_fd}")).resolve(strict=False)
+            cur_st = os.fstat(cur_fd)
+            if resolved_workspace is not None and (
+                opened_path == resolved_workspace
+                or opened_path.is_relative_to(resolved_workspace)
+                or (ws_dev_ino is not None and (cur_st.st_dev, cur_st.st_ino) == ws_dev_ino)
+            ):
+                raise ValueError("composition cache must be outside the capture workspace")
+            if resolved_private is not None and (
+                opened_path == resolved_private
+                or opened_path.is_relative_to(resolved_private)
+                or (priv_dev_ino is not None and (cur_st.st_dev, cur_st.st_ino) == priv_dev_ino)
+            ):
+                raise ValueError("composition cache and private runtime directory must be separate")
+            for part in missing_parts:
+                try:
+                    os.mkdir(part, 0o700, dir_fd=cur_fd)
+                except FileExistsError:
+                    pass
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=cur_fd)
+                os.close(cur_fd)
+                cur_fd = next_fd
+                cur_st = os.fstat(cur_fd)
+                if ws_dev_ino is not None and (cur_st.st_dev, cur_st.st_ino) == ws_dev_ino:
+                    raise ValueError("composition cache must be outside the capture workspace")
+                if priv_dev_ino is not None and (cur_st.st_dev, cur_st.st_ino) == priv_dev_ino:
+                    raise ValueError("composition cache and private runtime directory must be separate")
+            final_path = Path(os.readlink(f"/proc/self/fd/{cur_fd}")).resolve(strict=False)
+            if resolved_workspace is not None and (
+                final_path == resolved_workspace or final_path.is_relative_to(resolved_workspace)
+            ):
+                raise ValueError("composition cache must be outside the capture workspace")
+            if resolved_private is not None and (
+                final_path == resolved_private or final_path.is_relative_to(resolved_private)
+            ):
+                raise ValueError("composition cache and private runtime directory must be separate")
+            protect_private_directory(directory)
+            return directory
+        finally:
+            os.close(cur_fd)
     _private_cache(directory)
     return directory
 

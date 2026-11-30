@@ -381,15 +381,41 @@ def _rfc3339_ns(value):
         return None
 
 
+def _subtree_live_stats_match_entries(rel_dir, records, new_entries):
+    """Return True only if every live regular file under rel_dir matches new_entries stat metadata."""
+    if not isinstance(new_entries, dict):
+        return False
+    prefix = rel_dir + '/'
+    for path, rec in records.items():
+        if not path.startswith(prefix) or not stat.S_ISREG(rec[2]):
+            continue
+        entry = new_entries.get(path)
+        if entry is None:
+            return False
+        if (
+            entry.inode is None
+            or entry.mtime_ns is None
+            or entry.ctime_ns is None
+            or entry.inode != rec[1]
+            or entry.size != rec[3]
+            or entry.mtime_ns != rec[4]
+            or entry.ctime_ns != rec[5]
+        ):
+            return False
+    return True
+
+
 def _verify_captured_child_bytes(
-    store, previous, descriptor, fd, records, plan, private, *, baseline_content=None, post_match=True
+    store, previous, descriptor, fd, records, plan, private, *, baseline_content=None, post_match=True, new_entries=None
 ):
     """Verify newly captured child bytes match approved live source before descriptor publication.
 
     Uses Merkle tree diff + streaming Restic blob verification for changed/added/tampered
-    files when backed by ResticStore with verified baseline content; falls back to full
-    _proof restore whenever metadata is indeterminate, baseline content is unavailable, or
-    the store adapter does not expose tree/blob verification.
+    files when backed by ResticStore with verified baseline content; also recurses into any
+    nested subtree whose subtree ID matches baseline if any live file under that subtree has
+    changed or unverified stat metadata; falls back to full _proof restore whenever metadata
+    is indeterminate, baseline content is unavailable, or the store adapter does not expose
+    tree/blob verification.
     """
     tree_nodes = getattr(store, 'tree_nodes', None)
     verify_blobs = getattr(store, 'verify_file_blobs', None)
@@ -420,7 +446,7 @@ def _verify_captured_child_bytes(
                     if isinstance(prev_node, dict) and prev_node.get('type') == 'dir'
                     else None
                 )
-                if sub_new != sub_prev:
+                if sub_new != sub_prev or not _subtree_live_stats_match_entries(rel, records, new_entries):
                     stack.append((rel, sub_prev, sub_new))
             elif ntype == 'file':
                 new_content = node.get('content') or []
@@ -1004,7 +1030,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                 )
                 _verify_captured_child_bytes(
                     store, previous, descriptor, fd, records, plan, private,
-                    baseline_content=known_baseline, post_match=post_match,
+                    baseline_content=known_baseline, post_match=post_match, new_entries=new_entries,
                 )
                 if _snapshot_inventory is not None:
                     _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(
@@ -1266,20 +1292,46 @@ def _bind_parent_save(workspace, dimension, authority, namespace, room, snapshot
                     raise ValueError('Catalog was saved, but its local manifest changed before binding')
                 with tempfile.NamedTemporaryFile(prefix='.catalog-manifest-', dir=held, delete=False) as handle:
                     temporary = Path(handle.name)
+                    orig_fd = None
                     try:
                         handle.write(replace_manifest)
                         handle.flush()
                         os.fsync(handle.fileno())
                         if MANIFEST in p_records:
                             temporary.chmod(stat.S_IMODE(p_records[MANIFEST][2]))
-                        live_manifest_stat = os.stat(MANIFEST, dir_fd=fd, follow_symlinks=False)
+                        orig_fd = os.open(MANIFEST, os.O_RDONLY | os.O_NOFOLLOW, dir_fd=fd)
+                        orig_stat = os.fstat(orig_fd)
+                        orig_bytes = os.pread(orig_fd, MAX_BYTES + 1, 0)
                         if (
-                            (MANIFEST in p_records and _record_stat(live_manifest_stat) != p_records[MANIFEST])
-                            or _read_regular(fd, MANIFEST, MAX_BYTES) != canonical(original_manifest)
+                            (MANIFEST in p_records and _record_stat(orig_stat) != p_records[MANIFEST])
+                            or orig_bytes != canonical(original_manifest)
                         ):
                             raise ValueError('Catalog was saved, but its local manifest changed before binding')
                         os.replace(temporary, held / MANIFEST)
+                        # Detect an in-place write to orig_fd raced across os.replace and restore it.
+                        # Note: unlinking orig_fd via os.replace updates st_ctime_ns (st_nlink 1->0),
+                        # so compare bytes, size, and mtime_ns rather than ctime_ns.
+                        after_orig_stat = os.fstat(orig_fd)
+                        raced_bytes = os.pread(orig_fd, MAX_BYTES + 1, 0)
+                        if (
+                            after_orig_stat.st_size != orig_stat.st_size
+                            or after_orig_stat.st_mtime_ns != orig_stat.st_mtime_ns
+                            or raced_bytes != orig_bytes
+                        ):
+                            with tempfile.NamedTemporaryFile(prefix='.catalog-restore-', dir=held, delete=False) as restore_handle:
+                                restore_tmp = Path(restore_handle.name)
+                                try:
+                                    restore_handle.write(raced_bytes)
+                                    restore_handle.flush()
+                                    os.fsync(restore_handle.fileno())
+                                    restore_tmp.chmod(stat.S_IMODE(after_orig_stat.st_mode))
+                                    os.replace(restore_tmp, held / MANIFEST)
+                                finally:
+                                    restore_tmp.unlink(missing_ok=True)
+                            raise ValueError('Catalog was saved, but its local manifest changed before binding')
                     finally:
+                        if orig_fd is not None:
+                            os.close(orig_fd)
                         temporary.unlink(missing_ok=True)
         final_manifest_raw = _read_regular(fd, MANIFEST, MAX_BYTES)
         actual_manifest_sha = hashlib.sha256(final_manifest_raw).hexdigest()
