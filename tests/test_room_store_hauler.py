@@ -651,7 +651,13 @@ def test_worker_dispatches_native_adapter_without_docker_local_images(monkeypatc
     assert "images" not in call[4]
 
 
-def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch, tmp_path):
+@pytest.mark.parametrize(
+    "producer, consumer, supported",
+    [("v18.19.12", "v18.19.12", True), ("v18.19.12", "v18.20.0", True),
+     ("v18.20.0", "v18.20.0", True), ("v18.20.0", "v18.19.12", False),
+     ("v18.19.5", "v18.20.0", False)],
+)
+def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch, tmp_path, producer, consumer, supported):
     root = tmp_path / "private-component"
     root.mkdir(mode=0o700)
     runner.private_paths.protect_private_directory(root)
@@ -667,7 +673,7 @@ def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch
         "legacy_blueprint_key": "synthetic-legacy-key",
         "archive_sha256": hashlib.sha256(b"synthetic rcca").hexdigest(),
         "archive_size": len(b"synthetic rcca"),
-        "rcc_version": "v18.19.5",
+        "rcc_version": producer,
         "platform": "linux-x64",
         "robot_relative_path": "robot.yaml",
     }
@@ -706,26 +712,36 @@ def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch
         def verify(self, robot):
             calls.append(("verify", robot))
 
+        def version(self):
+            calls.append(("version",))
+            return consumer
+
     models = ModuleType("jat.models")
     models.EnvironmentArtifactMetadata = FakeEnvironmentMetadata
     process = ModuleType("jat.process")
     process.ProcessRunner = lambda: "native-process-runner"
     rcc_artifacts = ModuleType("jat.rcc_artifacts")
     rcc_artifacts.RCCArtifactAdapter = FakeRCCArtifactAdapter
-    rcc_artifacts.EXPECTED_RCC_VERSION = "v18.19.5"
+    rcc_artifacts.EXPECTED_RCC_VERSION = consumer
     services = ModuleType("jat.services")
     services._source_robot_path = lambda root, relative: Path(root) / relative
     monkeypatch.setitem(sys.modules, "jat.models", models)
     monkeypatch.setitem(sys.modules, "jat.process", process)
     monkeypatch.setitem(sys.modules, "jat.rcc_artifacts", rcc_artifacts)
     monkeypatch.setitem(sys.modules, "jat.services", services)
-    result = runner._worker_value({
+    request = {
         "operation": "acquire_rcc",
         "archive": str(archive),
         "metadata": str(metadata),
         "workspace": str(workspace),
         "robot_file": str(robot_file),
-    })
+    }
+    if not supported:
+        with pytest.raises(runner.ManagedHaulerError, match="version is unsupported"):
+            runner._worker_value(request)
+        assert all(call[0] != "acquire" for call in calls)
+        return
+    result = runner._worker_value(request)
     assert result == {
         "artifact": payload["artifact_digest"],
         "specification_digest": payload["specification_digest"],
@@ -734,7 +750,7 @@ def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch
     acquire = next(item for item in calls if item[0] == "acquire")
     assert acquire[1][1:] == (
         robot_file,
-        "v18.19.5",
+        producer,
         payload["specification_digest"],
         payload["legacy_blueprint_key"],
     )
@@ -742,6 +758,7 @@ def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch
     assert acquire[2]["artifact_digest"] == payload["artifact_digest"]
     assert acquire[2]["expected_platform"] == "linux_amd64"
     assert acquire[2]["runtime_home"] == private_home
+    assert any(item[0] == "version" for item in calls) == (producer != consumer)
     assert [item[0] for item in calls if item[0] == "verify"] == ["verify"]
     assert str(archive) not in json.dumps(result)
 

@@ -929,6 +929,7 @@ function runtimeEnvironment(context, runtime, workspace) {
     ROBOCORP_HOME: paths.rccHome,
     JOSH_ROOM_RCC_HOME: paths.rccHome,
     JOSH_ROOM_RCC_EXE: values.rccExecutable || "",
+    JOSH_ROOM_RCC_VERSION: values.rccVersion || "",
     JOSH_ROOM_JAT_RCC_EXE: values.jatRccExecutable || values.rccExecutable || "",
     JOSH_ROOM_CONTROLLER_ROOT: values.controllerRoot || paths.controllerRoot,
     JOSH_ROOM_CONTROLLER_ARTIFACT: values.controllerArtifact || "",

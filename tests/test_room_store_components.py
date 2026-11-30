@@ -127,16 +127,20 @@ def test_completed_preparation_never_runs_rcc_after_source_changes(
 
 
 @pytest.mark.parametrize("publish_platform", ["linux-x64", None])
-def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, monkeypatch, publish_platform):
+@pytest.mark.parametrize("runtime_version", ["v18.19.12", "v18.20.0"])
+def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, monkeypatch, publish_platform, runtime_version):
     root = _workspace(tmp_path)
+    previous_digest = components.source_input_sha256(root, "v18.19.12")
+    monkeypatch.setenv("JOSH_ROOM_RCC_VERSION", runtime_version)
     digest = components.source_input_sha256(root)
+    assert (digest == previous_digest) == (runtime_version == "v18.19.12")
     restic = _Restic()
     calls = []
 
     def run(argv, *, cwd, cancellation, timeout=1800):
         calls.append(argv)
         if argv[1:] == ["--version"]:
-            return b"RCC version: v18.19.12\n"
+            return f"RCC version: {runtime_version}\n".encode()
         if argv[1:4] == ["env", "publish", "--robot"]:
             return json.dumps({
                 "artifactDigest": "sha256:" + "1" * 64,
@@ -157,7 +161,7 @@ def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, mon
     monkeypatch.setattr(components, "report_progress", lambda stage, message: progress.append(stage), raising=False)
     result = components.capture_rcc_component(
         workspace=root,
-        prior_component=_prior("f" * 64),
+        prior_component=_prior(previous_digest if runtime_version == "v18.20.0" else "f" * 64),
         repository_id=REPOSITORY_ID,
         repository_format=2,
         restic=restic,
@@ -181,6 +185,7 @@ def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, mon
     assert restic.backups[0][1] == SNAPSHOT_ID
     assert restic.backups[0][2] == ["metadata.json", "rcc-environment.rcca"]
     assert result["source_input_sha256"] == digest
+    assert result["rcc_version"] == runtime_version
     assert digest
 
 

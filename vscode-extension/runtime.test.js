@@ -755,6 +755,7 @@ test("runtimeEnvironment keeps RCC and Room state under extension global storage
   const root = "/private/vscode/global-storage/josh-room";
   const environment = runtimeEnvironment(context(root), {
     rccExecutable: `${root}/runtime/rcc/v18.19.2/linux-x64/rcc`,
+    rccVersion: "v18.19.2",
     jatArtifact: "sha256:" + "a".repeat(64),
     jatSourceSha: "b".repeat(40),
   }, "/workspaces/example");
@@ -762,6 +763,7 @@ test("runtimeEnvironment keeps RCC and Room state under extension global storage
   assert.equal(environment.RCC_HOLOTREE_MODE, "private");
   assert.equal(environment.ROBOCORP_HOME, `${root}/robocorp`);
   assert.equal(environment.JOSH_ROOM_RCC_EXE, `${root}/runtime/rcc/v18.19.2/linux-x64/rcc`);
+  assert.equal(environment.JOSH_ROOM_RCC_VERSION, "v18.19.2");
   assert.equal(environment.JOSH_ROOM_JAT_RCC_EXE, `${root}/runtime/rcc/v18.19.2/linux-x64/rcc`);
   assert.equal(environment.JOSH_ROOM_WORKSPACE_ROOT, "/workspaces/example");
   assert.equal(environment.JOSH_ROOM_JAT_ARTIFACT, "sha256:" + "a".repeat(64));

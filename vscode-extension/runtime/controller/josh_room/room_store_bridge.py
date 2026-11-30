@@ -45,10 +45,10 @@ from .private_paths import (
 from .r2 import R2Backend, R2Config
 from .restic_store import ResticStore, SnapshotEntry
 from .room_store_components import (
-    RCC_VERSION,
     RccComponentPreparation,
     RoomStoreComponentError,
     _host_platform,
+    active_rcc_version,
     capture_rcc_component,
     prepare_rcc_component,
     source_input_sha256,
@@ -1909,12 +1909,13 @@ def _rcc_capture_pending(workspace: Path, parent: LogicalJat | None) -> bool:
     if prior is None:
         return True
     try:
-        current_input = source_input_sha256(workspace)
+        rcc_version = active_rcc_version()
+        current_input = source_input_sha256(workspace, rcc_version)
     except (RoomStoreComponentError, OSError, ValueError):
         return True
     return not (
         prior.get("source_input_sha256") == current_input
-        and prior.get("rcc_version") == RCC_VERSION
+        and prior.get("rcc_version") == rcc_version
         and prior.get("platform") == _host_platform()
     )
 

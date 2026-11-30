@@ -761,6 +761,7 @@ async function runtimeFor(cwd, args = [], progressReporter, cancellationToken) {
       ],
     env: managedRuntime.runtimeEnvironment(extensionContext, {
       rccExecutable: state.rcc.executable,
+      rccVersion: state.rcc.version,
       controllerRoot: state.controllerRoot,
       jatRoot: state.jat?.jatRoot,
       jatRccExecutable: state.jatRcc?.executable,

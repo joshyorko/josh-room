@@ -968,7 +968,8 @@ def _worker_acquire_rcc(request: Mapping[str, Any]) -> dict[str, str]:
                 "acquired": False,
             }
         )
-        if expected.rcc_version != EXPECTED_RCC_VERSION:
+        legacy_producer = expected.rcc_version == "v18.19.12" and EXPECTED_RCC_VERSION == "v18.20.0"
+        if expected.rcc_version != EXPECTED_RCC_VERSION and not legacy_producer:
             raise ManagedHaulerError("RCC component version is unsupported")
         executable = os.environ.get("JOSH_ROOM_RCC_EXE")
         private_home = os.environ.get("ROBOCORP_HOME")
@@ -980,6 +981,8 @@ def _worker_acquire_rcc(request: Mapping[str, Any]) -> dict[str, str]:
             executable=executable,
             timeout=min(_hauler_timeout(), 600),
         )
+        if legacy_producer and rcc.version() != EXPECTED_RCC_VERSION:
+            raise ManagedHaulerError("managed RCC runtime version does not match")
         acquired = rcc.acquire(
             archive,
             resolved_robot,

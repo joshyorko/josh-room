@@ -171,6 +171,7 @@ async function main() {
       JOSH_ROOM_EXTENSION_MODE: "1",
       JOSH_ROOM_RCC_HOME: paths.rccHome,
       JOSH_ROOM_RCC_EXE: rcc.executable,
+      JOSH_ROOM_RCC_VERSION: rcc.version,
       JOSH_ROOM_JAT_RCC_EXE: jatRcc.executable,
       JOSH_ROOM_CONTROLLER_ROOT: controllerRoot,
       JOSH_ROOM_CONTROLLER_ARTIFACT: controller.artifact,

@@ -133,11 +133,12 @@ def _rcc_input(source: Path, components: dict) -> dict | None:
         if (source / "robot.yaml").exists():
             raise ValueError("RCC component selection changed")
         return None
-    from .room_store_components import RCC_VERSION, source_input_sha256
+    from .room_store_components import active_rcc_version, source_input_sha256
 
-    source_hash = source_input_sha256(source)
+    rcc_version = active_rcc_version()
+    source_hash = source_input_sha256(source, rcc_version)
     if (
-        rcc.get("rcc_version") != RCC_VERSION
+        rcc.get("rcc_version") != rcc_version
         or rcc.get("source_input_sha256") != source_hash
     ):
         raise ValueError("RCC component input changed")
