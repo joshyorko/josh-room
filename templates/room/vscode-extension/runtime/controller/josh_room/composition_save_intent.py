@@ -16,6 +16,7 @@ MAX_OPERATIONS = 32
 MAX_CHILD_UPDATES = 128
 MAX_CLAIMS = 192
 MAX_ABORTED_SAVES = 64
+MAX_COMPLETED_SAVES = 32
 MAX_DESCRIPTOR_CIPHERTEXT = 2 * MAX_BYTES
 COMPONENTS = ("rcc_environment", "homebrew_recovery", "hauler_content")
 HASH = "f" * 64
@@ -111,10 +112,14 @@ class IntentWriter:
         return getattr(self._authority, name)
 
     def put(self, body, etag):
-        return self._authority.put(body, etag, intent_id=self.operation_id)
+        return self._authority.put(
+            body, etag, intent_id=self.operation_id, require_pending_writer=True
+        )
 
     def put_descriptor(self, descriptor):
-        return self._authority.put_descriptor(descriptor, intent_id=self.operation_id)
+        return self._authority.put_descriptor(
+            descriptor, intent_id=self.operation_id, require_pending_writer=True
+        )
 
 
 def _largest_record(binding, room, output, *, child):
@@ -206,7 +211,18 @@ def projected_capacity(envelope, intent, child_plans, parent_plan):
         _record_bound(state, envelope["binding"], room, output, child=False)
     if len(operations) > MAX_OPERATIONS or len(updates) > MAX_CHILD_UPDATES or len(claims) > MAX_CLAIMS:
         raise ValueError("Catalog Save exceeds remaining operation, child update or capture claim capacity")
-    if len(canonical(state)) > MAX_BYTES or len(canonical(projected)) > MAX_BYTES:
+    # A Save must fit either terminal receipt. Reserve the abort receipt during
+    # admission so an intent cannot be admitted when it would later be
+    # impossible to record its abort. Legacy authorities acquire ABORT_FORMAT
+    # fields only in this projection; no history is rewritten here.
+    aborted = copy.deepcopy(projected)
+    aborted["format"] = ABORT_FORMAT
+    aborted.setdefault("aborted_saves", {})[intent["operation_id"]] = intent["approval_sha256"]
+    if (len(projected["completed_saves"]) > MAX_COMPLETED_SAVES
+            or len(aborted["aborted_saves"]) > MAX_ABORTED_SAVES):
+        raise ValueError("Catalog Save exceeds remaining terminal receipt capacity")
+    if (len(canonical(state)) > MAX_BYTES or len(canonical(projected)) > MAX_BYTES
+            or len(canonical(aborted)) > MAX_BYTES):
         raise ValueError("Catalog Save exceeds remaining encrypted authority capacity")
 
 

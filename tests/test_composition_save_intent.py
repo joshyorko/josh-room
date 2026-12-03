@@ -8,7 +8,9 @@ from test_composition_updates import reserved
 from josh_room import composition_save_intent as intent_module
 from josh_room.composition_safety import plan_digest
 from josh_room.composition_save_intent import (
+    ABORT_FORMAT,
     INTENT_FORMAT,
+    IntentWriter,
     projected_capacity,
     validate_intent_transition,
 )
@@ -64,17 +66,75 @@ def test_capacity_accounts_for_terminal_records_and_escaped_metadata(monkeypatch
 
     monkeypatch.setattr(intent_module, "canonical", capture)
     projected_capacity(envelope, intent, plans, parent)
-    state_size, outer_size = calls[-2:]
+    state_size, outer_size, aborted_size = calls[-3:]
     assert outer_size > state_size
+    assert aborted_size > outer_size
     reserved = {**envelope, "format": INTENT_FORMAT, "save_intent": intent, "retirements": []}
     assert len(original(reserved)) < outer_size
     for delta in (-1, 0, 1):
-        monkeypatch.setattr(intent_module, "MAX_BYTES", outer_size + delta)
+        monkeypatch.setattr(intent_module, "MAX_BYTES", aborted_size + delta)
         if delta < 0:
             with pytest.raises(ValueError, match="encrypted authority capacity"):
                 projected_capacity(envelope, intent, plans, parent)
         else:
             projected_capacity(envelope, intent, plans, parent)
+
+
+def test_projected_capacity_reserves_abort_receipt_count_for_legacy_and_v4():
+    for format_name in ("composition-authority-v1", ABORT_FORMAT):
+        envelope, intent, plans, parent = example()
+        envelope["format"] = format_name
+        if format_name == ABORT_FORMAT:
+            envelope["aborted_saves"] = {
+                f"aborted-{index}": "a" * 64 for index in range(63)
+            }
+            projected_capacity(envelope, intent, plans, parent)
+            envelope["aborted_saves"]["aborted-63"] = "b" * 64
+            with pytest.raises(ValueError, match="terminal receipt capacity"):
+                projected_capacity(envelope, intent, plans, parent)
+        else:
+            assert "aborted_saves" not in envelope
+            projected_capacity(envelope, intent, plans, parent)
+
+
+def test_projected_capacity_reserves_completed_receipt_count():
+    envelope, intent, plans, parent = example()
+    envelope["completed_saves"] = {
+        f"completed-{index}": "a" * 64 for index in range(32)
+    }
+    with pytest.raises(ValueError, match="terminal receipt capacity"):
+        projected_capacity(envelope, intent, plans, parent)
+
+
+def test_aborted_intent_writer_cannot_mutate_authority_or_write_descriptor(tmp_path):
+    from josh_room.composition_authority import CompositionAuthority
+
+    envelope, intent, _, _ = example()
+    envelope.update(
+        format=ABORT_FORMAT,
+        save_intent=None,
+        aborted_saves={"aggregate": intent["approval_sha256"]},
+    )
+
+    class Client:
+        writes = 0
+
+        def put_object(self, **_kwargs):
+            self.writes += 1
+
+    authority = object.__new__(CompositionAuthority)
+    authority.client = Client()
+    authority.private = tmp_path
+    authority.recipients = []
+    authority.read = lambda: (envelope, "fresh-etag")
+    authority.validate = lambda _body: None
+    writer = IntentWriter(authority, "aggregate")
+
+    with pytest.raises(ValueError, match="no longer owns"):
+        writer.put(envelope, "fresh-etag")
+    with pytest.raises(ValueError, match="no longer owns"):
+        writer.put_descriptor(object())
+    assert authority.client.writes == 0
 
 
 def test_competing_writer_and_early_intent_release_fail_closed():

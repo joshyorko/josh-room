@@ -24,6 +24,7 @@ from .composition_save_intent import (
     ABORT_FORMAT,
     INTENT_FORMAT,
     MAX_ABORTED_SAVES,
+    MAX_COMPLETED_SAVES,
     MAX_DESCRIPTOR_CIPHERTEXT,
     require_writer,
     validate_intent,
@@ -161,7 +162,7 @@ class CompositionAuthority:
                 raise ValueError("Catalog Save intent requires an existing state")
             validate_intent(body["save_intent"])
             receipts = body["completed_saves"]
-            if not isinstance(receipts, dict) or len(receipts) > 32:
+            if not isinstance(receipts, dict) or len(receipts) > MAX_COMPLETED_SAVES:
                 raise ValueError("invalid completed Catalog Save approvals")
             for operation_id, approval in receipts.items():
                 _identifier(operation_id)
@@ -209,11 +210,21 @@ class CompositionAuthority:
             from .composition_retirement import validate_retirements
             validate_retirements(body)
 
-    def put(self, body, expected_etag, *, intent_id=None):
+    def put(self, body, expected_etag, *, intent_id=None, require_pending_writer=False):
         self.validate(body)
         previous, observed_etag = self.read()
         if observed_etag != expected_etag:
             raise ValueError('composition authority changed before CAS')
+        if require_pending_writer and (
+            previous is None
+            or (previous.get("save_intent") or {}).get("operation_id") != intent_id
+        ):
+            from .composition_lifecycle import CompositionAdmissionError
+
+            raise CompositionAdmissionError(
+                "composition-save-pending",
+                "Catalog Save writer no longer owns the pending intent",
+            )
         if previous is None and body['format'] != 'composition-authority-v1':
             raise ValueError('retirement or Save intent requires an existing authority')
         if previous is not None:
@@ -286,9 +297,19 @@ class CompositionAuthority:
         finally:
             path.unlink(missing_ok=True)
 
-    def put_descriptor(self, descriptor, *, intent_id=None):
+    def put_descriptor(self, descriptor, *, intent_id=None, require_pending_writer=False):
         current, _ = self.read()
         require_writer(current or {}, intent_id)
+        if require_pending_writer and (
+            current is None
+            or (current.get("save_intent") or {}).get("operation_id") != intent_id
+        ):
+            from .composition_lifecycle import CompositionAdmissionError
+
+            raise CompositionAdmissionError(
+                "composition-save-pending",
+                "Catalog Save writer no longer owns the pending intent",
+            )
         path = self.private / "descriptor-write.age"
         encrypt(descriptor.to_json().encode(), self.recipients, path)
         try:
@@ -297,6 +318,18 @@ class CompositionAuthority:
                 raise ValueError("composition descriptor exceeds ciphertext size limit")
             digest = hashlib.sha256(raw).hexdigest()
             key = "objects/sha256/" + digest
+            current, _ = self.read()
+            require_writer(current or {}, intent_id)
+            if require_pending_writer and (
+                current is None
+                or (current.get("save_intent") or {}).get("operation_id") != intent_id
+            ):
+                from .composition_lifecycle import CompositionAdmissionError
+
+                raise CompositionAdmissionError(
+                    "composition-save-pending",
+                    "Catalog Save writer no longer owns the pending intent",
+                )
             self.client.put_object(
                 Bucket=self.bucket, Key=self.prefix + key, Body=raw, IfNoneMatch="*"
             )

@@ -516,10 +516,10 @@ async function updateRoom(vscode, { marker, kind, pending, remember, chooseCompo
   }
   let preview;
   const freshTicketPlan = async () => {
-    await remember(undefined);
     const { approval: _approval, output: _output, ...base } = ticket;
     ticket = { ...base, baseline: marker.snapshot_id, operationId: crypto.randomUUID().replaceAll("-", "") };
     preview = await plan(ticket);
+    await remember(undefined);
   };
   const resetAfterAbort = async () => {
     const resolution = await abortPending(ticket);
@@ -548,28 +548,40 @@ async function updateRoom(vscode, { marker, kind, pending, remember, chooseCompo
     if (outcome !== "resolved") throw new Error("Pending approval changed. Preserve the operation receipt; do not start a blind retry.");
   }
   const action = kind === "catalog" ? "Save Catalog" : kind === "child" ? "Save child Room" : "Publish refreshed parent pin";
-  if (kind === "catalog" && !preview.changed && !pending) {
-    const result = await save({ ...ticket, approval: preview.approval_sha256 });
-    if (!result?.ok || result.status !== "unchanged" || !result.marker_verified) {
-      throw new Error("The saved Catalog baseline could not be verified.");
+  for (let applyAttempt = 0; applyAttempt < 2; applyAttempt += 1) {
+    if (kind === "catalog" && !preview.changed && !pending) {
+      const result = await save({ ...ticket, approval: preview.approval_sha256 });
+      if (!result?.ok || result.status !== "unchanged" || !result.marker_verified) {
+        throw new Error("The saved Catalog baseline could not be verified.");
+      }
+      return result;
     }
+    const approved = await vscode.window.showWarningMessage(`${action}?`, { modal: true,
+      detail: kind === "catalog" ? `Save the Catalog files as a new recovery point.${
+        preview.children_to_update?.length ? ` Update child Rooms: ${preview.children_to_update.join(", ")}.` : " Child recovery points stay as they are."}${
+        preview.retained_missing_children?.length ? ` Missing children keep their saved pins: ${preview.retained_missing_children.join(", ")}.` : ""}`
+        : `${kind === "child" ? `Child capture from disk: ${describeMode(preview.request?.plan?.capture_mode)}. ${describeComponents(preview.request?.plan, ticket.component_options)}. Editor buffers are not captured. Parent pins remain unchanged.` : "Only the explicitly selected child reference changes. Existing parent versions and working folders remain unchanged."}\nBaseline: ${ticket.baseline}\n${ticket.child ? `Child: ${ticket.child}\nSelected pin: ${ticket.pin}\n` : ""}Operation: ${ticket.operationId}\n${preview.changed ? "A new immutable recovery point will be published." : "Content is unchanged; no new recovery point will be published."}` }, action);
+    if (approved !== action) return "cancelled";
+    ticket = { ...ticket, approval: preview.approval_sha256, output: preview.snapshot_id };
+    const { component_options, ...retryTicket } = ticket;
+    await remember(retryTicket);
+    let result;
+    try {
+      result = await save(ticket);
+    } catch (error) {
+      if (applyAttempt !== 0 || !abortPending || !isPendingSaveError(error)) throw error;
+      const outcome = await resetAfterAbort();
+      if (outcome === "cancelled") return "cancelled";
+      if (outcome !== "resolved") throw error;
+      continue;
+    }
+    if (!result?.ok || (kind !== "parent" && !result.marker_verified)) throw new Error("Composition update was not verified. Retain the pending operation for retry.");
+    await remember(undefined);
+    if (kind === "catalog") return result;
+    await vscode.window.showInformationMessage(`${kind === "child" ? "Child saved; parent pins unchanged" : "Parent pin published; working folders unchanged"}. Exact recovery point ${result.snapshot_id}.${kind === "child" ? ` ${savedComponents(result.components)}.` : ""}`);
     return result;
   }
-  const approved = await vscode.window.showWarningMessage(`${action}?`, { modal: true,
-    detail: kind === "catalog" ? `Save the Catalog files as a new recovery point.${
-      preview.children_to_update?.length ? ` Update child Rooms: ${preview.children_to_update.join(", ")}.` : " Child recovery points stay as they are."}${
-      preview.retained_missing_children?.length ? ` Missing children keep their saved pins: ${preview.retained_missing_children.join(", ")}.` : ""}`
-      : `${kind === "child" ? `Child capture from disk: ${describeMode(preview.request?.plan?.capture_mode)}. ${describeComponents(preview.request?.plan, ticket.component_options)}. Editor buffers are not captured. Parent pins remain unchanged.` : "Only the explicitly selected child reference changes. Existing parent versions and working folders remain unchanged."}\nBaseline: ${ticket.baseline}\n${ticket.child ? `Child: ${ticket.child}\nSelected pin: ${ticket.pin}\n` : ""}Operation: ${ticket.operationId}\n${preview.changed ? "A new immutable recovery point will be published." : "Content is unchanged; no new recovery point will be published."}` }, action);
-  if (approved !== action) return "cancelled";
-  ticket = { ...ticket, approval: preview.approval_sha256, output: preview.snapshot_id };
-  const { component_options, ...retryTicket } = ticket;
-  await remember(retryTicket);
-  const result = await save(ticket);
-  if (!result?.ok || (kind !== "parent" && !result.marker_verified)) throw new Error("Composition update was not verified. Retain the pending operation for retry.");
-  await remember(undefined);
-  if (kind === "catalog") return result;
-  await vscode.window.showInformationMessage(`${kind === "child" ? "Child saved; parent pins unchanged" : "Parent pin published; working folders unchanged"}. Exact recovery point ${result.snapshot_id}.${kind === "child" ? ` ${savedComponents(result.components)}.` : ""}`);
-  return result;
+  throw new Error("Composition update recovery was exhausted. Retain the pending operation for retry.");
 }
 
 module.exports = { saveCatalog, enterChild, hydrateChildren, relativeSource, updateRoom };

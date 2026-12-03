@@ -1910,7 +1910,7 @@ def _abort_or_finalize_own_save(authority, namespace, operation_id, approval):
     if envelope is None or envelope.get("state") is None:
         return
     intent = envelope.get("save_intent")
-    if intent is None or intent.get("operation_id") != operation_id:
+    if intent is None or (intent.get("operation_id"), intent.get("approval_sha256")) != (operation_id, approval):
         return
     if envelope["state"]["operations"].get(operation_id, {}).get("phase") == "committed":
         _finish_saved_intent(authority, envelope, etag, operation_id, approval)
@@ -2127,9 +2127,6 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                                "approved_output": preview["snapshot_id"], "approval_sha256": preview["approval_sha256"],
                                "writes_snapshot": preview["changed"]} for row, args, preview, _ in reviews],
             }
-            writer = _start_save(authority, envelope, etag, intent,
-                                 {args[-1]: preview["request"]["plan"] for _, args, preview, _ in reviews}, parent_plan)
-            runtime = writer, store_factory, private
 
         def check_occupancy(*, terminal=False):
             current, _, _ = _open(authority, namespace)
@@ -2146,6 +2143,10 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
 
         ordered = [(row, args, preview) for row, args, preview, _ in reviews if row['path'] in pins]
         try:
+            if changed:
+                writer = _start_save(authority, envelope, etag, intent,
+                                     {args[-1]: preview["request"]["plan"] for _, args, preview, _ in reviews}, parent_plan)
+                runtime = writer, store_factory, private
             check_occupancy()
             for index, (_, args, preview) in enumerate(ordered):
                 report_progress('catalog-save', 'Saving child Room', current=index, total=len(ordered))
@@ -2185,7 +2186,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                 _finish_saved_intent(authority, terminal, terminal_etag, operation_id, approval)
             return {**result, "retained_missing_children": missing}
         except (CLICancelled, KeyboardInterrupt):
-            if changed and writer is not None:
+            if changed:
                 with defer_sigterm_cancellation():
                     try:
                         _abort_or_finalize_own_save(authority, namespace, operation_id, approval)
@@ -2193,7 +2194,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                         pass
             raise
         except (ValueError, OSError, RuntimeError) as error:
-            if not changed:
+            if writer is None:
                 raise
             latest, _ = authority.read()
             pending = _pending_save_status(latest)

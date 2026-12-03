@@ -624,3 +624,65 @@ test("updateRoom recovers from pending or aborted Catalog Save via abortPending"
   assert.equal(staleRes.status, "saved");
   assert.equal(staleAbortCalled, false);
 });
+
+test("updateRoom recovers from a pending apply with a fresh confirmed plan", async () => {
+  const marker = { composition_namespace: "1".repeat(32), project_id: "parent", snapshot_id: "jat-parent" };
+  const confirmations = [];
+  const plans = [];
+  const saves = [];
+  const remembered = [];
+  let aborts = 0;
+  const result = await updateRoom({ window: { showWarningMessage: async (_text, _options, action) => {
+    confirmations.push(action);
+    return action;
+  }, showInformationMessage: async () => {} } }, {
+    marker, kind: "catalog", remember: async value => remembered.push(value),
+    abortPending: async () => { aborts += 1; return "resolved"; },
+    plan: async ticket => {
+      plans.push(ticket.operationId);
+      return { approval_sha256: `approval-${plans.length}`, snapshot_id: `output-${plans.length}`,
+        changed: true, children_to_update: [] };
+    },
+    save: async ticket => {
+      saves.push(ticket);
+      if (saves.length === 1) {
+        const error = new Error("reconcile the incomplete capture claim");
+        error.result = { error_code: "composition-save-pending" };
+        throw error;
+      }
+      return { ok: true, status: "saved", marker_verified: true, snapshot_id: ticket.output };
+    },
+  });
+  assert.equal(result.status, "saved");
+  assert.equal(aborts, 1);
+  assert.equal(plans.length, 2);
+  assert.notEqual(plans[0], plans[1]);
+  assert.equal(confirmations.length, 2);
+  assert.equal(saves[1].approval, "approval-2");
+  assert.equal(remembered.at(-1), undefined);
+});
+
+test("updateRoom preserves the apply receipt when pending recovery is cancelled or fails", async () => {
+  const marker = { composition_namespace: "1".repeat(32), project_id: "parent", snapshot_id: "jat-parent" };
+  for (const cancelled of [true, false]) {
+    const remembered = [];
+    const error = new Error("another Catalog Save intent is pending");
+    error.result = { error_code: "composition-save-pending" };
+    const run = updateRoom({ window: { showWarningMessage: async (_text, _options, action) => action } }, {
+      marker, kind: "catalog", remember: async value => remembered.push(value),
+      abortPending: async () => {
+        if (cancelled) return "cancelled";
+        throw new Error("recovery failed");
+      },
+      plan: async () => ({ approval_sha256: "approval", snapshot_id: "output", changed: true }),
+      save: async () => { throw error; },
+    });
+    if (cancelled) {
+      assert.equal(await run, "cancelled");
+      assert.equal(remembered.at(-1).approval, "approval");
+    } else {
+      await assert.rejects(run, /recovery failed/);
+      assert.equal(remembered.at(-1).approval, "approval");
+    }
+  }
+});

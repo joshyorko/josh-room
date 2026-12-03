@@ -928,6 +928,33 @@ def test_cancelled_catalog_save_cleans_up_intent_and_reservation_automatically(r
     assert saved["ok"] and saved["marker_verified"]
 
 
+def test_cancel_after_aggregate_intent_cas_cleans_up_before_writer_assignment(runtime, monkeypatch):
+    from josh_room import composition_updates as updates
+    from josh_room.cancellation import CLICancelled
+
+    r = runtime
+    baseline, root, _ = entered(r)
+    (root / "notes.txt").write_text("cancel between admission CAS and writer assignment")
+    args = (root, r.dimension, NAMESPACE, "parent", baseline, "cancel-at-admission", r.authority, r.factory, r.private)
+    approval = updates.save_catalog_workspace(*args)["approval_sha256"]
+    original = updates._start_save
+
+    def cancel_after_admission(*start_args, **start_kwargs):
+        original(*start_args, **start_kwargs)
+        raise CLICancelled
+
+    with monkeypatch.context() as mp:
+        mp.setattr(updates, "_start_save", cancel_after_admission)
+        with pytest.raises(CLICancelled):
+            updates.save_catalog_workspace(*args, approval=approval)
+
+    assert updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+    envelope, _ = r.authority.read()
+    assert envelope["aborted_saves"]["cancel-at-admission"] == approval
+    assert "cancel-at-admission" not in envelope["state"]["operations"]
+    assert not envelope["state"].get("child_updates")
+
+
 def test_abort_pending_save_finalizes_when_parent_already_committed(runtime, monkeypatch):
     from josh_room import composition_updates as updates
     from josh_room.composition_retirement import preview_retirement_batch
