@@ -10,9 +10,13 @@ from .composition_safety import MAX_BYTES, _digest, _identifier, plan_digest
 from .composition_transaction import canonical
 
 INTENT_FORMAT = "composition-authority-v3"
+ABORT_FORMAT = "composition-authority-v4"
+_FORMAT_ORDER = ("composition-authority-v1", "composition-authority-v2", INTENT_FORMAT, ABORT_FORMAT)
 MAX_OPERATIONS = 32
 MAX_CHILD_UPDATES = 128
 MAX_CLAIMS = 192
+MAX_ABORTED_SAVES = 64
+MAX_COMPLETED_SAVES = 32
 MAX_DESCRIPTOR_CIPHERTEXT = 2 * MAX_BYTES
 COMPONENTS = ("rcc_environment", "homebrew_recovery", "hauler_content")
 HASH = "f" * 64
@@ -20,6 +24,40 @@ HASH = "f" * 64
 
 def derived_claim(namespace, output, component):
     return uuid.uuid5(uuid.UUID(hex=namespace), f"{output}:{component}").hex
+
+
+def aborted_capture_claims(envelope):
+    """Identify logical and component slots proved abandoned by the authority."""
+    state = envelope.get("state")
+    if state is None:
+        return set()
+    namespace = envelope["namespace"]
+    claims = set()
+    for op in state["operations"].values():
+        if op["phase"] != "aborted":
+            continue
+        plan = op["plan"]
+        claims.add(plan["parent_logical_jat_id"])
+        for slot in plan["children"]:
+            if slot["path"] in op["child_pins"]:
+                continue
+            output = slot["logical_jat_id"]
+            claims.add(output)
+            modes = slot.get("component_plan", {}).get("selection", {}).get("components", {})
+            for name in COMPONENTS:
+                if modes.get(name) == "refresh":
+                    claims.add(derived_claim(namespace, output, name))
+    for update in state.get("child_updates", {}).values():
+        if update["phase"] != "aborted":
+            continue
+        plan = update["plan"]
+        output = plan["logical_jat_id"]
+        claims.add(output)
+        modes = plan.get("component_plan", {}).get("selection", {}).get("components", {})
+        for name in COMPONENTS:
+            if modes.get(name) == "refresh":
+                claims.add(derived_claim(namespace, output, name))
+    return claims
 
 
 def validate_intent(intent):
@@ -57,7 +95,12 @@ def validate_intent(intent):
 def require_writer(envelope, operation_id=None):
     intent = envelope.get("save_intent")
     if intent is not None and intent["operation_id"] != operation_id:
-        raise ValueError("another Catalog Save intent is pending; inspect and resume that exact operation")
+        from .composition_lifecycle import CompositionAdmissionError
+
+        raise CompositionAdmissionError(
+            "composition-save-pending",
+            "another Catalog Save intent is pending; inspect and resume that exact operation",
+        )
 
 
 class IntentWriter:
@@ -69,10 +112,14 @@ class IntentWriter:
         return getattr(self._authority, name)
 
     def put(self, body, etag):
-        return self._authority.put(body, etag, intent_id=self.operation_id)
+        return self._authority.put(
+            body, etag, intent_id=self.operation_id, require_pending_writer=True
+        )
 
     def put_descriptor(self, descriptor):
-        return self._authority.put_descriptor(descriptor, intent_id=self.operation_id)
+        return self._authority.put_descriptor(
+            descriptor, intent_id=self.operation_id, require_pending_writer=True
+        )
 
 
 def _largest_record(binding, room, output, *, child):
@@ -110,9 +157,12 @@ def _record_bound(state, binding, room, output, *, child):
 def projected_capacity(envelope, intent, child_plans, parent_plan):
     """Bound every intermediate state using the union of maximum-size fields."""
     projected = copy.deepcopy(envelope)
-    projected.update(format=INTENT_FORMAT, save_intent=intent)
+    target_format = ABORT_FORMAT if envelope.get("format") == ABORT_FORMAT else INTENT_FORMAT
+    projected.update(format=target_format, save_intent=intent)
     projected.setdefault("retirements", [])
     projected.setdefault("completed_saves", {})[intent["operation_id"]] = intent["approval_sha256"]
+    if target_format == ABORT_FORMAT:
+        projected.setdefault("aborted_saves", {})
     state = projected["state"]
     # The child reservation may upgrade an older contract. The longest contract
     # name remains in the projection even if today's input happens to be shorter.
@@ -161,50 +211,105 @@ def projected_capacity(envelope, intent, child_plans, parent_plan):
         _record_bound(state, envelope["binding"], room, output, child=False)
     if len(operations) > MAX_OPERATIONS or len(updates) > MAX_CHILD_UPDATES or len(claims) > MAX_CLAIMS:
         raise ValueError("Catalog Save exceeds remaining operation, child update or capture claim capacity")
-    if len(canonical(state)) > MAX_BYTES or len(canonical(projected)) > MAX_BYTES:
+    # A Save must fit either terminal receipt. Reserve the abort receipt during
+    # admission so an intent cannot be admitted when it would later be
+    # impossible to record its abort. Legacy authorities acquire ABORT_FORMAT
+    # fields only in this projection; no history is rewritten here.
+    aborted = copy.deepcopy(projected)
+    aborted["format"] = ABORT_FORMAT
+    aborted.setdefault("aborted_saves", {})[intent["operation_id"]] = intent["approval_sha256"]
+    if (len(projected["completed_saves"]) > MAX_COMPLETED_SAVES
+            or len(aborted["aborted_saves"]) > MAX_ABORTED_SAVES):
+        raise ValueError("Catalog Save exceeds remaining terminal receipt capacity")
+    if (len(canonical(state)) > MAX_BYTES or len(canonical(projected)) > MAX_BYTES
+            or len(canonical(aborted)) > MAX_BYTES):
         raise ValueError("Catalog Save exceeds remaining encrypted authority capacity")
 
 
 def validate_intent_transition(previous, candidate, intent_id):
     before, after = previous.get("save_intent"), candidate.get("save_intent")
-    if previous["format"] == INTENT_FORMAT and candidate["format"] != INTENT_FORMAT:
+    if (previous["format"] in _FORMAT_ORDER and candidate["format"] in _FORMAT_ORDER
+            and _FORMAT_ORDER.index(candidate["format"]) < _FORMAT_ORDER.index(previous["format"])):
         raise ValueError("Catalog Save authority cannot be downgraded")
     old_receipts = previous.get("completed_saves", {})
     new_receipts = candidate.get("completed_saves", {})
+    old_aborted = previous.get("aborted_saves", {})
+    new_aborted = candidate.get("aborted_saves", {})
     if before is None and after is not None:
         key = after["operation_id"]
-        if key in old_receipts or key in previous["state"]["operations"]:
+        if key in old_receipts or key in old_aborted or key in previous["state"]["operations"]:
             raise ValueError("operation ID already belongs to a Catalog Save")
-    if before is not None and after is None and before["operation_id"] in old_receipts:
-        raise ValueError("completed Catalog Save approval is already recorded")
-    expected_receipts = old_receipts if before is None or after is not None else {
-        **old_receipts, before["operation_id"]: before["approval_sha256"],
-    }
-    if new_receipts != expected_receipts:
+    if before is not None and after is None:
+        key = before["operation_id"]
+        if key in old_receipts:
+            raise ValueError("completed Catalog Save approval is already recorded")
+        if key in old_aborted:
+            raise ValueError("aborted Catalog Save approval is already recorded")
+        if key != intent_id:
+            raise ValueError("Catalog Save intent requires its exact operation")
+        is_completion = (
+            new_receipts == {**old_receipts, key: before["approval_sha256"]}
+            and new_aborted == old_aborted
+        )
+        is_abort = (
+            candidate["format"] == ABORT_FORMAT
+            and new_receipts == old_receipts
+            and new_aborted == {**old_aborted, key: before["approval_sha256"]}
+        )
+        if not is_completion and not is_abort:
+            raise ValueError("completed Catalog Save approvals are immutable")
+        if any(previous[field] != candidate[field] for field in
+               ("namespace", "binding", "request", "secret", "repository_id", "capture_claims")):
+            raise ValueError("Catalog Save intent transition cannot change history")
+        if previous.get("retirements", []) != candidate.get("retirements", []):
+            raise ValueError("Catalog Save intent transition cannot retire recovery points")
+        if is_completion:
+            if previous["state"] != candidate["state"]:
+                raise ValueError("Catalog Save intent transition cannot change history")
+            state = candidate["state"]
+            op = state["operations"].get(intent_id)
+            if before["parent_output"] != before["baseline"] and (
+                    not op or op["phase"] != "committed"
+                    or op["parent_pin"]["logical_jat_id"] != before["parent_output"]):
+                raise ValueError("Catalog Save intent cannot clear before verified publication")
+            for row in before["children"]:
+                if row["writes_snapshot"]:
+                    update = state["child_updates"].get(row["operation_id"])
+                    if not update or update["phase"] != "committed" or update["pin"]["logical_jat_id"] != row["approved_output"]:
+                        raise ValueError("Catalog Save intent cannot clear before its child publications")
+            return
+        # Abort transition: parent must NOT be committed; uncommitted operations/child_updates become aborted.
+        prev_state, next_state = previous["state"], candidate["state"]
+        if prev_state["dimension_catalog"] != next_state["dimension_catalog"]:
+            raise ValueError("Catalog Save abort cannot modify committed catalog records")
+        prev_parent = prev_state["operations"].get(key)
+        if prev_parent is not None and prev_parent["phase"] == "committed":
+            raise ValueError("committed Catalog Save cannot be aborted; finalize it instead")
+        next_parent = next_state["operations"].get(key)
+        if next_parent is not None and next_parent["phase"] != "aborted":
+            raise ValueError("Catalog Save abort must mark pending parent operation aborted")
+        for row in before["children"]:
+            if not row["writes_snapshot"]:
+                continue
+            update = next_state.get("child_updates", {}).get(row["operation_id"])
+            if update is not None and update["phase"] not in ("committed", "aborted"):
+                raise ValueError("Catalog Save abort must mark pending child updates aborted")
+        return
+    if new_receipts != old_receipts:
         raise ValueError("completed Catalog Save approvals are immutable")
+    if new_aborted != old_aborted:
+        raise ValueError("aborted Catalog Save approvals are immutable")
     if before is None and after is None:
         return
     intent = before or after
     if intent["operation_id"] != intent_id:
         raise ValueError("Catalog Save intent requires its exact operation")
-    if before is None or after is None:
+    if before is None:
         if any(previous[key] != candidate[key] for key in
                ("namespace", "binding", "request", "secret", "repository_id", "state", "capture_claims")):
             raise ValueError("Catalog Save intent transition cannot change history")
         if previous.get("retirements", []) != candidate.get("retirements", []):
             raise ValueError("Catalog Save intent transition cannot retire recovery points")
-        if after is None:
-            state = candidate["state"]
-            op = state["operations"].get(intent_id)
-            if intent["parent_output"] != intent["baseline"] and (
-                    not op or op["phase"] != "committed"
-                    or op["parent_pin"]["logical_jat_id"] != intent["parent_output"]):
-                raise ValueError("Catalog Save intent cannot clear before verified publication")
-            for row in intent["children"]:
-                if row["writes_snapshot"]:
-                    update = state["child_updates"].get(row["operation_id"])
-                    if not update or update["phase"] != "committed" or update["pin"]["logical_jat_id"] != row["approved_output"]:
-                        raise ValueError("Catalog Save intent cannot clear before its child publications")
         return
     for key in ("namespace", "binding", "request", "secret", "repository_id"):
         if previous[key] != candidate[key]:

@@ -64,18 +64,37 @@ blocks the Save before publication. To save a child without advancing the
 parent, open that child and use **Save**.
 
 A changing whole-Catalog Save reserves encrypted authority capacity for its
-exact reviewed output before publishing any child point. While the intent is
-pending, other Saves and retirement are blocked in that Catalog. If the
-operation stops, run `composition save-intent --dimension <id> --namespace <id> --json`
-to recover its operation ID, approval digest, and child publication status.
-Resume with the same sources and approval. A child point can already be saved
-when the parent fails. A completed remote publication retains the exact
-operation binding for local marker repair. An uncommitted claimed slot can
-require operator reconciliation. A claim alone does not prove that the backup
-exists, and retry does not take over a claimed slot with no verified output.
+reviewed output and an abort receipt before publishing any child point. If
+either would exceed the authority limits, the Save stops before admission.
+While the intent is pending, other Saves and retirement are blocked in that
+Catalog. If the
+operation is explicitly cancelled (`SIGTERM` / `SIGINT`), the controller checks
+whether the authority accepted its intent, including cancellation during
+admission. It attempts to abort that exact pending Save or finalize it if the
+parent already committed remotely. If the process stops unexpectedly (for
+example, container loss or power loss), or cancellation cleanup cannot reach
+the authority, run
+`composition save-intent --dimension <id> --namespace <id> --json` to inspect
+its operation ID, approval digest, and child publication status. You can either
+resume with the exact same sources and approval, or explicitly abandon the
+interrupted Save with
+`composition abort-save-preview --dimension <id> --namespace <id> --json`
+followed by
+`composition abort-save --dimension <id> --namespace <id> --approve <digest>`.
+Aborting upgrades the namespace authority to `composition-authority-v4`,
+preserves every already-committed child or parent recovery point, fences the
+aborted operation ID and its capture claims from reuse, and unblocks subsequent
+Saves and Catalog deletion. VS Code offers recovery when Catalog deletion is
+blocked or a Catalog Save encounters a pending operation during planning or
+apply. A fresh Save gets its own approval after recovery.
+A child point can already be saved when the parent fails. A completed remote
+publication retains the exact operation binding for local marker repair and is
+finalized rather than aborted. An unbound capture claim that does not belong to
+a committed or aborted operation still requires operator reconciliation.
 
-The reservation upgrades that Catalog's authority format. Older controllers
-refuse the new format. The existing ledger size and record limits still apply.
+The reservation upgrades that Catalog's authority format (`composition-authority-v3`,
+or `composition-authority-v4` once an interrupted Save is aborted). Older controllers
+refuse newer formats. The existing ledger size and record limits still apply.
 
 The Rooms sidebar marks changes against each local Room's saved baseline,
 including terminal edits and changes found after reopening VS Code. Check

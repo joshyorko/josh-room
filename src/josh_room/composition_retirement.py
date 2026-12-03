@@ -11,7 +11,12 @@ from .composition_safety import (
     retired_recovery_points,
     writable_latest,
 )
-from .composition_save_intent import INTENT_FORMAT, derived_claim
+from .composition_save_intent import (
+    ABORT_FORMAT,
+    INTENT_FORMAT,
+    aborted_capture_claims,
+    derived_claim,
+)
 from .composition_transaction import canonical
 
 
@@ -88,6 +93,11 @@ def completed_capture_claims(envelope):
     return claims
 
 
+def resolved_capture_claims(envelope):
+    """Identify logical and component slots either committed or proved aborted."""
+    return completed_capture_claims(envelope) | aborted_capture_claims(envelope)
+
+
 def _blockers(envelope, target, *, pending=True, validated_state=None):
     body = envelope['state']
     inventory = active_inventory(envelope, validated_state=validated_state)
@@ -104,11 +114,11 @@ def _blockers(envelope, target, *, pending=True, validated_state=None):
     blockers = []
     if pending and envelope.get("save_intent") is not None:
         blockers.append({"reason": "incomplete-reservation"})
-    if pending and (any(op['phase'] != 'committed' for op in body['operations'].values()) or any(
-            op['phase'] != 'committed' for op in body.get('child_updates', {}).values())):
+    if pending and (any(op['phase'] not in ('committed', 'aborted') for op in body['operations'].values()) or any(
+            op['phase'] not in ('committed', 'aborted') for op in body.get('child_updates', {}).values())):
         blockers.append({'reason': 'incomplete-reservation'})
-    # A claim without its committed catalog record is an interrupted writer.
-    if pending and set(envelope.get('capture_claims', {})) - completed_capture_claims(envelope):
+    # A claim without its committed catalog record or aborted operation is an interrupted writer.
+    if pending and set(envelope.get('capture_claims', {})) - resolved_capture_claims(envelope):
         blockers.append({'reason': 'incomplete-capture-claim'})
     if kind == 'recovery-point':
         for operation_id, op in sorted(body['operations'].items()):
@@ -190,7 +200,7 @@ def validate_active_transition(previous, candidate):
         _require_extension(old, new, retired_points=retired_recovery_points(candidate))
     for name in ('operations', 'child_updates'):
         for key, operation in new.get(name, {}).items():
-            if operation == old.get(name, {}).get(key):
+            if operation == old.get(name, {}).get(key) or operation['phase'] == 'aborted':
                 continue
             plan = operation['plan']
             if name == 'operations':
@@ -213,7 +223,7 @@ def retire(authority, namespace, kind, room=None, snapshot=None, *, approved_pla
     if etag != preview['plan']['authority_etag'] or hashlib.sha256(canonical(envelope)).hexdigest() != preview['plan']['authority_sha256']:
         raise ValueError('retirement preview is stale; review a fresh preview')
     updated = copy.deepcopy(envelope)
-    if updated['format'] != INTENT_FORMAT:
+    if updated['format'] not in (INTENT_FORMAT, ABORT_FORMAT):
         updated['format'] = 'composition-authority-v2'
     ledger = updated.setdefault('retirements', [])
     ledger.append({'sequence': len(ledger) + 1, 'target': preview['plan']['target'],
@@ -266,7 +276,7 @@ def retire_batch(authority, namespace, *, approved_plan_sha256):
     if not preview['can_apply']:
         raise ValueError('Catalog retirement is blocked by retained dependencies')
     candidate = copy.deepcopy(envelope)
-    if candidate['format'] != INTENT_FORMAT:
+    if candidate['format'] not in (INTENT_FORMAT, ABORT_FORMAT):
         candidate['format'] = 'composition-authority-v2'
     ledger = candidate.setdefault('retirements', [])
     for target in targets:

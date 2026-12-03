@@ -30,7 +30,7 @@ MAX_BYTES = 1024 * 1024
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}\Z")
 _SHA = re.compile(r"[a-f0-9]{64}\Z")
 _TIMESTAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])\Z")
-_PHASES = ("reserved", "children-recorded", "parent-prepared", "committed")
+_PHASES = ("reserved", "children-recorded", "parent-prepared", "committed", "aborted")
 _CONTRACTS = ("composition-safety-v1", "composition-safety-v2", "composition-safety-v3", "composition-safety-v4", "composition-safety-v5")
 _MODES = ("source-only", "full-repository")
 
@@ -267,24 +267,25 @@ class CompositionSafetyState:
             phase = operation["phase"]
             if phase not in _PHASES:
                 raise ValueError("unsupported composition phase")
+            terminal_phase = phase in ("committed", "aborted")
             parent_records = inner["projects"].get(plan["parent_room_id"], {}).get("snapshots", {})
             if phase != "committed" and plan["parent_logical_jat_id"] in parent_records:
                 raise ValueError("parent output appeared before atomic commit")
             parent_latest = latest(plan["parent_room_id"])
-            if phase != "committed" and baseline in retired_by_room.get(plan["parent_room_id"], ()):
+            if not terminal_phase and baseline in retired_by_room.get(plan["parent_room_id"], ()):
                 raise ValueError("parent baseline is retired")
-            if phase != "committed" and baseline != parent_latest:
+            if not terminal_phase and baseline != parent_latest:
                 raise ValueError("composition baseline differs from current parent")
             involved = rooms | {plan["parent_room_id"]}
             for previous_rooms, previous_phase, previous_parent in used:
-                if involved & previous_rooms and phase != "committed" and previous_phase != "committed":
+                if involved & previous_rooms and not terminal_phase and previous_phase not in ("committed", "aborted"):
                     raise ValueError("overlapping incomplete composition operations")
                 if previous_parent == (plan["parent_room_id"], plan["parent_logical_jat_id"]):
                     raise ValueError("historical parent identity is duplicated")
             used.append((involved, phase, (plan["parent_room_id"], plan["parent_logical_jat_id"])))
             pins = operation["child_pins"]
             slots = {row["path"]: row for row in children}
-            if not isinstance(pins, dict) or not pins.keys() <= slots.keys() or (phase != "reserved" and pins.keys() != slots.keys()):
+            if not isinstance(pins, dict) or not pins.keys() <= slots.keys() or (phase not in ("reserved", "aborted") and pins.keys() != slots.keys()):
                 raise ValueError("incomplete or unknown composition child pins")
             for path, pin in pins.items():
                 slot = slots[path]
@@ -295,11 +296,20 @@ class CompositionSafetyState:
                 records = inner["projects"].get(slot["room_id"], {}).get("snapshots", {})
                 if path not in pins and slot["logical_jat_id"] in records:
                     raise ValueError("child output appeared without its atomic pin association")
-            for field in ("manifest_sha256", "parent_policy_sha256"):
-                if phase in ("parent-prepared", "committed"):
-                    _digest(operation[field])
-                elif operation[field] is not None:
-                    raise ValueError("composition metadata appeared before preparation")
+            if phase == "aborted":
+                if (operation["manifest_sha256"] is None) != (operation["parent_policy_sha256"] is None):
+                    raise ValueError("aborted composition metadata is inconsistent")
+                if operation["manifest_sha256"] is not None:
+                    if pins.keys() != slots.keys():
+                        raise ValueError("incomplete or unknown composition child pins")
+                    _digest(operation["manifest_sha256"])
+                    _digest(operation["parent_policy_sha256"])
+            else:
+                for field in ("manifest_sha256", "parent_policy_sha256"):
+                    if phase in ("parent-prepared", "committed"):
+                        _digest(operation[field])
+                    elif operation[field] is not None:
+                        raise ValueError("composition metadata appeared before preparation")
             if phase == "committed":
                 record = _pin(operation["parent_pin"], catalog, plan["parent_room_id"], plan["parent_logical_jat_id"])
                 validate_component_choices({}, record["component_refs"], {})
@@ -352,9 +362,12 @@ class CompositionSafetyState:
                         raise ValueError('child baseline is retired')
                     if update['pin'] is not None or output in inner['projects'][room]['snapshots'] or latest(room) != baseline:
                         raise ValueError('uncommitted child output or stale baseline')
-                    if room in pending or any(room in rooms and phase != 'committed' for rooms, phase, _ in used):
+                    if room in pending or any(room in rooms and phase not in ('committed', 'aborted') for rooms, phase, _ in used):
                         raise ValueError('overlapping incomplete child updates')
                     pending.add(room)
+                elif update['phase'] == 'aborted':
+                    if update['pin'] is not None or output in inner['projects'][room]['snapshots']:
+                        raise ValueError('aborted child update cannot carry committed output')
                 elif update['phase'] == 'committed':
                     record = _pin(update['pin'], catalog, room, output)
                     validate_component_choices(plan, record["component_refs"], baseline_record["component_refs"])

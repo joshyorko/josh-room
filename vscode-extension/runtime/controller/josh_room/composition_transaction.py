@@ -204,7 +204,9 @@ def persist_candidate(store, expected_state, expected_etag, candidate):
 def _require_extension(previous, candidate, *, retired_points=frozenset()):
     """A CAS must never erase historical records, pins or operation bindings."""
     for key, operation in candidate['operations'].items():
-        if operation['phase'] in ('parent-prepared', 'committed'):
+        if operation['phase'] in ('parent-prepared', 'committed') or (
+            operation['phase'] == 'aborted' and operation['manifest_sha256'] is not None
+        ):
             expected_manifest = manifest_for(CompositionSafetyState.from_dict(candidate, retired_points=retired_points), key, operation['plan_sha256'])
             if operation['manifest_sha256'] != hashlib.sha256(canonical(expected_manifest)).hexdigest():
                 raise ValueError('prepared manifest differs from reserved pins')
@@ -223,6 +225,7 @@ def _require_extension(previous, candidate, *, retired_points=frozenset()):
             raise ValueError('historical catalog output cannot be changed or removed')
     phases = ('reserved', 'children-recorded', 'parent-prepared', 'committed')
     changed = 0
+    all_aborts = True
     for key, old in previous['operations'].items():
         new = candidate['operations'].get(key)
         if new is None or old['plan'] != new['plan']:
@@ -233,11 +236,21 @@ def _require_extension(previous, candidate, *, retired_points=frozenset()):
             old[field] != new[field] for field in ('manifest_sha256', 'parent_policy_sha256')
         ):
             raise ValueError('prepared metadata cannot change')
-        if old['phase'] == 'committed' and old != new:
-            raise ValueError('committed operation is immutable')
-        if not 0 <= phases.index(new['phase']) - phases.index(old['phase']) <= 1:
-            raise ValueError('candidate cannot skip or reverse phases')
-        changed += old != new
+        if old['phase'] in ('committed', 'aborted') and old != new:
+            raise ValueError('committed or aborted operation is immutable')
+        if old != new:
+            if new['phase'] == 'aborted':
+                if (old['phase'] not in ('reserved', 'children-recorded', 'parent-prepared')
+                        or new['parent_pin'] is not None
+                        or new['child_pins'] != old['child_pins']
+                        or new['manifest_sha256'] != old['manifest_sha256']
+                        or new['parent_policy_sha256'] != old['parent_policy_sha256']):
+                    raise ValueError('invalid operation abort transition')
+            else:
+                all_aborts = False
+                if not 0 <= phases.index(new['phase']) - phases.index(old['phase']) <= 1:
+                    raise ValueError('candidate cannot skip or reverse phases')
+            changed += 1
     old_updates = previous.get('child_updates', {})
     new_updates = candidate.get('child_updates', {})
     if _CONTRACTS.index(previous['contract']) > _CONTRACTS.index(candidate['contract']):
@@ -246,14 +259,23 @@ def _require_extension(previous, candidate, *, retired_points=frozenset()):
         new = new_updates.get(key)
         if new is None or old['plan'] != new['plan'] or old['plan_sha256'] != new['plan_sha256']:
             raise ValueError('child update binding cannot change')
-        if old['phase'] == 'committed' and old != new:
-            raise ValueError('committed child update is immutable')
-        if old != new and (old['phase'], new['phase']) != ('reserved', 'committed'):
-            raise ValueError('invalid child update transition')
-        changed += old != new
+        if old['phase'] in ('committed', 'aborted') and old != new:
+            raise ValueError('committed or aborted child update is immutable')
+        if old != new:
+            if (old['phase'], new['phase']) == ('reserved', 'aborted'):
+                if new['pin'] is not None:
+                    raise ValueError('aborted child update cannot carry a pin')
+            elif (old['phase'], new['phase']) == ('reserved', 'committed'):
+                all_aborts = False
+            else:
+                raise ValueError('invalid child update transition')
+            changed += 1
     new_update_keys = new_updates.keys() - old_updates.keys()
     if any(new_updates[key]['phase'] != 'reserved' for key in new_update_keys):
         raise ValueError('new child update must be reserved')
     added = candidate['operations'].keys() - previous['operations'].keys()
+    if (all_aborts and changed >= 1 and not added and not new_update_keys
+            and candidate['dimension_catalog'] == previous['dimension_catalog']):
+        return
     if changed + len(added) + len(new_update_keys) != 1 or any(candidate['operations'][key]['phase'] != 'reserved' for key in added):
         raise ValueError('one operation transition is required per CAS')

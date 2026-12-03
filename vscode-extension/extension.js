@@ -2352,14 +2352,30 @@ async function manageCatalogDeletion(item) {
     const selected = await flowPick(vscode, [{ label: item.label }], { title: "Delete Catalog", step: 1, totalSteps: 2 });
     if (selected === CANCEL) return "cancelled";
   }
-  const preview = await runSelectedEncryption(["composition", "retirement-batch-preview", ...args], root, dimension,
+  let preview = await runSelectedEncryption(["composition", "retirement-batch-preview", ...args], root, dimension,
     { title: "Checking Catalog deletion…", action: "check Catalog deletion" });
-  const plan = preview?.plan;
-  const counts = [plan?.recovery_point_count, plan?.child_room_count];
-  if (!preview?.ok || plan?.namespace !== namespace || plan.binding?.dimension_id !== dimensionId
-      || plan.format !== "composition-retirement-batch-v1" || preview.physical_deletion !== false
-      || counts.some(count => !Number.isSafeInteger(count) || count < 0)) {
-    throw new Error("The controller could not verify the Catalog deletion.");
+  const verifyBatchPreview = candidate => {
+    const candidatePlan = candidate?.plan;
+    const candidateCounts = [candidatePlan?.recovery_point_count, candidatePlan?.child_room_count];
+    if (!candidate?.ok || candidatePlan?.namespace !== namespace || candidatePlan.binding?.dimension_id !== dimensionId
+        || candidatePlan.format !== "composition-retirement-batch-v1" || candidate.physical_deletion !== false
+        || candidateCounts.some(count => !Number.isSafeInteger(count) || count < 0)) {
+      throw new Error("The controller could not verify the Catalog deletion.");
+    }
+    return { plan: candidatePlan, counts: candidateCounts };
+  };
+  let { plan, counts } = verifyBatchPreview(preview);
+  if (preview.can_apply !== true && isPendingSaveBlockerList(plan.blockers)) {
+    const resolution = await maybeResolvePendingCatalogSave(root, dimension, dimensionId, namespace, {
+      verb: "continue deleting this Catalog",
+      button: "Discard Interrupted Save",
+    });
+    if (resolution === "cancelled") return "cancelled";
+    if (resolution === "resolved") {
+      preview = await runSelectedEncryption(["composition", "retirement-batch-preview", ...args], root, dimension,
+        { title: "Checking Catalog deletion…", action: "check Catalog deletion" });
+      ({ plan, counts } = verifyBatchPreview(preview));
+    }
   }
   if (preview.can_apply !== true) return showCatalogDeletionBlockers(plan.blockers);
   if (!/^[a-f0-9]{64}$/.test(preview.approval_sha256)) throw new Error("The controller did not provide an exact deletion approval.");
@@ -2389,6 +2405,45 @@ async function manageCatalogDeletion(item) {
   return result;
 }
 
+function isPendingSaveBlockerList(blockers) {
+  return Array.isArray(blockers) && blockers.length > 0
+    && blockers.every(row => row?.reason === "incomplete-reservation" || row?.reason === "incomplete-capture-claim");
+}
+
+async function maybeResolvePendingCatalogSave(root, dimension, dimensionId, namespace, { verb, button, allowLocalOnly = false }) {
+  const preview = await runSelectedEncryption(["composition", "abort-save-preview", "--dimension", dimensionId, "--namespace", namespace],
+    root, dimension, { title: "Checking interrupted Catalog Save…", action: "check the interrupted Catalog Save" });
+  if (!preview?.ok) return "blocked";
+  if (preview.status === "no-pending-save") {
+    if (!allowLocalOnly) return "resolved";
+    const answer = await vscode.window.showWarningMessage(
+      `A previous Save receipt no longer matches your current files. Discard the old receipt and ${verb}?`,
+      { modal: true, detail: "No remote Save is pending. Discarding the stale local receipt lets you start a fresh Save." },
+      button,
+    );
+    return answer === button ? "resolved" : "cancelled";
+  }
+  if (preview.can_apply !== true || !/^[a-f0-9]{64}$/.test(preview.approval_sha256 || "")) return "blocked";
+  const isFinalize = preview.plan?.action === "finalize-committed-save";
+  const prompt = isFinalize
+    ? `A previous Catalog Save already finished remotely. Finalize it and ${verb}?`
+    : `A previous Catalog Save was interrupted and did not finish. Discard the interrupted Save and ${verb}?`;
+  const detail = isFinalize
+    ? "Finalizing releases the completed Catalog Save without deleting any saved recovery points."
+    : "Committed recovery points stay intact. Unfinished reservations from the interrupted Save will be marked aborted so this Catalog can be used or deleted.";
+  const answer = await vscode.window.showWarningMessage(prompt, { modal: true, detail }, button);
+  if (answer !== button) return "cancelled";
+  const result = await runSelectedEncryption(
+    ["composition", "abort-save", "--dimension", dimensionId, "--namespace", namespace, "--approve", preview.approval_sha256],
+    root, dimension, { title: isFinalize ? "Finalizing Catalog Save…" : "Discarding interrupted Catalog Save…",
+      action: "clear the interrupted Catalog Save" },
+  );
+  if (!result?.ok || !["aborted", "finalized", "no-pending-save"].includes(result.status)) {
+    throw new Error("The controller could not clear the interrupted Catalog Save.");
+  }
+  return "resolved";
+}
+
 function showCatalogDeletionBlockers(blockers) {
   const messages = {
     "incomplete-reservation": "Finish the pending Catalog operation first.",
@@ -2398,7 +2453,8 @@ function showCatalogDeletionBlockers(blockers) {
     "catalog-has-child-rooms": "Delete the child Rooms first.",
     "catalog-has-recovery-points": "Delete the Catalog recovery points first.",
   };
-  void vscode.window.showWarningMessage(blockers?.map(row => messages[row.reason]).filter(Boolean).join(" ")
+  const unique = [...new Set((blockers || []).map(row => messages[row.reason]).filter(Boolean))];
+  void vscode.window.showWarningMessage(unique.join(" ")
     || "This item has Catalog dependencies that block deletion.");
   return "blocked";
 }
@@ -2439,11 +2495,26 @@ async function deleteCatalogItem(item) {
   const args = ["--dimension", dimensionId, "--namespace", namespace, "--kind", kind,
     ...(target.room ? ["--room", target.room] : []), ...(target.snapshot ? ["--snapshot", target.snapshot] : [])];
   const matches = row => row?.kind === kind && row.room === target.room && row.snapshot === target.snapshot;
-  const preview = await runSelectedEncryption(["composition", "retirement-preview", ...args], root, dimension,
+  let preview = await runSelectedEncryption(["composition", "retirement-preview", ...args], root, dimension,
     { title: "Checking Catalog dependencies…", action: "check Catalog deletion" });
-  if (!preview?.ok || preview.plan?.namespace !== namespace || preview.plan?.binding?.dimension_id !== dimensionId
-      || !matches(preview.plan.target) || preview.physical_deletion !== false) {
-    throw new Error("The controller could not verify the selected Catalog item.");
+  const verifyItemPreview = candidate => {
+    if (!candidate?.ok || candidate.plan?.namespace !== namespace || candidate.plan?.binding?.dimension_id !== dimensionId
+        || !matches(candidate.plan.target) || candidate.physical_deletion !== false) {
+      throw new Error("The controller could not verify the selected Catalog item.");
+    }
+  };
+  verifyItemPreview(preview);
+  if (preview.can_apply !== true && isPendingSaveBlockerList(preview.plan?.blockers)) {
+    const resolution = await maybeResolvePendingCatalogSave(root, dimension, dimensionId, namespace, {
+      verb: "continue deleting this item",
+      button: "Discard Interrupted Save",
+    });
+    if (resolution === "cancelled") return "cancelled";
+    if (resolution === "resolved") {
+      preview = await runSelectedEncryption(["composition", "retirement-preview", ...args], root, dimension,
+        { title: "Checking Catalog dependencies…", action: "check Catalog deletion" });
+      verifyItemPreview(preview);
+    }
   }
   if (preview.can_apply !== true) return showCatalogDeletionBlockers(preview.plan.blockers);
   if (!/^[a-f0-9]{64}$/.test(preview.approval_sha256)) throw new Error("The controller did not provide an exact deletion approval.");
@@ -2769,7 +2840,10 @@ async function updateCompositionRoom(kind) {
   const saveGeneration = workspaceEventGeneration;
   const result = await require("./catalog-actions").updateRoom(vscode, { marker, kind, listChildren: (selected, page) => listCatalogChildren(root, dimension, selected, page),
     chooseComponents: () => chooseCatalogComponents(root, marker.project_id, true), pending: extensionContext.workspaceState.get(key),
-    remember: (ticket) => extensionContext.workspaceState.update(key, ticket), plan: (ticket) => invoke(ticket, false), save: (ticket) => invoke(ticket, true) });
+    remember: (ticket) => extensionContext.workspaceState.update(key, ticket), plan: (ticket) => invoke(ticket, false), save: (ticket) => invoke(ticket, true),
+    abortPending: () => maybeResolvePendingCatalogSave(root, dimension, marker.dimension_id, marker.composition_namespace, {
+      verb: "start a fresh Save", button: "Discard & Save", allowLocalOnly: true,
+    }) });
   if (["saved", "unchanged"].includes(result?.status) && kind !== "parent" && result.marker_verified && openWorkspaceBinding().root === root) {
     const clean = saveGeneration === workspaceEventGeneration && dirtyBuffers.size === 0;
     setRoomState(clean ? "clean" : "saved-but-still-dirty", { bindingTrusted: true });

@@ -8682,3 +8682,73 @@ test("retiring one parent reloads shared Child Room pins and fences child deleti
   assert.equal(provider.getTreeItem(childPoint()).contextValue, "catalog-child-point-pins-unverified");
   assert.equal(await fixture.commandCallbacks.get("joshRoom.deleteCatalogItem")(childPoint()), "blocked");
 });
+
+test("Delete Catalog offers to discard an interrupted Save when blocked by pending reservations and claims", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-catalog-abort-delete-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const fixture = createVscodeMock(root);
+  const { vscode } = fixture;
+  const namespace = "1".repeat(32);
+  const dimension = { id: "fixture", provider: "minio", encryption_domain_id: "00000000-0000-4000-8000-000000000001" };
+  const abortApproval = "a".repeat(64);
+  const deleteApproval = "b".repeat(64);
+  const counts = { recovery_point_count: 2, child_room_count: 1 };
+  let aborted = false;
+  const operations = [];
+  const harness = createSpawnHarness(({ args }) => {
+    if (args[0] === "encryption") return { stdout: JSON.stringify({ ok: true, ...dimension, key_generation: 1 }) };
+    assert.equal(args[0], "composition");
+    operations.push(args[1]);
+    if (args[1] === "retirement-batch-preview") {
+      return { stdout: JSON.stringify({
+        ok: true, can_apply: aborted, approval_sha256: deleteApproval, physical_deletion: false,
+        plan: {
+          format: "composition-retirement-batch-v1", namespace, binding: { dimension_id: dimension.id }, ...counts,
+          blockers: aborted ? [] : [
+            { reason: "incomplete-reservation" },
+            { reason: "incomplete-reservation" },
+            { reason: "incomplete-capture-claim" },
+          ],
+        },
+      }) };
+    }
+    if (args[1] === "abort-save-preview") {
+      return { stdout: JSON.stringify({
+        ok: true, status: "approval-required", can_apply: true, approval_sha256: abortApproval,
+        plan: { format: "composition-abort-plan-v1", action: "abort-pending-save", namespace },
+      }) };
+    }
+    if (args[1] === "abort-save") {
+      assert.deepEqual(args.slice(-3), ["--approve", abortApproval, "--json"]);
+      aborted = true;
+      return { stdout: JSON.stringify({ ok: true, status: "aborted", namespace }) };
+    }
+    assert.equal(args[1], "retire-batch");
+    assert.deepEqual(args.slice(-3), ["--approve", deleteApproval, "--json"]);
+    return { stdout: JSON.stringify({ ok: true, status: "retired", namespace, physical_deletion: false, ...counts }) };
+  });
+  const extension = loadExtension(vscode, harness.spawn);
+  extension.activate({ extensionPath: root, globalStorageUri: { fsPath: root }, subscriptions: [],
+    secrets: { get: async key => key.startsWith("josh-room.encryption.v1:") ? JSON.stringify({ identity: "synthetic" }) : undefined } });
+  const provider = new extension.__test__.HierarchyRoomsProvider();
+  const catalog = { namespace, parent_room_id: "parent", display_name: "Interrupted Catalog", child_rooms: [], recovery_points: [] };
+  await provider.setCatalog({ dimensions: [{ ...dimension, catalogs: [catalog] }] });
+  extension.__test__.setRoomsProvider(provider);
+  const prompts = [];
+  vscode.window.showWarningMessage = async (message, _options, action) => {
+    prompts.push(message);
+    return action;
+  };
+  const remove = fixture.commandCallbacks.get("joshRoom.manageCatalogDeletion");
+  const result = await remove(provider.roots[0].children[0]);
+  assert.equal(result.status, "retired");
+  assert.deepEqual(operations, [
+    "retirement-batch-preview",
+    "abort-save-preview",
+    "abort-save",
+    "retirement-batch-preview",
+    "retire-batch",
+  ]);
+  assert.match(prompts[0], /interrupted and did not finish/);
+  assert.equal(prompts[1], "Delete Catalog “Interrupted Catalog”?");
+});
