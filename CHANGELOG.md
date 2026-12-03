@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.6]
+
+- Address interrupted Catalog Save review findings
+- Recover interrupted Catalog Saves
+
 ## [1.0.5]
 
 - Make Catalog Save incremental. Verify unchanged Rooms without copying or restoring their contents, and back up an edited child against its exact prior recovery point without rewriting unchanged siblings.
