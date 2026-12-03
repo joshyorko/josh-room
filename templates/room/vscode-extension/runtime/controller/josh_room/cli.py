@@ -562,6 +562,13 @@ def build_parser() -> argparse.ArgumentParser:
     save_intent.add_argument("--dimension", required=True)
     save_intent.add_argument("--namespace", required=True)
     _json_option(save_intent)
+    for action in ("abort-save-preview", "abort-save"):
+        operation = composition_commands.add_parser(action, help="preview or abort an interrupted Catalog Save")
+        operation.add_argument("--dimension", required=True)
+        operation.add_argument("--namespace", required=True)
+        if action == "abort-save":
+            operation.add_argument("--approve", required=True)
+        _json_option(operation)
     context = commands.add_parser("context", help="read offline workspace linkage context")
     context.add_argument("--workspace", type=Path, required=True)
     _json_option(context)
@@ -1912,6 +1919,22 @@ def dispatch(args, instance: Path) -> dict:
                     instance, dimension, getattr(args, "_selected_encryption_material", None),
                     args.namespace, authority_only=True) as (authority, _factory, _private):
                 return inspect_catalog_save(authority, args.namespace)
+        if args.composition_command in ("abort-save-preview", "abort-save"):
+            from .composition_lifecycle import provider_runtime
+            from .composition_updates import (
+                abort_pending_save,
+                preview_abort_pending_save,
+            )
+
+            dimension = _effective_dimension(args)
+            if dimension is None or dimension.provider not in ("minio", "s3", "r2"):
+                raise ValueError("Catalog Save abort requires an explicit provider Dimension")
+            with sdk_error_boundary(dimension), provider_runtime(
+                    instance, dimension, getattr(args, "_selected_encryption_material", None),
+                    args.namespace, authority_only=True) as (authority, _factory, _private):
+                if args.composition_command == "abort-save-preview":
+                    return preview_abort_pending_save(authority, args.namespace)
+                return abort_pending_save(authority, args.namespace, approved_plan_sha256=args.approve)
         if args.composition_command in ('plan-child-save', 'save-child', 'plan-parent-refresh', 'refresh-parent-pins',
                                         'plan-catalog-save', 'save-catalog-root', 'plan-whole-catalog-save', 'save-whole-catalog'):
             from .composition_lifecycle import (

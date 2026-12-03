@@ -829,3 +829,127 @@ def test_two_callers_with_same_ticket_can_finalize_one_parent(runtime, monkeypat
     authority, _ = r.authority.read()
     assert authority["save_intent"] is None
     assert authority["completed_saves"]["terminal-race"] == approval
+
+
+def test_interrupted_save_after_child_claim_can_be_aborted_to_save_or_retire(runtime, monkeypatch):
+    from josh_room import composition_updates as updates
+    from josh_room.composition_lifecycle import CompositionAdmissionError
+    from josh_room.composition_retirement import (
+        preview_retirement_batch,
+        retire_batch,
+    )
+
+    r = runtime
+    baseline, root, _ = entered(r)
+    (root / "a/new.txt").write_text("interrupted payload")
+    args = (root, r.dimension, NAMESPACE, "parent", baseline, "interrupted-claim", r.authority, r.factory, r.private)
+    approval = updates.save_catalog_workspace(*args)["approval_sha256"]
+
+    class ProcessLoss(BaseException):
+        pass
+
+    orig_put_descriptor = r.authority.put_descriptor
+
+    def crash_after_backup(*p_args, **p_kwargs):
+        raise ProcessLoss("synthetic container loss after Restic backup and claim")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(r.authority, "put_descriptor", crash_after_backup)
+        with pytest.raises(ProcessLoss):
+            updates.save_catalog_workspace(*args, approval=approval)
+    r.authority.put_descriptor = orig_put_descriptor
+
+    # Exact reproduction: save_intent + reserved child_update + uncompleted capture_claim block retirement & new saves.
+    blocked = preview_retirement_batch(r.authority, NAMESPACE)
+    assert not blocked["can_apply"]
+    assert [row["reason"] for row in blocked["plan"]["blockers"]] == [
+        "incomplete-reservation", "incomplete-reservation", "incomplete-capture-claim",
+    ]
+    fresh_args = (root, r.dimension, NAMESPACE, "parent", baseline, "fresh-after-abort", r.authority, r.factory, r.private)
+    with pytest.raises(CompositionAdmissionError) as blocked_save:
+        updates.save_catalog_workspace(*fresh_args)
+    assert blocked_save.value.result["error_code"] == "composition-save-pending"
+
+    # Abort the interrupted save atomically.
+    abort_preview = updates.preview_abort_pending_save(r.authority, NAMESPACE)
+    assert abort_preview["can_apply"] is True
+    aborted = updates.abort_pending_save(r.authority, NAMESPACE, approved_plan_sha256=abort_preview["approval_sha256"])
+    assert aborted["status"] == "aborted"
+    assert updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+
+    # Reusing the aborted operation ID is rejected cleanly.
+    with pytest.raises(CompositionAdmissionError) as reused:
+        updates.save_catalog_workspace(*args)
+    assert reused.value.result["error_code"] == "composition-save-aborted"
+
+    # Editing files and starting a brand-new Catalog Save succeeds!
+    (root / "a/new.txt").write_text("edited after interrupted save")
+    fresh_plan = updates.save_catalog_workspace(*fresh_args)
+    saved = updates.save_catalog_workspace(*fresh_args, approval=fresh_plan["approval_sha256"])
+    assert saved["ok"] and saved["marker_verified"]
+
+    # And deleting the entire Catalog is completely unblocked!
+    delete_preview = preview_retirement_batch(r.authority, NAMESPACE)
+    assert delete_preview["can_apply"] is True
+    assert delete_preview["plan"]["blockers"] == []
+    retired = retire_batch(r.authority, NAMESPACE, approved_plan_sha256=delete_preview["approval_sha256"])
+    assert retired["status"] == "retired"
+
+
+def test_cancelled_catalog_save_cleans_up_intent_and_reservation_automatically(runtime, monkeypatch):
+    from josh_room import composition_updates as updates
+    from josh_room.cancellation import CLICancelled
+    from josh_room.composition_retirement import preview_retirement_batch
+
+    r = runtime
+    baseline, root, _ = entered(r)
+    (root / "a/new.txt").write_text("cancelled child edit")
+    args = (root, r.dimension, NAMESPACE, "parent", baseline, "cancelled-op", r.authority, r.factory, r.private)
+    approval = updates.save_catalog_workspace(*args)["approval_sha256"]
+
+    def cancel_after_claim(*_p_args, **_p_kwargs):
+        raise CLICancelled
+
+    with monkeypatch.context() as mp:
+        mp.setattr(r.authority, "put_descriptor", cancel_after_claim)
+        with pytest.raises(CLICancelled):
+            updates.save_catalog_workspace(*args, approval=approval)
+
+    # Explicit cancellation must leave zero pending blockers!
+    assert updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+    delete_preview = preview_retirement_batch(r.authority, NAMESPACE)
+    assert delete_preview["can_apply"] is True
+    assert delete_preview["plan"]["blockers"] == []
+
+    # Next fresh Save works immediately without any reconciliation step.
+    next_args = (root, r.dimension, NAMESPACE, "parent", baseline, "after-cancel", r.authority, r.factory, r.private)
+    next_plan = updates.save_catalog_workspace(*next_args)
+    saved = updates.save_catalog_workspace(*next_args, approval=next_plan["approval_sha256"])
+    assert saved["ok"] and saved["marker_verified"]
+
+
+def test_abort_pending_save_finalizes_when_parent_already_committed(runtime, monkeypatch):
+    from josh_room import composition_updates as updates
+    from josh_room.composition_retirement import preview_retirement_batch
+
+    r = runtime
+    baseline, root, _ = entered(r)
+    (root / "notes.txt").write_text("committed before process loss")
+    args = (root, r.dimension, NAMESPACE, "parent", baseline, "committed-loss", r.authority, r.factory, r.private)
+    approval = updates.save_catalog_workspace(*args)["approval_sha256"]
+
+    class ProcessLoss(BaseException):
+        pass
+
+    with monkeypatch.context() as mp:
+        mp.setattr(updates, "_bind_parent_save", lambda *a, **kw: (_ for _ in ()).throw(ProcessLoss()))
+        with pytest.raises(ProcessLoss):
+            updates.save_catalog_workspace(*args, approval=approval)
+
+    preview = updates.preview_abort_pending_save(r.authority, NAMESPACE)
+    assert preview["can_apply"] is True
+    assert preview["plan"]["action"] == "finalize-committed-save"
+    result = updates.abort_pending_save(r.authority, NAMESPACE, approved_plan_sha256=preview["approval_sha256"])
+    assert result["status"] == "finalized"
+    assert updates.inspect_catalog_save(r.authority, NAMESPACE)["status"] == "no-pending-save"
+    assert preview_retirement_batch(r.authority, NAMESPACE)["can_apply"] is True

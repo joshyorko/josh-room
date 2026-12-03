@@ -21,7 +21,9 @@ from .composition_safety import (
     retired_recovery_points,
 )
 from .composition_save_intent import (
+    ABORT_FORMAT,
     INTENT_FORMAT,
+    MAX_ABORTED_SAVES,
     MAX_DESCRIPTOR_CIPHERTEXT,
     require_writer,
     validate_intent,
@@ -118,8 +120,9 @@ class CompositionAuthority:
 
     def validate(self, body):
         format_name = body.get("format") if isinstance(body, dict) else None
-        has_retirements = format_name in ("composition-authority-v2", INTENT_FORMAT)
-        has_intent = format_name == INTENT_FORMAT
+        has_retirements = format_name in ("composition-authority-v2", INTENT_FORMAT, ABORT_FORMAT)
+        has_intent = format_name in (INTENT_FORMAT, ABORT_FORMAT)
+        has_aborted = format_name == ABORT_FORMAT
         if (
             not isinstance(body, dict)
             or set(body)
@@ -132,8 +135,11 @@ class CompositionAuthority:
                 "repository_id",
                 "state",
                 "capture_claims",
-            } | ({'retirements'} if has_retirements else set()) | ({'save_intent', 'completed_saves'} if has_intent else set())
-            or format_name not in ("composition-authority-v1", "composition-authority-v2", INTENT_FORMAT)
+            }
+            | ({'retirements'} if has_retirements else set())
+            | ({'save_intent', 'completed_saves'} if has_intent else set())
+            | ({'aborted_saves'} if has_aborted else set())
+            or format_name not in ("composition-authority-v1", "composition-authority-v2", INTENT_FORMAT, ABORT_FORMAT)
             or body["namespace"] != self.namespace
             or body["binding"] != self.binding
             or not isinstance(body["secret"], str)
@@ -162,6 +168,18 @@ class CompositionAuthority:
                 _digest(approval)
                 if body["state"]["operations"].get(operation_id, {}).get("phase") != "committed":
                     raise ValueError("completed Catalog Save approval lacks a committed operation")
+        if has_aborted:
+            aborted = body["aborted_saves"]
+            if not isinstance(aborted, dict) or len(aborted) > MAX_ABORTED_SAVES:
+                raise ValueError("invalid aborted Catalog Save approvals")
+            for operation_id, approval in aborted.items():
+                _identifier(operation_id)
+                _digest(approval)
+                if operation_id in body["completed_saves"]:
+                    raise ValueError("operation ID cannot be both completed and aborted")
+                op = body["state"]["operations"].get(operation_id)
+                if op is not None and op.get("phase") != "aborted":
+                    raise ValueError("aborted Catalog Save approval conflicts with operation phase")
         if has_retirements:
             if not isinstance(body["retirements"], list) or len(body["retirements"]) > 4096:
                 raise ValueError("invalid retirement ledger")
@@ -201,7 +219,11 @@ class CompositionAuthority:
         if previous is not None:
             require_writer(previous, intent_id)
             validate_intent_transition(previous, body, intent_id)
-            if previous.get("save_intent") is not None:
+            if previous.get("state") is not None and (
+                previous.get("save_intent") is not None
+                or previous["format"] == ABORT_FORMAT
+                or body["format"] == ABORT_FORMAT
+            ):
                 from .composition_transaction import _require_extension
 
                 _require_extension(previous["state"], body["state"], retired_points=retired_recovery_points(body))
@@ -209,7 +231,7 @@ class CompositionAuthority:
             new = body.get('retirements', [])
             if new[:len(old)] != old or len(new) < len(old):
                 raise ValueError('retirement history is immutable')
-            if previous['format'] == 'composition-authority-v2' and body['format'] not in (previous['format'], INTENT_FORMAT):
+            if previous['format'] == 'composition-authority-v2' and body['format'] not in (previous['format'], INTENT_FORMAT, ABORT_FORMAT):
                 raise ValueError('retirement authority cannot be downgraded')
             if len(new) != len(old):
                 added = new[len(old):]

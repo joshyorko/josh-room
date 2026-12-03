@@ -479,7 +479,17 @@ function savedComponents(components) {
   return names.length ? names.join(", ") : "Workspace only";
 }
 
-async function updateRoom(vscode, { marker, kind, pending, remember, chooseComponents, listChildren, plan, save }) {
+function isPendingSaveError(error) {
+  return error?.result?.error_code === "composition-save-pending"
+    || /another Catalog Save intent is pending|reconcile the pending namespace operation|reconcile the incomplete capture claim/i.test(error?.message || "");
+}
+
+function isAbortedSaveError(error) {
+  return error?.result?.error_code === "composition-save-aborted"
+    || /operation was aborted; start a new operation ID/i.test(error?.message || "");
+}
+
+async function updateRoom(vscode, { marker, kind, pending, remember, chooseComponents, listChildren, plan, save, abortPending }) {
   if (!marker?.composition_namespace || !marker?.snapshot_id) throw new Error("Open a verified namespace Room first.");
   let ticket = pending;
   if (ticket && (ticket.namespace !== marker.composition_namespace || ticket.room !== marker.project_id
@@ -504,8 +514,39 @@ async function updateRoom(vscode, { marker, kind, pending, remember, chooseCompo
     if (options === undefined) return "cancelled";
     if (options) ticket = { ...ticket, customComponents: true, component_options: options };
   }
-  const preview = await plan(ticket);
-  if (ticket.approval && ticket.approval !== preview.approval_sha256) throw new Error("Pending approval changed. Preserve the operation receipt; do not start a blind retry.");
+  let preview;
+  const freshTicketPlan = async () => {
+    await remember(undefined);
+    const { approval: _approval, output: _output, ...base } = ticket;
+    ticket = { ...base, baseline: marker.snapshot_id, operationId: crypto.randomUUID().replaceAll("-", "") };
+    preview = await plan(ticket);
+  };
+  const resetAfterAbort = async () => {
+    const resolution = await abortPending(ticket);
+    if (resolution === "cancelled") return "cancelled";
+    if (resolution !== "resolved") return "blocked";
+    await freshTicketPlan();
+    return "resolved";
+  };
+  try {
+    preview = await plan(ticket);
+  } catch (error) {
+    if (pending && isAbortedSaveError(error)) {
+      await freshTicketPlan();
+    } else if (abortPending && isPendingSaveError(error)) {
+      const outcome = await resetAfterAbort();
+      if (outcome === "cancelled") return "cancelled";
+      if (outcome !== "resolved") throw error;
+    } else {
+      throw error;
+    }
+  }
+  if (ticket.approval && ticket.approval !== preview.approval_sha256) {
+    if (!abortPending) throw new Error("Pending approval changed. Preserve the operation receipt; do not start a blind retry.");
+    const outcome = await resetAfterAbort();
+    if (outcome === "cancelled") return "cancelled";
+    if (outcome !== "resolved") throw new Error("Pending approval changed. Preserve the operation receipt; do not start a blind retry.");
+  }
   const action = kind === "catalog" ? "Save Catalog" : kind === "child" ? "Save child Room" : "Publish refreshed parent pin";
   if (kind === "catalog" && !preview.changed && !pending) {
     const result = await save({ ...ticket, approval: preview.approval_sha256 });

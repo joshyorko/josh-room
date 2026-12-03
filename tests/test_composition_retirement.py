@@ -42,9 +42,12 @@ class Authority:
     def validate(self, body):
         CompositionAuthority.validate(self, body)
 
-    def put(self, body, etag):
+    def put(self, body, etag, *, intent_id=None):
+        from josh_room.composition_save_intent import validate_intent_transition
+
         assert etag == self.etag
         self.validate(body)
+        validate_intent_transition(self.body, body, intent_id)
         self.body = copy.deepcopy(body)
         self.etag = str(int(self.etag) + 1)
         self.writes += 1

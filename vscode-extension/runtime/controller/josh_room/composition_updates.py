@@ -17,6 +17,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 
+from .cancellation import CLICancelled, defer_sigterm_cancellation
 from .catalog import Catalog, corroborate_logical_snapshot
 from .composition import (
     MANIFEST,
@@ -59,6 +60,7 @@ from .composition_safety import (
     plan_digest,
 )
 from .composition_save_intent import (
+    ABORT_FORMAT,
     INTENT_FORMAT,
     IntentWriter,
     projected_capacity,
@@ -784,6 +786,11 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
     if not _child_origin(state, room):
         raise ValueError('Room is not a child in this namespace')
     old = state.to_dict().get('child_updates', {}).get(operation_id)
+    if old and old['phase'] == 'aborted':
+        raise CompositionAdmissionError(
+            'composition-save-aborted',
+            'child update operation was aborted; start a new operation ID',
+        )
     if old and old['plan'].get('content_digest_algorithm') != CONTENT_DIGEST_ALGORITHM:
         raise ValueError('legacy child update digest requires reconciliation; immutable history was not changed')
     output = 'jat-' + _slot(namespace, 'child-update:' + operation_id)
@@ -973,116 +980,125 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                         'namespace': namespace, 'capture_mode': mode, 'components': prior_components,
                         'catalog_writes': False, 'parent_refreshed': False,
                         'marker_verified': context_status(abs_workspace).get('snapshot_id') == baseline}
-            if before_publish is not None:
-                before_publish()
-            if old is None:
-                body = state.to_dict()
-                required_contract = 'composition-safety-v4' if selected is not None else 'composition-safety-v3'
-                body['contract'] = max(required_contract, body['contract'], key=_CONTRACTS.index)
-                body.setdefault('child_updates', {})
-                body['child_updates'][operation_id] = {'plan': plan, 'plan_sha256': plan_digest(plan), 'phase': 'reserved', 'pin': None}
-                body['revision'] += 1
-                state = state.replace(body)
-                envelope, etag = _commit(authority, envelope, etag, state)
-            if state.to_dict()['child_updates'][operation_id]['phase'] != 'committed':
-                def claim(name=None):
-                    nonlocal envelope, etag
-                    slot = plan if name is None else {'logical_jat_id': _slot(namespace, output + ':' + name)}
-                    envelope, etag = _claim(authority, envelope, etag, slot)
-                _baseline_policy(abs_workspace, expected_policy)
-                _recheck_source(abs_workspace, fd, plan)
-                descriptor, saved_scan = _capture(
-                    abs_workspace, store, private, plan, dimension,
-                    authority.binding['encryption_domain_id'], claim=claim, parent=previous, inherited_policy=INHERITED_POLICY,
-                    **({'component_options': component_options, 'component_workspace': abs_workspace, 'component_claim': claim}
-                       if selected is not None else {}),
-                )
-                value = descriptor.to_dict()
-                if (value['capture_mode'] != mode or value['capture_policy_sha256'] != expected_policy
-                        or value['source'].get('composition_policy') != INHERITED_POLICY):
-                    raise ValueError('captured policy differs from authenticated inherited baseline')
-                if value['parent_logical_jat_id'] != baseline or value['workspace']['parent_snapshot_id'] != record['workspace_snapshot_id']:
-                    raise ValueError('child update lineage differs')
-                new_ws = value['workspace']
-                # Subtree pruning needs the captured inode and nanosecond times.
-                # The persistent inventory only retains paths, types, sizes, modes and links.
-                fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
-                if fresh_stats:
-                    rows = store.entries(
-                        new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'], use_cached_inventory=False,
-                    )
-                else:
-                    rows = _store_entries(store, new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
-                new_entries = _validate_snapshot_entries(rows)
-                if '.josh-room.json' in new_entries or '.josh-room-split.json' in new_entries:
-                    raise ValueError('saved child contains reserved metadata')
-                _baseline_policy(abs_workspace, expected_policy)
-                _recheck_source(abs_workspace, fd, plan)
-                post_match = _entries_match_source(new_entries, fd, scan.paths, records)
-                if post_match is False:
-                    raise ValueError('saved child inventory differs from approved source')
-                known_baseline = (
-                    remote_evidence['content_sha256']
-                    if remote_evidence is not None
-                    else read_baseline_content_sha256(
-                        receipt_dir,
-                        abs_workspace,
-                        binding=authority.binding,
-                        namespace=namespace,
-                        repository_id=envelope['repository_id'],
-                        kind='child',
-                        room_id=room,
-                        snapshot_id=baseline,
-                        descriptor_sha256=record['ciphertext_sha256'],
-                        workspace_snapshot_id=prev_ws['snapshot_id'],
-                        tree_id=prev_ws['tree_id'],
-                        capture_mode=mode,
-                        capture_policy_sha256=expected_policy,
-                        components=prior_components,
-                    )
-                )
-                _verify_captured_child_bytes(
-                    store, previous, descriptor, fd, records, plan, private,
-                    baseline_content=known_baseline, post_match=post_match,
-                    new_entries=new_entries if fresh_stats else None,
-                )
-                if _snapshot_inventory is not None:
-                    _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(
-                        new_ws['snapshot_id'], new_ws['tree_id'], value['created_at'], new_ws.get('parent_snapshot_id'),
-                    )
-                    for comp in value['components'].values():
-                        if comp is not None:
-                            cs = comp['snapshot']
-                            _snapshot_inventory[cs['snapshot_id']] = SnapshotInventoryItem(
-                                cs['snapshot_id'], cs['tree_id'], value['created_at'], None,
-                            )
-                ref = authority.put_descriptor(descriptor)
-                body = state.to_dict()
-                catalog = Catalog.from_body(body['dimension_catalog']).add_logical_snapshot(
-                    room, 'Child Room', descriptor, ref, saved_scan.signature
-                )
-                body['dimension_catalog'] = catalog.body
-                body['child_updates'][operation_id].update(
-                    phase='committed',
-                    pin={'room_id': room, 'logical_jat_id': output, 'descriptor_sha256': ref.sha256},
-                )
-                body['revision'] += 1
-                state = state.replace(body)
-                with _admitted_source(abs_workspace, plan) as commit_fd:
-                    if selected is not None and component_plan(
-                        abs_workspace, dimension, room, expected_policy, component_options, previous,
-                        source=abs_workspace, admitted_paths=scan.paths,
-                    ) != selected:
-                        raise ValueError("child component source changed before publication")
-                    _recheck_source(abs_workspace, commit_fd, plan)
-                    if before_publish is not None:
-                        before_publish()
+            try:
+                if before_publish is not None:
+                    before_publish()
+                if old is None:
+                    body = state.to_dict()
+                    required_contract = 'composition-safety-v4' if selected is not None else 'composition-safety-v3'
+                    body['contract'] = max(required_contract, body['contract'], key=_CONTRACTS.index)
+                    body.setdefault('child_updates', {})
+                    body['child_updates'][operation_id] = {'plan': plan, 'plan_sha256': plan_digest(plan), 'phase': 'reserved', 'pin': None}
+                    body['revision'] += 1
+                    state = state.replace(body)
                     envelope, etag = _commit(authority, envelope, etag, state)
-                saved_record = state.to_dict()['dimension_catalog']['projects'][room]['snapshots'][output]
-            else:
-                saved_record, descriptor = _descriptor(authority, state, room, output)
-                if descriptor.to_dict().get('parent_logical_jat_id') != baseline or _content_digest(_proof(store, descriptor, private)) != plan['content_sha256']:
-                    raise ValueError('committed child output differs; preserve history')
+                if state.to_dict()['child_updates'][operation_id]['phase'] != 'committed':
+                    def claim(name=None):
+                        nonlocal envelope, etag
+                        slot = plan if name is None else {'logical_jat_id': _slot(namespace, output + ':' + name)}
+                        envelope, etag = _claim(authority, envelope, etag, slot)
+                    _baseline_policy(abs_workspace, expected_policy)
+                    _recheck_source(abs_workspace, fd, plan)
+                    descriptor, saved_scan = _capture(
+                        abs_workspace, store, private, plan, dimension,
+                        authority.binding['encryption_domain_id'], claim=claim, parent=previous, inherited_policy=INHERITED_POLICY,
+                        **({'component_options': component_options, 'component_workspace': abs_workspace, 'component_claim': claim}
+                           if selected is not None else {}),
+                    )
+                    value = descriptor.to_dict()
+                    if (value['capture_mode'] != mode or value['capture_policy_sha256'] != expected_policy
+                            or value['source'].get('composition_policy') != INHERITED_POLICY):
+                        raise ValueError('captured policy differs from authenticated inherited baseline')
+                    if value['parent_logical_jat_id'] != baseline or value['workspace']['parent_snapshot_id'] != record['workspace_snapshot_id']:
+                        raise ValueError('child update lineage differs')
+                    new_ws = value['workspace']
+                    # Subtree pruning needs the captured inode and nanosecond times.
+                    # The persistent inventory only retains paths, types, sizes, modes and links.
+                    fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
+                    if fresh_stats:
+                        rows = store.entries(
+                            new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'], use_cached_inventory=False,
+                        )
+                    else:
+                        rows = _store_entries(store, new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
+                    new_entries = _validate_snapshot_entries(rows)
+                    if '.josh-room.json' in new_entries or '.josh-room-split.json' in new_entries:
+                        raise ValueError('saved child contains reserved metadata')
+                    _baseline_policy(abs_workspace, expected_policy)
+                    _recheck_source(abs_workspace, fd, plan)
+                    post_match = _entries_match_source(new_entries, fd, scan.paths, records)
+                    if post_match is False:
+                        raise ValueError('saved child inventory differs from approved source')
+                    known_baseline = (
+                        remote_evidence['content_sha256']
+                        if remote_evidence is not None
+                        else read_baseline_content_sha256(
+                            receipt_dir,
+                            abs_workspace,
+                            binding=authority.binding,
+                            namespace=namespace,
+                            repository_id=envelope['repository_id'],
+                            kind='child',
+                            room_id=room,
+                            snapshot_id=baseline,
+                            descriptor_sha256=record['ciphertext_sha256'],
+                            workspace_snapshot_id=prev_ws['snapshot_id'],
+                            tree_id=prev_ws['tree_id'],
+                            capture_mode=mode,
+                            capture_policy_sha256=expected_policy,
+                            components=prior_components,
+                        )
+                    )
+                    _verify_captured_child_bytes(
+                        store, previous, descriptor, fd, records, plan, private,
+                        baseline_content=known_baseline, post_match=post_match,
+                        new_entries=new_entries if fresh_stats else None,
+                    )
+                    if _snapshot_inventory is not None:
+                        _snapshot_inventory[new_ws['snapshot_id']] = SnapshotInventoryItem(
+                            new_ws['snapshot_id'], new_ws['tree_id'], value['created_at'], new_ws.get('parent_snapshot_id'),
+                        )
+                        for comp in value['components'].values():
+                            if comp is not None:
+                                cs = comp['snapshot']
+                                _snapshot_inventory[cs['snapshot_id']] = SnapshotInventoryItem(
+                                    cs['snapshot_id'], cs['tree_id'], value['created_at'], None,
+                                )
+                    ref = authority.put_descriptor(descriptor)
+                    body = state.to_dict()
+                    catalog = Catalog.from_body(body['dimension_catalog']).add_logical_snapshot(
+                        room, 'Child Room', descriptor, ref, saved_scan.signature
+                    )
+                    body['dimension_catalog'] = catalog.body
+                    body['child_updates'][operation_id].update(
+                        phase='committed',
+                        pin={'room_id': room, 'logical_jat_id': output, 'descriptor_sha256': ref.sha256},
+                    )
+                    body['revision'] += 1
+                    state = state.replace(body)
+                    with _admitted_source(abs_workspace, plan) as commit_fd:
+                        if selected is not None and component_plan(
+                            abs_workspace, dimension, room, expected_policy, component_options, previous,
+                            source=abs_workspace, admitted_paths=scan.paths,
+                        ) != selected:
+                            raise ValueError("child component source changed before publication")
+                        _recheck_source(abs_workspace, commit_fd, plan)
+                        if before_publish is not None:
+                            before_publish()
+                        envelope, etag = _commit(authority, envelope, etag, state)
+                    saved_record = state.to_dict()['dimension_catalog']['projects'][room]['snapshots'][output]
+                else:
+                    saved_record, descriptor = _descriptor(authority, state, room, output)
+                    if descriptor.to_dict().get('parent_logical_jat_id') != baseline or _content_digest(_proof(store, descriptor, private)) != plan['content_sha256']:
+                        raise ValueError('committed child output differs; preserve history')
+            except (CLICancelled, KeyboardInterrupt):
+                if not isinstance(authority, IntentWriter):
+                    with defer_sigterm_cancellation():
+                        try:
+                            _abort_own_standalone_operation(authority, namespace, operation_id, kind='child')
+                        except (OSError, RuntimeError, ValueError):
+                            pass
+                raise
             try:
                 _bind_child(abs_workspace, dimension, namespace, room, output, plan, authority)
                 _write_child_receipt(
@@ -1455,6 +1471,11 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
     if previous_op is None:
         raise ValueError('parent baseline is not committed')
     old = body['operations'].get(operation_id)
+    if old and old['phase'] == 'aborted':
+        raise CompositionAdmissionError(
+            'composition-save-aborted',
+            'parent operation was aborted; start a new operation ID',
+        )
     committed_manifest = (old['manifest_sha256'],) if save_root and old and old['phase'] == 'committed' else ()
     action = 'save-catalog-root' if save_root else 'refresh-parent'
     output = 'jat-' + _slot(namespace, ('parent-save:' if save_root else 'parent-refresh:') + operation_id)
@@ -1642,57 +1663,66 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                             manifest["children"])
         if old and canonical(old['plan']) != canonical(plan):
             raise ValueError('reserved parent refresh pins differ')
-        if old is None:
-            candidate = copy.deepcopy(body)
-            candidate['operations'][operation_id] = {'plan': plan, 'plan_sha256': plan_digest(plan), 'phase': 'reserved',
-                'child_pins': {path: {'room_id': row['room_id'], 'logical_jat_id': row['snapshot_id'],
-                    'descriptor_sha256': body['dimension_catalog']['projects'][row['room_id']]['snapshots'][row['snapshot_id']]['ciphertext_sha256']}
-                    for path, row in rows.items()}, 'parent_pin': None, 'manifest_sha256': None, 'parent_policy_sha256': None}
-            candidate['revision'] += 1
-            state = state.replace(candidate)
-            if before_publish is not None:
-                before_publish()
-            envelope, etag = _commit(authority, envelope, etag, state)
-        op = state.to_dict()['operations'][operation_id]
-        if op['phase'] == 'reserved':
-            candidate = state.to_dict()
-            candidate['operations'][operation_id]['phase'] = 'children-recorded'
-            candidate['revision'] += 1
-            state = state.replace(candidate)
-            envelope, etag = _commit(authority, envelope, etag, state)
-        state = prepare_parent(state, operation_id, plan_digest(plan), policy_sha256=scan.capture_policy_sha256)
-        if canonical(state.to_dict()) != canonical(envelope['state']):
-            envelope, etag = _commit(authority, envelope, etag, state)
-        if state.to_dict()['operations'][operation_id]['phase'] != 'committed':
-            slot = {'room_id': room, 'logical_jat_id': output}
-            def claim():
-                nonlocal envelope, etag
-                envelope, etag = _claim(authority, envelope, etag, slot)
-            descriptor, saved_scan = _capture(view, store, private, slot, dimension,
-                authority.binding['encryption_domain_id'], claim=claim, parent=previous)
-            verified = _proof(store, descriptor, private)
-            if any(
-                (verified / row['path']).exists() or (verified / row['path']).is_symlink()
-                for row in manifest['children']
-            ):
-                raise ValueError('refreshed parent contains child payload')
-            if (verified / MANIFEST).read_bytes() != canonical(manifest):
-                raise ValueError('refreshed parent manifest differs')
-            if _content_digest(verified) != expected_saved_content:
-                raise ValueError('refreshed parent bytes differ from approved capture')
-            ref = authority.put_descriptor(descriptor)
-            state = record_parent(state, operation_id, plan_digest(plan), descriptor=descriptor,
-                object_ref=ref, workspace_signature=saved_scan.signature,
-                display_name=state.to_dict()['dimension_catalog']['projects'][room]['display_name'])
-            if before_publish is not None:
-                before_publish()
-            envelope, etag = _commit(authority, envelope, etag, state)
-            committed_descriptor = descriptor
-            committed_record = state.to_dict()['dimension_catalog']['projects'][room]['snapshots'][output]
-        else:
-            committed_record, committed_descriptor = _descriptor(authority, state, room, output)
-            if _content_digest(_proof(store, committed_descriptor, private)) != expected_saved_content:
-                raise ValueError('committed parent output differs; preserve history')
+        try:
+            if old is None:
+                candidate = copy.deepcopy(body)
+                candidate['operations'][operation_id] = {'plan': plan, 'plan_sha256': plan_digest(plan), 'phase': 'reserved',
+                    'child_pins': {path: {'room_id': row['room_id'], 'logical_jat_id': row['snapshot_id'],
+                        'descriptor_sha256': body['dimension_catalog']['projects'][row['room_id']]['snapshots'][row['snapshot_id']]['ciphertext_sha256']}
+                        for path, row in rows.items()}, 'parent_pin': None, 'manifest_sha256': None, 'parent_policy_sha256': None}
+                candidate['revision'] += 1
+                state = state.replace(candidate)
+                if before_publish is not None:
+                    before_publish()
+                envelope, etag = _commit(authority, envelope, etag, state)
+            op = state.to_dict()['operations'][operation_id]
+            if op['phase'] == 'reserved':
+                candidate = state.to_dict()
+                candidate['operations'][operation_id]['phase'] = 'children-recorded'
+                candidate['revision'] += 1
+                state = state.replace(candidate)
+                envelope, etag = _commit(authority, envelope, etag, state)
+            state = prepare_parent(state, operation_id, plan_digest(plan), policy_sha256=scan.capture_policy_sha256)
+            if canonical(state.to_dict()) != canonical(envelope['state']):
+                envelope, etag = _commit(authority, envelope, etag, state)
+            if state.to_dict()['operations'][operation_id]['phase'] != 'committed':
+                slot = {'room_id': room, 'logical_jat_id': output}
+                def claim():
+                    nonlocal envelope, etag
+                    envelope, etag = _claim(authority, envelope, etag, slot)
+                descriptor, saved_scan = _capture(view, store, private, slot, dimension,
+                    authority.binding['encryption_domain_id'], claim=claim, parent=previous)
+                verified = _proof(store, descriptor, private)
+                if any(
+                    (verified / row['path']).exists() or (verified / row['path']).is_symlink()
+                    for row in manifest['children']
+                ):
+                    raise ValueError('refreshed parent contains child payload')
+                if (verified / MANIFEST).read_bytes() != canonical(manifest):
+                    raise ValueError('refreshed parent manifest differs')
+                if _content_digest(verified) != expected_saved_content:
+                    raise ValueError('refreshed parent bytes differ from approved capture')
+                ref = authority.put_descriptor(descriptor)
+                state = record_parent(state, operation_id, plan_digest(plan), descriptor=descriptor,
+                    object_ref=ref, workspace_signature=saved_scan.signature,
+                    display_name=state.to_dict()['dimension_catalog']['projects'][room]['display_name'])
+                if before_publish is not None:
+                    before_publish()
+                envelope, etag = _commit(authority, envelope, etag, state)
+                committed_descriptor = descriptor
+                committed_record = state.to_dict()['dimension_catalog']['projects'][room]['snapshots'][output]
+            else:
+                committed_record, committed_descriptor = _descriptor(authority, state, room, output)
+                if _content_digest(_proof(store, committed_descriptor, private)) != expected_saved_content:
+                    raise ValueError('committed parent output differs; preserve history')
+        except (CLICancelled, KeyboardInterrupt):
+            if not isinstance(authority, IntentWriter):
+                with defer_sigterm_cancellation():
+                    try:
+                        _abort_own_standalone_operation(authority, namespace, operation_id, kind='parent')
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            raise
         if save_root:
             _bind_parent_save(
                 workspace, dimension, authority, namespace, room, output, display_name,
@@ -1738,9 +1768,20 @@ def _admit_aggregate_children(workspace, manifest, envelope, operation_id):
 
 def _pending_save_status(envelope):
     intent = envelope.get("save_intent")
-    if intent is None:
-        return {"ok": True, "status": "no-pending-save"}
     state = envelope["state"]
+    pending_ops = sorted(
+        key for key, op in state["operations"].items() if op["phase"] not in ("committed", "aborted")
+    )
+    pending_updates = sorted(
+        key for key, cu in state.get("child_updates", {}).items() if cu["phase"] not in ("committed", "aborted")
+    )
+    if intent is None:
+        if not pending_ops and not pending_updates:
+            return {"ok": True, "status": "no-pending-save"}
+        return {
+            "ok": True, "status": "pending-operation", "intent": None,
+            "pending_operations": pending_ops, "pending_child_updates": pending_updates,
+        }
     outputs = state.get("child_updates", {})
     claims = envelope["capture_claims"]
     children = []
@@ -1764,6 +1805,150 @@ def inspect_catalog_save(authority, namespace):
     return _pending_save_status(envelope)
 
 
+def _abort_pending_plan(authority, namespace):
+    envelope, etag, _ = _open(authority, namespace)
+    if not isinstance(etag, str) or not etag:
+        raise ValueError("authenticated namespace is unavailable")
+    state = envelope["state"]
+    intent = envelope.get("save_intent")
+    pending_ops = sorted(
+        key for key, op in state["operations"].items() if op["phase"] not in ("committed", "aborted")
+    )
+    pending_updates = sorted(
+        key for key, cu in state.get("child_updates", {}).items() if cu["phase"] not in ("committed", "aborted")
+    )
+    if intent is None and not pending_ops and not pending_updates:
+        return {"ok": True, "status": "no-pending-save", "can_apply": False}, envelope, etag, None
+    parent_committed = bool(
+        intent is not None and state["operations"].get(intent["operation_id"], {}).get("phase") == "committed"
+    )
+    action = "finalize-committed-save" if parent_committed else "abort-pending-save"
+    candidate = copy.deepcopy(envelope)
+    if parent_committed:
+        candidate["save_intent"] = None
+        candidate["completed_saves"] = {**envelope["completed_saves"], intent["operation_id"]: intent["approval_sha256"]}
+    else:
+        candidate["format"] = ABORT_FORMAT
+        candidate.setdefault("retirements", [])
+        candidate.setdefault("completed_saves", {})
+        aborted_saves = dict(candidate.get("aborted_saves", {}))
+        if intent is not None:
+            aborted_saves[intent["operation_id"]] = intent["approval_sha256"]
+        candidate["save_intent"] = None
+        candidate["aborted_saves"] = aborted_saves
+        for oid in pending_ops:
+            candidate["state"]["operations"][oid]["phase"] = "aborted"
+        for cid in pending_updates:
+            candidate["state"]["child_updates"][cid]["phase"] = "aborted"
+        if pending_ops or pending_updates:
+            candidate["state"]["revision"] += 1
+    from .composition_retirement import resolved_capture_claims
+
+    unresolved = sorted(set(candidate.get("capture_claims", {})) - resolved_capture_claims(candidate))
+    plan = {
+        "format": "composition-abort-plan-v1",
+        "action": action,
+        "namespace": namespace,
+        "binding": envelope["binding"],
+        "operation_id": intent["operation_id"] if intent is not None else None,
+        "pending_operations": pending_ops,
+        "pending_child_updates": pending_updates,
+        "authority_etag": etag,
+        "authority_sha256": hashlib.sha256(canonical(envelope)).hexdigest(),
+    }
+    preview = {
+        "ok": True,
+        "status": "approval-required",
+        "can_apply": not unresolved,
+        "plan": plan,
+        "approval_sha256": hashlib.sha256(canonical(plan)).hexdigest(),
+        **({"unresolved_capture_claims": unresolved} if unresolved else {}),
+    }
+    return preview, envelope, etag, candidate
+
+
+def preview_abort_pending_save(authority, namespace):
+    """Inspect a pending Catalog Save or incomplete reservation and return an exact CAS approval."""
+    return _abort_pending_plan(authority, namespace)[0]
+
+
+def abort_pending_save(authority, namespace, *, approved_plan_sha256):
+    """Atomically abort an interrupted Save (or finalize it if its parent already committed)."""
+    preview, envelope, etag, candidate = _abort_pending_plan(authority, namespace)
+    if preview.get("status") == "no-pending-save":
+        return {"ok": True, "status": "no-pending-save", "namespace": namespace}
+    if approved_plan_sha256 != preview["approval_sha256"]:
+        raise ValueError("abort approval is stale; review a fresh preview")
+    if not preview["can_apply"]:
+        raise ValueError("pending operation has unresolved capture claims that cannot be aborted automatically")
+    observed, observed_etag = authority.read()
+    if (observed_etag != preview["plan"]["authority_etag"]
+            or hashlib.sha256(canonical(observed)).hexdigest() != preview["plan"]["authority_sha256"]):
+        raise ValueError("abort preview is stale; review a fresh preview")
+    intent = envelope.get("save_intent")
+    if preview["plan"]["action"] == "finalize-committed-save":
+        _finish_saved_intent(authority, envelope, etag, intent["operation_id"], intent["approval_sha256"])
+        return {
+            "ok": True, "status": "finalized", "namespace": namespace,
+            "operation_id": intent["operation_id"],
+        }
+    CompositionSafetyState.from_envelope(candidate)
+    authority.put(candidate, etag, intent_id=intent["operation_id"] if intent is not None else None)
+    return {
+        "ok": True,
+        "status": "aborted",
+        "namespace": namespace,
+        "operation_id": preview["plan"]["operation_id"],
+        "aborted_operations": preview["plan"]["pending_operations"],
+        "aborted_child_updates": preview["plan"]["pending_child_updates"],
+    }
+
+
+def _abort_or_finalize_own_save(authority, namespace, operation_id, approval):
+    """Best-effort atomic cleanup of this caller's own whole-Catalog Save on cancellation."""
+    envelope, etag = authority.read()
+    if envelope is None or envelope.get("state") is None:
+        return
+    intent = envelope.get("save_intent")
+    if intent is None or intent.get("operation_id") != operation_id:
+        return
+    if envelope["state"]["operations"].get(operation_id, {}).get("phase") == "committed":
+        _finish_saved_intent(authority, envelope, etag, operation_id, approval)
+        return
+    preview = preview_abort_pending_save(authority, namespace)
+    if preview.get("can_apply") and preview["plan"].get("operation_id") == operation_id:
+        abort_pending_save(authority, namespace, approved_plan_sha256=preview["approval_sha256"])
+
+
+def _abort_own_standalone_operation(authority, namespace, operation_id, *, kind):
+    """Best-effort atomic cleanup of a standalone child/parent operation on cancellation."""
+    envelope, etag = authority.read()
+    if envelope is None or envelope.get("state") is None or envelope.get("save_intent") is not None:
+        return
+    state = envelope["state"]
+    if kind == "child":
+        entry = state.get("child_updates", {}).get(operation_id)
+        if not entry or entry.get("phase") != "reserved":
+            return
+    else:
+        entry = state["operations"].get(operation_id)
+        if not entry or entry.get("phase") in ("committed", "aborted"):
+            return
+    candidate = copy.deepcopy(envelope)
+    candidate["format"] = ABORT_FORMAT
+    candidate.setdefault("retirements", [])
+    candidate.setdefault("completed_saves", {})
+    candidate.setdefault("aborted_saves", {})
+    candidate["save_intent"] = None
+    if kind == "child":
+        candidate["state"]["child_updates"][operation_id]["phase"] = "aborted"
+    else:
+        candidate["state"]["operations"][operation_id]["phase"] = "aborted"
+    candidate["state"]["revision"] += 1
+    CompositionSafetyState.from_envelope(candidate)
+    authority.put(candidate, etag)
+
+
 def _start_save(authority, envelope, etag, intent, child_plans, parent_plan):
     previous = envelope.get("save_intent")
     if previous is not None:
@@ -1771,16 +1956,27 @@ def _start_save(authority, envelope, etag, intent, child_plans, parent_plan):
             raise ValueError("Catalog Save retry differs from its pending intent")
         return IntentWriter(authority, intent["operation_id"])
     state = envelope["state"]
-    if (any(op["phase"] != "committed" for op in state["operations"].values())
-            or any(op["phase"] != "committed" for op in state.get("child_updates", {}).values())):
-        raise ValueError("reconcile the pending namespace operation before saving the Catalog")
-    from .composition_retirement import completed_capture_claims
+    if (any(op["phase"] not in ("committed", "aborted") for op in state["operations"].values())
+            or any(op["phase"] not in ("committed", "aborted") for op in state.get("child_updates", {}).values())):
+        raise CompositionAdmissionError(
+            "composition-save-pending",
+            "reconcile the pending namespace operation before saving the Catalog",
+        )
+    from .composition_retirement import resolved_capture_claims
 
-    if set(envelope["capture_claims"]) - completed_capture_claims(envelope):
-        raise ValueError("reconcile the incomplete capture claim before saving the Catalog")
+    if set(envelope["capture_claims"]) - resolved_capture_claims(envelope):
+        raise CompositionAdmissionError(
+            "composition-save-pending",
+            "reconcile the incomplete capture claim before saving the Catalog",
+        )
     projected_capacity(envelope, intent, child_plans, parent_plan)
-    candidate = {**envelope, "format": INTENT_FORMAT, "save_intent": intent,
-                 "retirements": envelope.get("retirements", []), "completed_saves": envelope.get("completed_saves", {})}
+    target_format = ABORT_FORMAT if envelope.get("format") == ABORT_FORMAT else INTENT_FORMAT
+    candidate = {
+        **envelope, "format": target_format, "save_intent": intent,
+        "retirements": envelope.get("retirements", []),
+        "completed_saves": envelope.get("completed_saves", {}),
+        **({"aborted_saves": envelope.get("aborted_saves", {})} if target_format == ABORT_FORMAT else {}),
+    }
     try:
         authority.put(candidate, etag, intent_id=intent["operation_id"])
     except ValueError:
@@ -1852,6 +2048,26 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
     envelope, etag, state = _open(authority, namespace)
     require_writer(envelope, operation_id)
     body = state.to_dict()
+    if (operation_id in envelope.get("aborted_saves", {})
+            or body["operations"].get(operation_id, {}).get("phase") == "aborted"):
+        raise CompositionAdmissionError(
+            "composition-save-aborted",
+            "Catalog Save operation was aborted; start a new operation ID",
+        )
+    if envelope.get("save_intent") is None:
+        if (any(key != operation_id and op["phase"] not in ("committed", "aborted") for key, op in body["operations"].items())
+                or any(cu["phase"] not in ("committed", "aborted") for cu in body.get("child_updates", {}).values())):
+            raise CompositionAdmissionError(
+                "composition-save-pending",
+                "reconcile the pending namespace operation before saving the Catalog",
+            )
+        from .composition_retirement import resolved_capture_claims
+
+        if set(envelope["capture_claims"]) - resolved_capture_claims(envelope):
+            raise CompositionAdmissionError(
+                "composition-save-pending",
+                "reconcile the incomplete capture claim before saving the Catalog",
+            )
     origin = next(((key, op) for key, op in body['operations'].items() if op['phase'] == 'committed'
                    and (op['parent_pin']['room_id'], op['parent_pin']['logical_jat_id']) == (room, baseline)), None)
     if origin is None:
@@ -1968,6 +2184,14 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                 terminal, terminal_etag = authority.read()
                 _finish_saved_intent(authority, terminal, terminal_etag, operation_id, approval)
             return {**result, "retained_missing_children": missing}
+        except (CLICancelled, KeyboardInterrupt):
+            if changed and writer is not None:
+                with defer_sigterm_cancellation():
+                    try:
+                        _abort_or_finalize_own_save(authority, namespace, operation_id, approval)
+                    except (OSError, RuntimeError, ValueError):
+                        pass
+            raise
         except (ValueError, OSError, RuntimeError) as error:
             if not changed:
                 raise
