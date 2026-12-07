@@ -3110,6 +3110,12 @@ test("Open Room File palette uses one controller call for the picker", async (t)
   }), "cancelled");
   assert.equal(spawnHarness.calls.length, 2, "each picker owns one managed lease");
   assert.equal(choiceRequests, 1, "the selected sidebar Room bypasses the catalog lookup");
+  const rooms = new extension.__test__.HierarchyRoomsProvider();
+  await rooms.setCatalog({ dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
+    rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }] });
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")(), "cancelled");
+  assert.equal(choiceRequests, 1, "displayed Room rows do not require an extra network discovery");
+  assert.match(JSON.stringify(quickPickCalls.at(-1)), /Refresh Room list/);
 });
 
 test("a legacy Dimension loader preserves migration state and action", async () => {

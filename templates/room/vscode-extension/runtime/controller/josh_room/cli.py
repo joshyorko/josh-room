@@ -3285,7 +3285,7 @@ def _dimension_metadata(dimension_id, dimension):
 
 
 def _room_file_choices(instance):
-    from .instant_edit import EditError
+    from .instant_edit import EditError, room_file_hierarchy
 
     dimensions = []
     unavailable = False
@@ -3293,7 +3293,7 @@ def _room_file_choices(instance):
         if dimension.provider not in {"minio", "s3"}:
             continue
         try:
-            hierarchy = _dimension_hierarchy_with_encryption(instance, dimension)
+            hierarchy = room_file_hierarchy(instance, dimension)
         except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
             unavailable = True
             continue

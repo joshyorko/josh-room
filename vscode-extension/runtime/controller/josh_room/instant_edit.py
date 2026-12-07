@@ -11,6 +11,7 @@ import re
 import shutil
 import socket
 import subprocess
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
@@ -148,6 +149,35 @@ class EditObjects:
             raise EditError("Room edit object does not match the pinned file")
         _text(text.encode("utf-8"))
         return text, original
+
+
+def room_file_hierarchy(instance, dimension):
+    """Resolve navigation with the same bounded, in-memory catalog read as opening."""
+    from .composition_discovery import discover_catalogs
+
+    backend = _create_backend(dimension, instance)
+    with ExitStack() as scope:
+        material = resolve_encryption_material(dimension, backend, allow_initialize=False, identity_scope=scope)
+        objects = EditObjects(backend, material)
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            discovery = worker.submit(discover_catalogs, backend, dimension, material, memory_only=True)
+            catalog = _read_edit_catalog(objects, dimension, material.encryption_domain_id)
+            related = discovery.result()
+        projects = catalog.body["projects"] if catalog else {}
+        return {
+            "id": dimension.dimension_id, "display_name": dimension.display_name, "provider": dimension.provider,
+            "encryption_domain_id": material.encryption_domain_id, "key_generation": material.key_generation,
+            "rooms": [{"id": project, "display_name": value["display_name"], "latest": value["latest"],
+                       "jats": list(value["snapshots"].values())} for project, value in projects.items()],
+            **related,
+        }
+
+
+def _read_edit_catalog(objects, dimension, domain):
+    cipher, _etag = objects.read(objects.backend.config.catalog_key, MAX_EDIT_CATALOG_BYTES)
+    if cipher is None:
+        return None
+    return Catalog.from_body(json.loads(objects.decrypt(cipher)), dimension.dimension_id, domain)
 
 
 class InstantEdit:
@@ -306,10 +336,9 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str, 
         if room_store is None or room_store.repository_id is None:
             raise EditError("Bound Room Store keyset is unavailable")
         objects = EditObjects(backend, material)
-        cipher, _etag = objects.read(backend.config.catalog_key, MAX_EDIT_CATALOG_BYTES)
-        if cipher is None:
+        catalog = _read_edit_catalog(objects, dimension, domain)
+        if catalog is None:
             raise EditError("Published Room catalog is unavailable")
-        catalog = Catalog.from_body(json.loads(objects.decrypt(cipher)), dimension.dimension_id, domain)
         try:
             record = catalog.resolve_snapshot(project, snapshot)
         except (KeyError, ValueError):

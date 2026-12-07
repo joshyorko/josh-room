@@ -857,7 +857,7 @@ def test_room_file_choices_reads_only_eligible_dimensions(monkeypatch, capsys):
             "id": "synthetic", "latest": "current", "jats": [{"snapshot_id": "previous"}, {"snapshot_id": "current"}],
         }], "catalogs": [{"namespace": "1" * 32}]}
 
-    monkeypatch.setattr(cli, "_dimension_hierarchy_with_encryption", hierarchy)
+    monkeypatch.setattr("josh_room.instant_edit.room_file_hierarchy", hierarchy)
     assert main(["room-edit", "choices", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert calls == ["good", "unavailable"] and result["partial"] and not result["offer_synthetic_r2"]

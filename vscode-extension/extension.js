@@ -7018,6 +7018,29 @@ function activateNative(context) {
       return undefined;
     };
     const preferred = bindingFor(item);
+    const pickerOptions = {
+      title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
+    };
+    const choicesFor = catalog => {
+      const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
+        const binding = bindingFor(room);
+        return binding ? [{ label: roomLabel(room), binding }] : [];
+      });
+      const visit = entry => {
+        if (["catalog-point", "catalog-child-point"].includes(entry.kind)) {
+          const binding = bindingFor(entry);
+          if (binding) choices.push({
+            label: entry.kind === "catalog-child-point"
+              ? `${entry.catalog.display_name || "Catalog Room"} / ${entry.room?.path || "Child Room"}`
+              : entry.catalog.display_name || "Catalog Room",
+            description: `${entry.label} · ${entry.dimension.display_name || binding.dimension}`, binding,
+          });
+        }
+        for (const child of entry.children || []) visit(child);
+      };
+      for (const entry of nativeRegistry.buildProviderTree(catalog)) visit(entry);
+      return choices;
+    };
     return roomDrafts.openWithLease(
       async (handle, signal) => {
         const cancellation = createCancellationController();
@@ -7045,27 +7068,15 @@ function activateNative(context) {
           return selected;
         };
         if (preferred) return select(preferred);
-        const catalog = await read({ action: "choices" });
-        const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
-          const binding = bindingFor(room);
-          return binding ? [{ label: roomLabel(room), binding }] : [];
-        });
-        const visit = (entry) => {
-          if (["catalog-point", "catalog-child-point"].includes(entry.kind)) {
-            const binding = bindingFor(entry);
-            if (binding) choices.push({
-              label: entry.kind === "catalog-child-point"
-                ? `${entry.catalog.display_name || "Catalog Room"} / ${entry.room?.path || "Child Room"}`
-                : entry.catalog.display_name || "Catalog Room",
-              description: `${entry.label} · ${entry.dimension.display_name || binding.dimension}`, binding,
-            });
-          }
-          for (const child of entry.children || []) visit(child);
-        };
-        for (const entry of nativeRegistry.buildProviderTree(catalog)) visit(entry);
-        const selected = await vscode.window.showQuickPick(choices, {
-          title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
-        });
+        // Room rows already displayed by the extension are navigation only.
+        // The controller reauthenticates the Dimension and the selected pin.
+        const displayed = lastKnownCatalog ? choicesFor(lastKnownCatalog) : [];
+        if (displayed.length) {
+          const refresh = { label: "Refresh Room list", alwaysShow: true };
+          const selection = await vscode.window.showQuickPick([...displayed, refresh], pickerOptions);
+          if (!selection || selection.binding) return selection ? select(selection.binding) : undefined;
+        }
+        const selected = await vscode.window.showQuickPick(choicesFor(await read({ action: "choices" })), pickerOptions);
         if (selected) return select(selected.binding);
       },
     );

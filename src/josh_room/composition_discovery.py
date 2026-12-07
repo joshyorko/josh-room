@@ -46,7 +46,7 @@ def _child_history(parent, operations, active_rooms, projects):
     return rooms, points
 
 
-def discover_catalogs(backend, dimension, material):
+def discover_catalogs(backend, dimension, material, *, memory_only=False):
     """Treat listed prefixes as hints and expose only authenticated committed pins."""
     result = {"catalogs": [], "catalog_discovery_partial": False}
     catalogs = result["catalogs"]
@@ -76,7 +76,9 @@ def discover_catalogs(backend, dimension, material):
                 namespace = match[1]
                 seen.add(namespace)
                 try:
-                    authority = CompositionAuthority(backend, dimension, namespace, material, Path(tmp))
+                    authority = CompositionAuthority(
+                        backend, dimension, namespace, material, Path(tmp), memory_only=True,
+                    ) if memory_only else CompositionAuthority(backend, dimension, namespace, material, Path(tmp))
                     envelope, _etag = authority.read()
                     state = (envelope or {}).get("state")
                     if state is None:
