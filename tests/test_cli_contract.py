@@ -865,6 +865,40 @@ def test_room_file_choices_reads_only_eligible_dimensions(monkeypatch, capsys):
     assert result["dimensions"][0]["catalogs"] == [{"namespace": "1" * 32}]
 
 
+def test_room_file_session_pins_one_selection_and_disallows_writes(monkeypatch, capsys, tmp_path):
+    from io import BytesIO
+
+    from josh_room import instant_edit
+
+    monkeypatch.setattr(cli, "_room_file_choices", lambda _instance: {"ok": True, "dimensions": []})
+    monkeypatch.setattr(cli, "private_config", dict)
+    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: SimpleNamespace(select=lambda ident: ident))
+    calls = []
+
+    def edit(_instance, dimension, room, snapshot, action, stream, *, namespace):
+        calls.append((dimension, room, snapshot, action, json.load(stream), namespace))
+        return {"ok": True, "snapshot_id": "synthetic-pin"}
+
+    monkeypatch.setattr(instant_edit, "managed_edit", edit)
+    binding = {"project": "synthetic-room", "dimension": "fixture", "namespace": None}
+    body = {"path": "README.md"}
+    frames = [
+        {"action": "choices"},
+        {**binding, "action": "list", "snapshot": "latest", "body": {"path": ".", "offset": 0}},
+        {**binding, "action": "open", "snapshot": "other-pin", "body": body},
+        {**binding, "action": "commit", "snapshot": "synthetic-pin", "body": body},
+        {**binding, "action": "open", "snapshot": "synthetic-pin", "body": body},
+        {**binding, "action": "open", "snapshot": "synthetic-pin", "body": body},
+        {"action": "close"},
+    ]
+    stream = BytesIO("".join(json.dumps(frame) + "\n" for frame in frames).encode())
+    assert cli._room_file_session(tmp_path, stream) == 0
+    results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert [row["ok"] for row in results] == [True, True, False, False, True, False]
+    assert [call[2:4] for call in calls] == [("latest", "list"), ("synthetic-pin", "open")]
+    assert cli._room_file_session(tmp_path, BytesIO(b"")) == 2
+
+
 def test_extension_controller_returns_stable_encryption_authorization_required_result(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("JOSH_ROOM_EXTENSION_MODE", "1")
     monkeypatch.setattr("josh_room.cli.initialize_system_trust", lambda: None)

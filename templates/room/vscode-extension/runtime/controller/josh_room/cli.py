@@ -711,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     enter.add_argument("--dimension")
     _json_option(enter)
     room_edit = commands.add_parser("room-edit")
-    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit"))
+    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session"))
     room_edit.add_argument("project", nargs="?")
     room_edit.add_argument("--dimension")
     room_edit.add_argument("--snapshot", default="latest")
@@ -910,9 +910,11 @@ def main(argv=None):
             with sigterm_cancellation():
                 if sys.platform != "linux" or not args.json:
                     raise EditError("Native Room editing requires Linux and the managed JSON transport")
-                if args.edit_action == "choices":
+                if args.edit_action in {"choices", "session"}:
                     if args.project or args.dimension or args.namespace or args.snapshot != "latest":
                         raise EditError("Room file choices do not accept a recovery point")
+                    if args.edit_action == "session":
+                        return _room_file_session(_instance_root(), sys.stdin.buffer)
                     result = _room_file_choices(_instance_root())
                 else:
                     if not args.project or not args.dimension:
@@ -3300,6 +3302,58 @@ def _room_file_choices(instance):
     if unavailable and not dimensions:
         raise EditError("Room file choices are unavailable")
     return {"ok": True, "dimensions": dimensions, "offer_synthetic_r2": False, "partial": unavailable}
+
+
+def _room_file_session(instance, stream):
+    """Bounded read-only picker pipe. Every file operation rechecks current authority."""
+    from io import BytesIO
+
+    from .instant_edit import EditError, managed_edit
+
+    binding = None
+    sent_choices = False
+    opened = False
+    for _ in range(129):
+        line = stream.readline(8193)
+        if not line:
+            return 2
+        if len(line) > 8192:
+            return 2
+        try:
+            req = json.loads(line)
+            if req == {"action": "close"}:
+                return 0
+            action = req["action"]
+            if req == {"action": "choices"} and not sent_choices and binding is None:
+                result = _room_file_choices(instance)
+                sent_choices = True
+            elif action in {"list", "open"} and sent_choices and not opened:
+                if set(req) != {"action", "project", "dimension", "snapshot", "namespace", "body"}:
+                    raise ValueError("Invalid picker request")
+                project, dim, snapshot, namespace = (req[k] for k in ("project", "dimension", "snapshot", "namespace"))
+                if not all(isinstance(v, str) and 0 < len(v) <= 128 for v in (project, dim, snapshot)):
+                    raise ValueError("Invalid picker binding")
+                if namespace is not None and (not isinstance(namespace, str) or len(namespace) != 32):
+                    raise ValueError("Invalid picker namespace")
+                if binding is not None and binding != (project, dim, snapshot, namespace):
+                    raise EditError("Room file selection changed its recovery point")
+                dimension = DimensionRegistry(private_config() or {}).select(dim)
+                result = managed_edit(instance, dimension, project, snapshot, action,
+                                      BytesIO(json.dumps(req["body"]).encode()), namespace=namespace)
+                binding = (project, dim, result["snapshot_id"], namespace)
+                opened = action == "open"
+            else:
+                raise EditError("This picker only opens one Room file")
+        except EditError as error:
+            result = {"ok": False, "error": str(error)}
+        except (BotoCoreError, ClientError, IndexError, KeyError, OSError, RuntimeError, ValueError, TypeError,
+                subprocess.SubprocessError):
+            result = {"ok": False, "error": "Room edit could not be verified"}
+        response = json.dumps(result)
+        if len(response) >= 3 * 1024 * 1024:
+            response = '{"ok":false,"error":"Room edit response exceeded the size limit"}'
+        print(response, flush=True)
+    return 2
 
 
 def _dimension_hierarchy(instance, dimension, backend):

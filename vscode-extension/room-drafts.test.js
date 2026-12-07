@@ -77,3 +77,15 @@ test("declining editor backup exposure does not load any Room text", async () =>
   assert.equal(await f.drafts.open(binding()), "cancelled");
   assert.equal(f.document(), undefined);
 });
+
+test("a picker read remains invisible until the managed session closes", async () => {
+  const f = fixture(() => assert.fail("opened a separate controller"));
+  const selected = await f.drafts.select(binding(), (action, _binding, body) => {
+    assert.equal(action, "open");
+    assert.deepEqual(body, { path: "entry.txt" });
+    return { snapshot_id: snapshot, version: "opened", text_b64: "YmFzZQo=" };
+  });
+  assert.equal(f.document(), undefined);
+  assert.equal(await f.drafts.show(selected), "opened");
+  assert.equal(Buffer.from(f.drafts.provider.readFile(f.document().uri)).toString(), "base\n");
+});

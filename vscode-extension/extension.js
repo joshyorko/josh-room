@@ -1129,6 +1129,7 @@ function controllerFailure(result, { controllerExitStatus, controllerStderr } = 
 
 async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, stdinPayload, options = {}) {
   const roomEdit = args[0] === "room-edit";
+  const pickerPipe = roomEdit && Boolean(options.inventoryHandler);
   const progressDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-progress-"));
   fs.chmodSync(progressDirectory, 0o700);
   const progressPath = path.join(progressDirectory, "events.jsonl");
@@ -1216,7 +1217,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
       child.stdin.on("error", () => pending?.reject(new Error("Inventory input closed")));
       child.stdout.on("data", (chunk) => {
         buffer += chunk.toString();
-        if (buffer.length > 65536) {
+        if (buffer.length > (pickerPipe ? 3 * 1024 * 1024 : 65536)) {
           pending?.reject(new Error("Inventory response exceeded page budget"));
           terminateChild(child);
           return;
@@ -1231,7 +1232,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
           try {
             const value = JSON.parse(line);
             if (value?.ok === false) {
-              const error = new Error("Inventory refused stale, unsafe or unavailable input");
+              const error = new Error(pickerPipe ? "Room file selection could not be verified." : "Inventory refused stale, unsafe or unavailable input");
               error.recoverable = value.recoverable === true;
               current.reject(error);
             }
@@ -1244,7 +1245,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         if (sessionClosed) return reject(new Error("Inventory session closed"));
         if (pending) return reject(new Error("Concurrent inventory request"));
         const frame = JSON.stringify(body) + "\n";
-        if (Buffer.byteLength(frame, "utf8") > 120000) {
+        if (Buffer.byteLength(frame, "utf8") > (pickerPipe ? 8192 : 120000)) {
           const error = new Error("Inventory request exceeds frame budget");
           error.recoverable = true;
           return reject(error);
@@ -1280,7 +1281,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
     child.stdout.on("data", (chunk) => {
       if (!roomEdit) {
         stdout = append(stdout, chunk);
-      } else if (!roomEditOverflow) {
+      } else if (!pickerPipe && !roomEditOverflow) {
         if (stdout.length + chunk.length > 3 * 1024 * 1024) {
           stdout = "";
           roomEditOverflow = true;
@@ -1384,7 +1385,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         return;
       }
       if (code === 0) {
-        resolve({ stdout, stderr, runtime });
+        resolve({ stdout: pickerPipe ? '{"ok":true}' : stdout, stderr, runtime });
       } else {
         if (roomEdit) {
           reject(new Error("Room edit could not be verified."));
@@ -7002,29 +7003,39 @@ function activateNative(context) {
     };
     const preferred = bindingFor(item);
     if (preferred) return roomDrafts.open(preferred);
-    const catalog = await runJoshRoom(["room-edit", "choices"], cwd, undefined, undefined, undefined, { timeoutMs: 300000 });
-    const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
-      const binding = bindingFor(room);
-      return binding ? [{ label: roomLabel(room), binding }] : [];
-    });
-    const visit = (entry) => {
-      if (["catalog-point", "catalog-child-point"].includes(entry.kind)) {
-        const binding = bindingFor(entry);
-        if (binding) choices.push({
-          label: entry.kind === "catalog-child-point"
-            ? `${entry.catalog.display_name || "Catalog Room"} / ${entry.room?.path || "Child Room"}`
-            : entry.catalog.display_name || "Catalog Room",
-          description: `${entry.label} · ${entry.dimension.display_name || binding.dimension}`, binding,
+    let selection;
+    await runJoshRoom(["room-edit", "session"], cwd, undefined, undefined, undefined, {
+      timeoutMs: 300000,
+      inventoryHandler: async (read) => {
+        const catalog = await read({ action: "choices" });
+        const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
+          const binding = bindingFor(room);
+          return binding ? [{ label: roomLabel(room), binding }] : [];
         });
-      }
-      for (const child of entry.children || []) visit(child);
-    };
-    for (const entry of nativeRegistry.buildProviderTree(catalog)) visit(entry);
-    const selected = await vscode.window.showQuickPick(choices, {
-      title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
+        const visit = (entry) => {
+          if (["catalog-point", "catalog-child-point"].includes(entry.kind)) {
+            const binding = bindingFor(entry);
+            if (binding) choices.push({
+              label: entry.kind === "catalog-child-point"
+                ? `${entry.catalog.display_name || "Catalog Room"} / ${entry.room?.path || "Child Room"}`
+                : entry.catalog.display_name || "Catalog Room",
+              description: `${entry.label} · ${entry.dimension.display_name || binding.dimension}`, binding,
+            });
+          }
+          for (const child of entry.children || []) visit(child);
+        };
+        for (const entry of nativeRegistry.buildProviderTree(catalog)) visit(entry);
+        const selected = await vscode.window.showQuickPick(choices, {
+          title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
+        });
+        if (selected) selection = await roomDrafts.select(selected.binding, (action, binding, body) => {
+          assertWorkspaceTrusted("open a Room draft");
+          return read({ action, ...binding, namespace: binding.namespace ?? null, body });
+        });
+      },
     });
-    if (!selected) return "cancelled";
-    return roomDrafts.open(selected.binding);
+    assertWorkspaceTrusted("open a Room draft");
+    return roomDrafts.show(selection);
   });
   register(context, "joshRoom.saveRoomDraft", roomDrafts.saveActive);
   register(context, "joshRoom.link", linkRoom);

@@ -3083,12 +3083,20 @@ test("Open Room File palette uses one controller call for the picker", async (t)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-native-picker-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { vscode, commandCallbacks, quickPickCalls } = createVscodeMock(root);
-  const spawnHarness = createSpawnHarness(({ args }) => {
-    assert.deepEqual(args, ["room-edit", "choices", "--json"]);
-    return { stdout: JSON.stringify({
-      ok: true, dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
-        rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }],
-    }) };
+  const spawnHarness = createSpawnHarness(({ args, child }) => {
+    assert.deepEqual(args, ["room-edit", "session", "--json"]);
+    child.stdin.write = (line) => {
+      assert.deepEqual(JSON.parse(line), { action: "choices" });
+      child.stdout.emit("data", Buffer.from(JSON.stringify({
+        ok: true, dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
+          rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }],
+      }) + "\n"));
+    };
+    child.stdin.end = (line) => {
+      assert.deepEqual(JSON.parse(line), { action: "close" });
+      child.closeWith();
+    };
+    return { autoClose: false };
   });
   const extension = loadExtension(vscode, spawnHarness.spawn);
   extension.activate({ extensionPath: root, globalStorageUri: { fsPath: root }, subscriptions: [] });

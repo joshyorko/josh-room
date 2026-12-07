@@ -78,7 +78,7 @@ function createRoomDrafts(vscode, request) {
     return accepted;
   }
 
-  async function chooseFile(binding) {
+  async function chooseFile(binding, read) {
     const mode = await vscode.window.showQuickPick(["Browse Room files", "Enter a relative path"], {
       title: "Choose a Room file",
     });
@@ -90,7 +90,7 @@ function createRoomDrafts(vscode, request) {
     let directory = ".";
     let offset = 0;
     while (true) {
-      const listing = await request("list", binding, { path: directory, offset });
+      const listing = await read("list", binding, { path: directory, offset });
       if (!isSnapshot(listing.snapshot_id) || !Array.isArray(listing.entries)
           || (binding.snapshot !== "latest" && binding.snapshot !== listing.snapshot_id)) {
         throw new Error("Room file listing did not match the recovery point.");
@@ -126,11 +126,11 @@ function createRoomDrafts(vscode, request) {
     return typeof value === "string" && /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/.test(value) && value !== "latest";
   }
 
-  async function open(binding) {
-    if (!await acknowledgeEditorBackups()) return "cancelled";
-    const path = await chooseFile(binding);
-    if (!path) return "cancelled";
-    const result = await request("open", binding, { path });
+  async function select(binding, read = request) {
+    if (!await acknowledgeEditorBackups()) return undefined;
+    const path = await chooseFile(binding, read);
+    if (!path) return undefined;
+    const result = await read("open", binding, { path });
     if (!isSnapshot(result.snapshot_id) || !isVersion(result.version) || typeof result.text_b64 !== "string"
       || (binding.snapshot !== "latest" && binding.snapshot !== result.snapshot_id)) {
       throw new Error("Room file did not match the recovery point.");
@@ -139,10 +139,15 @@ function createRoomDrafts(vscode, request) {
     if (bytes.length > MAX_BYTES || Buffer.from(bytes).toString("base64") !== result.text_b64) {
       throw new Error("Invalid Room file response.");
     }
+    return { ...binding, path, snapshot: result.snapshot_id, version: result.version, bytes };
+  }
+
+  async function show(selection) {
+    if (!selection) return "cancelled";
     const id = randomUUID();
-    const uri = vscode.Uri.from({ scheme: SCHEME, authority: id, path: "/" + path.split("/").at(-1) });
+    const uri = vscode.Uri.from({ scheme: SCHEME, authority: id, path: "/" + selection.path.split("/").at(-1) });
     const created = Date.now();
-    files.set(id, { ...binding, uri, path, snapshot: result.snapshot_id, version: result.version, bytes, created, modified: created });
+    files.set(id, { ...selection, uri, created, modified: created });
     try {
       await vscode.window.showTextDocument(await vscode.workspace.openTextDocument(uri), { preview: false });
     } catch (error) {
@@ -171,7 +176,8 @@ function createRoomDrafts(vscode, request) {
     });
   }
 
-  return { provider, open, saveActive, release, dispose() { files.clear(); events.dispose(); } };
+  return { provider, select, show, async open(binding) { return show(await select(binding)); },
+    saveActive, release, dispose() { files.clear(); events.dispose(); } };
 }
 
 module.exports = { createRoomDrafts, SCHEME };
