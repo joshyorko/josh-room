@@ -110,6 +110,7 @@ def test_vscode_bridge_is_bundled_and_installed_without_marketplace_dependency()
         "joshRoom.repair",
         "joshRoom.new", "joshRoom.save", "joshRoom.saveFolderAs", "joshRoom.enter", "joshRoom.remove", "joshRoom.deleteRecoveryPoint", "joshRoom.deleteRoom", "joshRoom.serve", "joshRoom.refresh",
         "joshRoom.prepare",
+        "joshRoom.openRoomFile", "joshRoom.saveRoomDraft",
         "joshRoom.jatBuild", "joshRoom.jatInspect", "joshRoom.jatExtract", "joshRoom.jatRestore",
         "joshRoom.jatServe", "joshRoom.jatExport", "joshRoom.jatCopy",
         "joshRoom.initializeEncryption", "joshRoom.migrateEncryption", "joshRoom.resumeEncryption",
