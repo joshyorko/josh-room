@@ -17,6 +17,7 @@ class ResourceContract(unittest.TestCase):
             {"kind": "draft_save", "via": "command", "outcome": "stale"},
             {"kind": "draft_tab", "index": 1},
             {"kind": "draft_close"},
+            {"kind": "entry_ready", "surface": "full"},
         ):
             with self.subTest(action=action):
                 validate_product_action(action)
@@ -31,6 +32,8 @@ class ResourceContract(unittest.TestCase):
             {"kind": "draft_save", "via": "command", "outcome": "whatever"},
             {"kind": "draft_tab", "index": -1},
             {"kind": "draft_tab", "index": True},
+            {"kind": "entry_ready", "surface": "local"},
+            {"kind": "workspace_readme", "path": "/somewhere/README.md"},
         ):
             with self.subTest(action=action), self.assertRaises(ValueError):
                 validate_product_action(action)

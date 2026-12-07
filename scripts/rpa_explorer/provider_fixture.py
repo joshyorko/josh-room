@@ -19,6 +19,7 @@ from josh_room.config import save_private_config
 
 ROOT = Path("/pilot")
 DIMENSION = "pilot-synthetic"
+PERFORMANCE = os.environ.get("PILOT_PERF_MODE")
 
 
 def cli(*args):
@@ -45,11 +46,20 @@ def enroll():
     assert keyring.backend_status().available
     access, secret = "fixture" + secrets.token_hex(10), secrets.token_hex(24)
     environment = {**os.environ, "MINIO_ROOT_USER": access, "MINIO_ROOT_PASSWORD": secret, "MINIO_BROWSER": "off"}
+    audit = None
+    data = ROOT / "minio-data"
+    if PERFORMANCE:
+        from performance_fixture import Audit, SEED, copy_sealed
+        if PERFORMANCE == "clone":
+            copy_sealed(SEED / "minio-data", data)
+        audit = Audit()
+        environment.update(MINIO_AUDIT_WEBHOOK_ENABLE_FIXTURE="on",
+                           MINIO_AUDIT_WEBHOOK_ENDPOINT_FIXTURE=f"http://127.0.0.1:{audit.server.server_port}")
     log = (ROOT / "minio.log").open("wb")
-    service = subprocess.Popen([str(ROOT / "minio"), "server", "/pilot/minio-data", "--address", "127.0.0.1:19400",
+    def start_minio():
+        return subprocess.Popen([str(ROOT / "minio"), "server", str(data), "--address", "127.0.0.1:19400",
                                 "--console-address", "127.0.0.1:19401", "--quiet"], env=environment, stdout=log, stderr=log)
-    recovery = ROOT / "keyring-runtime/recovery.identity"
-    try:
+    def ready():
         for _ in range(100):
             try:
                 with urllib.request.urlopen("http://127.0.0.1:19400/minio/health/ready", timeout=1) as reply:
@@ -59,26 +69,45 @@ def enroll():
                 time.sleep(0.1)
         else:
             raise RuntimeError("Synthetic MinIO readiness")
+
+    service = start_minio()
+    recovery = ROOT / "keyring-runtime/recovery.identity"
+    try:
+        ready()
         keyring.store("pilot-synthetic-profile", {"access-key-id": access, "secret-access-key": secret})
-        del access, secret, environment
+        del access, secret
         save_private_config({"default_dimension": DIMENSION, "default_backend": "minio", "connections": {
             "pilot-synthetic-connection": {"provider": "minio", "endpoint": "http://127.0.0.1:19400", "credential_profile": "pilot-synthetic-profile", "region": "us-east-1", "path_style": True}},
             "dimensions": {DIMENSION: {"provider": "minio", "connection": "pilot-synthetic-connection", "bucket": DIMENSION, "display_name": "Synthetic Catalog Pilot"}}})
-        cli("provider", "bucket", "create", "--connection", "pilot-synthetic-connection", "--bucket", DIMENSION)
-        fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "wb") as stream:
-            subprocess.run(["age-keygen"], stdout=stream, stderr=subprocess.DEVNULL, check=True)
-        status = cli("encryption", "initialize", "--dimension", DIMENSION, "--recovery-handoff", str(recovery))
+        if PERFORMANCE == "clone":
+            status = cli("encryption", "status", "--dimension", DIMENSION)
+        else:
+            cli("provider", "bucket", "create", "--connection", "pilot-synthetic-connection", "--bucket", DIMENSION)
+            fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as stream:
+                subprocess.run(["age-keygen"], stdout=stream, stderr=subprocess.DEVNULL, check=True)
+            status = cli("encryption", "initialize", "--dimension", DIMENSION, "--recovery-handoff", str(recovery))
         (ROOT / "source-before.json").write_text(json.dumps({"git": git_state(ROOT / "workspace/a"),
             "readme_sha256": hashlib.sha256((ROOT / "workspace/a/README.md").read_bytes()).hexdigest()}))
         (ROOT / "provider-ready.json").write_text(json.dumps({"ok": True, "provider": "loopback-minio", "keyring": "private-native-secret-service", "encryption_domain_id": status["encryption_domain_id"]}))
         while not (ROOT / "stop-provider").exists():
+            request = ROOT / "seal-provider"
+            if PERFORMANCE == "seed" and request.exists():
+                request.unlink()
+                service.terminate()
+                service.wait(timeout=10)
+                copy_sealed(data, SEED / "minio-data")
+                service = start_minio()
+                ready()
+                (ROOT / "sealed-provider").touch()
             time.sleep(0.5)
     finally:
         recovery.unlink(missing_ok=True)
         service.terminate()
         service.wait(timeout=10)
         log.close()
+        if audit:
+            audit.close()
 
 
 def cold_restore():
@@ -121,14 +150,14 @@ def verify_child():
     print(json.dumps(receipt))
 
 
-def publish_draft_fixture(scope):
+def publish_draft_fixture(scope, *, performance=False):
     """Seed fixed synthetic inputs. This receipt does not qualify UI Save."""
     if scope == "ordinary":
         from josh_room.auth import resolve_encryption_material
         from josh_room.cli import _scoped_encryption_material
         from josh_room.config import persisted_config, resolve_dimension
         from josh_room.room_store_bridge import _create_backend, save_room_store
-        instance = Path(os.environ["JOSH_ROOM_INSTANCE"])
+        instance = ROOT / "perf-seed-state" if performance else Path(os.environ["JOSH_ROOM_INSTANCE"])
         dimension = resolve_dimension(persisted_config(), DIMENSION)
         assert dimension.provider == "minio" and dimension.endpoint == "http://127.0.0.1:19400"
         backend = _create_backend(dimension, instance)
@@ -151,6 +180,23 @@ def publish_draft_fixture(scope):
         receipt = {"dimension_id": DIMENSION, **{field: saved[field] for field in ("namespace", "parent_room_id", "parent_snapshot_id")}}
         (ROOT / "fixture-catalog-publication.json").write_text(json.dumps(receipt))
     (ROOT / f"fixture-{scope}_seed.json").write_text(json.dumps({**receipt, "publication": "managed synthetic fixture"}))
+    return receipt
+
+
+def seed_performance():
+    from performance_fixture import SEED, prepare_payload
+    content = prepare_payload()
+    receipt = {**publish_draft_fixture("ordinary", performance=True), **content}
+    (ROOT / "seal-provider").touch()
+    for _ in range(120):
+        if (ROOT / "sealed-provider").exists():
+            break
+        time.sleep(.25)
+    else:
+        raise TimeoutError("Synthetic provider seed did not seal")
+    payload = json.dumps(receipt)
+    (SEED / "seed.json").write_text(payload)
+    (ROOT / "fixture-perf_seed.json").write_text(payload)
 
 
 if __name__ == "__main__":
@@ -161,6 +207,11 @@ if __name__ == "__main__":
             operations[mode]()
         elif mode in {"ordinary_seed", "catalog_seed", "split_seed"}:
             publish_draft_fixture(mode.removesuffix("_seed"))
+        elif mode == "perf_seed" and PERFORMANCE == "seed":
+            seed_performance()
+        elif mode.startswith("perf_") and PERFORMANCE:
+            from performance_fixture import evidence
+            evidence(mode)
         else:
             from draft_fixture import evidence
             evidence(mode)

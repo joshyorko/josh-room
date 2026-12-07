@@ -27,6 +27,10 @@ PRODUCT_ACTION_FIELDS = {
     "draft_save": {"via", "outcome"},
     "draft_tab": {"index"},
     "draft_close": set(),
+    "workspace_readme": set(),
+    "workspace_edit": set(),
+    "entry_ready": {"surface"},
+    "workspace_save_ack": set(),
 }
 
 
@@ -47,6 +51,8 @@ def validate_product_action(action):
         valid = action["via"] in ("command", "keyboard") and action["outcome"] in tuple(DRAFT_OUTCOMES)
     elif kind == "draft_tab":
         valid = type(action["index"]) is int and action["index"] in (0, 1)
+    elif kind == "entry_ready":
+        valid = action["surface"] in ("selective", "full")
     else:
         valid = True
     if not valid:

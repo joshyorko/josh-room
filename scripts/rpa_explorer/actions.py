@@ -56,8 +56,10 @@ class Workbench:
         if command not in self.ledger.mission["commands"]:
             raise ValueError("Command outside mission")
         title = self.titles[command]
-        if command == "joshRoom.openRoomFile":
+        if command in {"joshRoom.openRoomFile", "joshRoom.enter"}:
             self.entry_started = time.monotonic()
+        if command == "joshRoom.save":
+            self.workspace_save_started = time.monotonic()
         self.call(self.page.keyboard.press, "F1")
         value = ">" + title
         self.call(self.page.locator(".quick-input-widget input").first.fill, value)
@@ -93,17 +95,26 @@ class Workbench:
         # Monaco models or set editor contents through a hidden API.
         return self.page.locator('.editor-instance .monaco-editor[data-uri^="josh-room-draft://"][data-uri$="/README.md"]:visible')
 
+    def workspace_editor(self):
+        return self.page.locator('.editor-instance .monaco-editor[data-uri$="/materialized/synthetic-draft-ordinary/README.md"]:visible')
+
+    def editor_line(self, editor, marker):
+        line = re.compile(r"^" + r"\s+".join(map(re.escape, DRAFT_MARKERS[marker].split())) + r"$")
+        editor.locator(".view-line").filter(has_text=line).wait_for()
+
     def draft_assert(self, marker, dirty):
         self.draft_tab(".dirty" if dirty else ":not(.dirty)").wait_for()
-        line = re.compile(r"^" + r"\s+".join(map(re.escape, DRAFT_MARKERS[marker].split())) + r"$")
-        self.draft_editor().locator(".view-line").filter(has_text=line).wait_for()
+        self.editor_line(self.draft_editor(), marker)
 
-    def draft_edit(self, marker):
-        self.draft_tab(":not(.dirty)").wait_for()
-        self.call(self.draft_editor().locator(".view-line").first.click)
+    def edit(self, editor, marker):
+        self.call(editor.locator(".view-line").first.click)
         self.call(self.page.keyboard.press, "Control+End")
         self.call(self.page.keyboard.insert_text, DRAFT_MARKERS[marker])
         self.call(self.page.keyboard.press, "Enter")
+
+    def draft_edit(self, marker):
+        self.draft_tab(":not(.dirty)").wait_for()
+        self.edit(self.draft_editor(), marker)
         self.draft_assert(marker, True)
 
     def draft_save(self, via, outcome):
@@ -197,6 +208,33 @@ class Workbench:
             count = tabs.count()
             self.call(tab.locator(".tab-actions .action-label.codicon-close-small").click)
             expect(tabs).to_have_count(count - 1)
+        elif kind in {"entry_ready", "workspace_readme", "workspace_edit", "workspace_save_ack"}:
+            if not self.target.performance:
+                raise ValueError("Action requires the matched performance fixture")
+            if kind == "workspace_readme":
+                self.page.get_by_text("synthetic-draft-ordinary", exact=False).first.wait_for(timeout=60000)
+                self.call(self.page.keyboard.press, "Control+p")
+                self.choose("README.md")
+            elif kind == "entry_ready":
+                surface = action["surface"]
+                editor = self.draft_editor() if surface == "selective" else self.workspace_editor()
+                self.editor_line(editor, "original")
+                assert self.entry_started is not None
+                self.fixture_receipts.append({"entry_surface": surface,
+                    "palette_to_editable_seconds": round(time.monotonic() - self.entry_started, 3)})
+            elif kind == "workspace_edit":
+                editor = self.workspace_editor()
+                self.editor_line(editor, "original")
+                self.edit(editor, "durable")
+                self.draft_tab(".dirty").wait_for()
+                self.call(self.page.keyboard.press, "Control+s")
+                self.draft_tab(":not(.dirty)").wait_for()
+                self.editor_line(editor, "durable")
+            else:
+                notice = self.page.get_by_text(re.compile(r"Saved .?Synthetic Draft Ordinary"), exact=False)
+                notice.first.wait_for(timeout=60000)
+                self.fixture_receipts.append({"workspace_save_to_notice_seconds":
+                    round(time.monotonic() - self.workspace_save_started, 3)})
         elif kind == "folder":
             self.folder(action["path"])
         elif kind == "text":
