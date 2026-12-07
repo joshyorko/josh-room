@@ -65,6 +65,7 @@ class Target:
                 shutil.copyfile(Path(__file__).with_name("provider_fixture.py"), self.root / "provider_fixture.py")
                 shutil.copyfile(Path(__file__).with_name("draft_fixture.py"), self.root / "draft_fixture.py")
                 if self.performance:
+                    (self.root / "materialized").mkdir(mode=0o700)
                     shutil.copyfile(Path(__file__).with_name("performance_fixture.py"), self.root / "performance_fixture.py")
             shutil.copyfile(self.vsix, self.root / "candidate.vsix")
             self.provenance["vsix_sha256"] = hashlib.sha256(self.vsix.read_bytes()).hexdigest()
@@ -161,7 +162,7 @@ class Target:
             (self.output / "fixture-perf_acquire_jat.json").write_text(json.dumps(receipt, indent=2) + "\n")
             return receipt
         performance_operations = {"perf_seed", "perf_calibrate", "perf_open_start", "perf_open_end", "perf_save_start",
-                                  "perf_save_end", "perf_hydrated", "perf_selective", "perf_published"}
+                                  "perf_save_end", "perf_hydrated", "perf_selective", "perf_published", "perf_draft"}
         if not self.provider or mode not in ({"enroll", "cold_restore", "verify_child",
                 "ordinary_baseline", "ordinary_verify", "catalog_baseline", "catalog_verify",
                 "split_baseline", "split_verify", "ordinary_seed", "catalog_seed", "split_seed", "runtime_source"}

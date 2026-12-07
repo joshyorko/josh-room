@@ -181,6 +181,18 @@ def evidence(mode):
     elif phase == "selective":
         assert not HYDRATED.exists()
         result = {"snapshot_id": seed["snapshot_id"], "hydration_destination_absent": True, "materialized_regular_files": 0}
+    elif phase == "draft":
+        assert not HYDRATED.exists()
+        with open_published_edit(ROOT / "perf-proof", dimension, ROOM, seed["snapshot_id"]) as edit:
+            text = edit.open("README.md").encode()
+        assert text == b"Synthetic project a\nRoom draft durability control\n"
+        objects = client.list_objects_v2(Bucket=BUCKET, Prefix="edit/v2/draft/", MaxKeys=2)["Contents"]
+        assert len(objects) == 1
+        with client.get_object(Bucket=BUCKET, Key=objects[0]["Key"])["Body"] as body:
+            ciphertext = body.read(8192)
+        assert b"Room draft durability control" not in ciphertext and len(ciphertext) == objects[0]["Size"]
+        result = {"snapshot_id": seed["snapshot_id"], "remote_readme_sha256": digest(text),
+                  "ciphertext_sha256": digest(ciphertext), "hydration_destination_absent": True}
     elif phase == "published":
         marker = json.loads((HYDRATED / ".josh-room.json").read_text())
         assert marker["project_id"] == ROOM and marker["snapshot_id"] != seed["snapshot_id"]

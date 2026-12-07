@@ -230,8 +230,8 @@ class Workbench:
                 self.draft_tab(":not(.dirty)").wait_for()
                 self.editor_line(editor, "durable")
             else:
-                notice = self.page.get_by_text(re.compile(r"Saved .?Synthetic Draft Ordinary"), exact=False)
-                notice.first.wait_for(timeout=60000)
+                status = self.page.locator(".statusbar-item").filter(has_text="Synthetic Draft Ordinary")
+                status.filter(has=self.page.locator(".codicon-pass")).wait_for(timeout=60000)
                 self.fixture_receipts.append({"workspace_save_to_notice_seconds":
                     round(time.monotonic() - self.workspace_save_started, 3)})
         elif kind == "folder":
