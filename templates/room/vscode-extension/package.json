@@ -41,6 +41,8 @@
     "onCommand:joshRoom.link",
     "onCommand:joshRoom.repair",
     "onCommand:joshRoom.enter",
+    "onCommand:joshRoom.openRoomFile",
+    "onCommand:joshRoom.saveRoomDraft",
     "onCommand:joshRoom.remove",
     "onCommand:joshRoom.deleteRecoveryPoint",
     "onCommand:joshRoom.deleteRoom",
@@ -211,6 +213,16 @@
         "command": "joshRoom.enter",
         "title": "Enter Room\u2026",
         "icon": "$(folder-opened)",
+        "category": "Josh Room"
+      },
+      {
+        "command": "joshRoom.openRoomFile",
+        "title": "Open Room File\u2026",
+        "category": "Josh Room"
+      },
+      {
+        "command": "joshRoom.saveRoomDraft",
+        "title": "Save Room Draft",
         "category": "Josh Room"
       },
       {
@@ -640,6 +652,14 @@
           "when": "true"
         },
         {
+          "command": "joshRoom.openRoomFile",
+          "when": "true"
+        },
+        {
+          "command": "joshRoom.saveRoomDraft",
+          "when": "resourceScheme == josh-room-draft"
+        },
+        {
           "command": "joshRoom.remove",
           "when": "false"
         },
@@ -821,6 +841,11 @@
           "command": "joshRoom.enter",
           "when": "view == joshRoom.rooms && viewItem == room",
           "group": "2_open@1"
+        },
+        {
+          "command": "joshRoom.openRoomFile",
+          "when": "view == joshRoom.rooms && viewItem =~ /^(room|current-room|logical-jat|catalog-point(-deletable)?|catalog-child-point)$/",
+          "group": "2_open@2"
         },
         {
           "command": "joshRoom.link",

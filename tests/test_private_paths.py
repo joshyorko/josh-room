@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import stat
 from pathlib import Path
 from types import SimpleNamespace
@@ -7,6 +8,18 @@ from types import SimpleNamespace
 import pytest
 
 from josh_room import private_paths
+
+
+@pytest.mark.skipif(os.name != "posix" or not hasattr(os, "memfd_create"), reason="requires Linux memfd")
+def test_anonymous_secret_works_without_python_memfd_wrapper(monkeypatch):
+    monkeypatch.delattr(os, "memfd_create")
+    monkeypatch.delattr(os, "MFD_CLOEXEC")
+    with private_paths.AnonymousSecret.open(b"synthetic\n") as secret:
+        assert secret.read_bytes() == b"synthetic\n"
+        assert not os.get_inheritable(secret.fd)
+        fd = secret.fd
+    with pytest.raises(OSError):
+        os.fstat(fd)
 
 _USER_SID = "S-1-5-21-1000-2000-3000-1001"
 _SYSTEM_SID = "S-1-5-18"

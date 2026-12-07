@@ -11,7 +11,9 @@ const obsolete = /\b(?:Dimension|Snapshot|Logical JAT|Portable JAT|namespace Roo
 test("the palette offers only the Room entry points and all seven JAT Tools", () => {
   const hidden = new Set(contributes.menus.commandPalette.filter(row => row.when === "false").map(row => row.command));
   const palette = contributes.commands.filter(row => !hidden.has(row.command));
-  assert.equal(palette.length, 22);
+  assert.equal(palette.length, 24);
+  assert.equal(contributes.menus.commandPalette.find(row => row.command === "joshRoom.saveRoomDraft").when,
+    "resourceScheme == josh-room-draft");
   assert.equal(palette.filter(row => row.category === "JAT").length, 7);
   assert.ok(hidden.has("joshRoom.showOperation"));
   for (const row of contributes.commands) {

@@ -9,6 +9,56 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+DRAFT_MARKERS = {
+    "original": "Synthetic project a",
+    "catalog": "Synthetic Catalog parent",
+    "durable": "Room draft durability control",
+    "rejected": "Room draft rejection control",
+}
+DRAFT_OUTCOMES = {
+    "committed": "Encrypted draft saved to Room storage",
+    "stale": "Another writer changed this Room edit object",
+    "rejected": "Room storage could not confirm the encrypted write",
+}
+PRODUCT_ACTION_FIELDS = {
+    "toggle": {"label", "checked"},
+    "draft_assert": {"marker", "dirty"},
+    "draft_edit": {"marker"},
+    "draft_save": {"via", "outcome"},
+    "draft_tab": {"index"},
+    "draft_close": set(),
+    "workspace_readme": set(),
+    "workspace_edit": set(),
+    "entry_ready": {"surface"},
+    "workspace_save_ack": set(),
+}
+
+
+def validate_product_action(action):
+    kind = action["kind"]
+    if kind not in PRODUCT_ACTION_FIELDS:
+        return
+    if action.keys() != PRODUCT_ACTION_FIELDS[kind] | {"kind"}:
+        raise ValueError("Unexpected product action fields")
+    if kind == "toggle":
+        label = action["label"]
+        valid = isinstance(label, str) and 0 < len(label) <= 160 and type(action["checked"]) is bool
+    elif kind == "draft_assert":
+        valid = action["marker"] in tuple(DRAFT_MARKERS) and type(action["dirty"]) is bool
+    elif kind == "draft_edit":
+        valid = action["marker"] in ("durable", "rejected")
+    elif kind == "draft_save":
+        valid = action["via"] in ("command", "keyboard") and action["outcome"] in tuple(DRAFT_OUTCOMES)
+    elif kind == "draft_tab":
+        valid = type(action["index"]) is int and action["index"] in (0, 1)
+    elif kind == "entry_ready":
+        valid = action["surface"] in ("selective", "full")
+    else:
+        valid = True
+    if not valid:
+        raise ValueError("Invalid product action")
+
+
 class Ledger:
     def __init__(self, mission, output):
         if mission.get("schema_version") != 1 or mission.get("target") != "task-owned-code-server":

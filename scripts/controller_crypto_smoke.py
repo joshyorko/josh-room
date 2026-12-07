@@ -3,11 +3,59 @@
 
 import hashlib
 import json
+import os
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from josh_room.crypto import _managed_executable, decrypt_file, encrypt_file
+from josh_room.private_paths import protect_private_file
+from josh_room.restic_store import RepositoryInfo, ResticStore, ResticStoreError
+
+
+def _restic_reader_smoke(root: Path, payload: bytes) -> None:
+    """Exercise the admitted artifact's actual reader against a disposable repository."""
+    prefix = Path(sys.prefix)
+    if not (prefix / "josh-room-restic-reader.json").is_file():
+        if os.environ.get("JOSH_ROOM_VERIFY_RESTIC_READER") == "1":
+            raise RuntimeError("artifact is missing its pinned Restic reader")
+        return
+    windows = sys.platform == "win32"
+    tool = prefix / ("Scripts/josh-room-restic.exe" if windows else "bin/josh-room-restic")
+    repository = root / "repository"
+    password = root / "synthetic-password"
+    password.write_text("controller test fixture\n", encoding="ascii")
+    protect_private_file(password)
+    workspace = root / "source"
+    workspace.mkdir()
+    (workspace / "ordinary.txt").write_bytes(payload)
+    (workspace / "directory").mkdir()
+
+    def run(*args):
+        return subprocess.check_output([
+            str(tool), "--repo", str(repository), "--password-file", str(password), "--no-cache", *args,
+        ], cwd=workspace, timeout=45)
+
+    run("init", "--repository-version", "2")
+    run("backup", ".")
+    config = json.loads(run("cat", "config"))
+    point, = json.loads(run("snapshots", "--json"))
+    expected = RepositoryInfo(config["id"], config["version"])
+    with ResticStore(repository=repository, cache_dir=root / "cache", password_file=password) as store:
+        store.bind_exact_reader(expected)
+        snapshot, tree = point["id"], point["tree"]
+        if store.read_snapshot_file(snapshot, tree, "/ordinary.txt", max_bytes=len(payload)) != payload:
+            raise RuntimeError("artifact Restic reader returned unexpected bytes")
+        for target, tree_id, limit in (
+            ("/directory", tree, len(payload)), ("/ordinary.txt", tree, len(payload) - 1),
+            ("/ordinary.txt", "0" * 64, len(payload)),
+        ):
+            try:
+                store.read_snapshot_file(snapshot, tree_id, target, max_bytes=limit)
+            except ResticStoreError:
+                continue
+            raise RuntimeError("artifact Restic reader admitted an invalid recovery request")
 
 
 def _recipient(keygen: Path, identity: Path) -> str:
@@ -48,6 +96,7 @@ def main() -> int:
         size, digest = decrypt_file(encrypted, [identity_one], decrypted)
         if decrypted.read_bytes() != payload or size != len(payload) or digest != hashlib.sha256(payload).hexdigest():
             raise RuntimeError("managed age round trip did not preserve the controller payload")
+        _restic_reader_smoke(root, payload)
     print(json.dumps({"age": str(age), "age_keygen": str(keygen), "ok": True}, sort_keys=True))
     return 0
 

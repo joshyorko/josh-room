@@ -8,7 +8,9 @@ from pathlib import Path
 
 def synchronize(root: Path, *, names: list[str] | None = None) -> list[str]:
     source = root / "src/josh_room"
-    files = [source / name for name in names] if names else sorted(source.glob("*.py"))
+    files = [source / name for name in names] if names else sorted(
+        [*source.glob("*.py"), *source.glob("*.lua")]
+    )
     files.extend([source / "workspace_capture_defaults.json"])
     files.extend(sorted(path for path in (source / "_vendor").rglob("*")
                         if path.suffix in {".py", ".json"} or path.name == "LICENSE"))
@@ -29,11 +31,12 @@ def synchronize(root: Path, *, names: list[str] | None = None) -> list[str]:
             if not target.exists() or target.read_bytes() != content:
                 target.write_bytes(content)
                 changed.append(str(target.relative_to(root)))
-        installer = root / relative / "install_restic.py"
-        content = (root / "scripts/install_restic.py").read_bytes()
-        if not installer.exists() or installer.read_bytes() != content:
-            installer.write_bytes(content)
-            changed.append(str(installer.relative_to(root)))
+        for name in ("install_restic.py", "install_age.py"):
+            installer = root / relative / name
+            content = (root / "scripts" / name).read_bytes()
+            if not installer.exists() or installer.read_bytes() != content:
+                installer.write_bytes(content)
+                changed.append(str(installer.relative_to(root)))
     return changed
 
 

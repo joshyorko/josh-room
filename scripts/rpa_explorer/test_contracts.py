@@ -4,10 +4,40 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contracts import BudgetExceeded, Ledger
+from contracts import BudgetExceeded, Ledger, validate_product_action
 
 
 class ResourceContract(unittest.TestCase):
+    def test_product_actions_admit_only_the_synthetic_editor_contract(self):
+        for action in (
+            {"kind": "toggle", "label": "a", "checked": True},
+            {"kind": "draft_edit", "marker": "durable"},
+            {"kind": "draft_assert", "marker": "original", "dirty": False},
+            {"kind": "draft_save", "via": "keyboard", "outcome": "committed"},
+            {"kind": "draft_save", "via": "command", "outcome": "stale"},
+            {"kind": "draft_tab", "index": 1},
+            {"kind": "draft_close"},
+            {"kind": "entry_ready", "surface": "full"},
+        ):
+            with self.subTest(action=action):
+                validate_product_action(action)
+
+        for action in (
+            {"kind": "toggle", "label": "a", "checked": 1},
+            {"kind": "toggle", "label": "", "checked": True},
+            {"kind": "draft_edit", "marker": "original"},
+            {"kind": "draft_edit", "marker": "durable", "selector": "body"},
+            {"kind": "draft_assert", "marker": "durable", "dirty": "false"},
+            {"kind": "draft_save", "via": "Control+P", "outcome": "committed"},
+            {"kind": "draft_save", "via": "command", "outcome": "whatever"},
+            {"kind": "draft_tab", "index": -1},
+            {"kind": "draft_tab", "index": True},
+            {"kind": "entry_ready", "surface": "local"},
+            {"kind": "workspace_readme", "path": "/somewhere/README.md"},
+        ):
+            with self.subTest(action=action), self.assertRaises(ValueError):
+                validate_product_action(action)
+
     def test_limits_fail_closed_and_keep_uncertain_dispatch_spent(self):
         mission = json.loads(Path(__file__).with_name("mission.json").read_text())
         with tempfile.TemporaryDirectory() as folder:

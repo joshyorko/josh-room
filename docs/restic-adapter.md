@@ -115,6 +115,16 @@ Each tree blob is bounded by the adapter's capture limit, 4 MiB by default.
 A larger directory tree fails closed rather than returning an incomplete
 inventory.
 
+Managed selective editing builds one read command against the checksum-pinned
+Restic 0.19.1 source. The RCC artifact contains the executable, its checksum,
+source and toolchain provenance, and license notices. The command uses Restic's
+native backend and TLS configuration. It opens the repository once, checks
+its ID and format, verifies the full snapshot and tree IDs, and admits only
+the exact regular file within the byte budget. It returns content only after
+checking the complete file. It still loads the repository index and bounds
+the size of each traversed directory tree. Standalone reads continue to use
+the stock Restic commands. Capture and hydration keep their existing runtime.
+
 `restore()` requires a new destination path and delegates staging/promotion
 policy to its caller. `check(read_data=False, read_data_subset=None)` runs only
 `restic check`; the legacy full-read boolean remains supported, or callers may

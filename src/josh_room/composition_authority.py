@@ -31,7 +31,7 @@ from .composition_save_intent import (
     validate_intent_transition,
 )
 from .composition_transaction import canonical
-from .crypto import decrypt, encrypt
+from .crypto import decrypt, decrypt_bytes, encrypt
 from .encryption_domain import physical_bucket_identity
 from .local_store import ObjectRef
 
@@ -65,7 +65,8 @@ def dimension_binding(dimension, domain):
 class CompositionAuthority:
     """Specific S3-compatible encrypted CAS; deliberately no deletion API."""
 
-    def __init__(self, backend, dimension, namespace, material, private_dir, *, receipt_dir=None):
+    def __init__(self, backend, dimension, namespace, material, private_dir, *, receipt_dir=None, memory_only=False):
+        self.backend = backend
         self.client = backend.client
         self.bucket = dimension.bucket
         self.namespace = namespace
@@ -73,6 +74,7 @@ class CompositionAuthority:
         self.binding = dimension_binding(dimension, material.encryption_domain_id)
         self.material = material
         self.private = Path(private_dir)
+        self.memory_only = memory_only
         self.receipt_dir = Path(receipt_dir) if receipt_dir is not None else self.private / "composition-receipts"
         self.recipients = list(
             dict.fromkeys([material.recipient, *material.keyset.recovery_recipients])
@@ -109,15 +111,20 @@ class CompositionAuthority:
         raw, etag = self._read("authority.age")
         if raw is None:
             return None, etag
-        path = self.private / "authority-read.age"
+        body = self._decode(raw, "authority-read.age")
+        self.validate(body)
+        return body, etag
+
+    def _decode(self, raw, filename):
+        if self.memory_only:
+            return json.loads(decrypt_bytes(raw, self.material.identity, LIMIT))
+        path = self.private / filename
         path.write_bytes(raw)
         path.chmod(0o600)
         try:
-            body = json.loads(decrypt(path, [self.material.identity], LIMIT))
+            return json.loads(decrypt(path, [self.material.identity], LIMIT))
         finally:
             path.unlink(missing_ok=True)
-        self.validate(body)
-        return body, etag
 
     def validate(self, body):
         format_name = body.get("format") if isinstance(body, dict) else None
@@ -359,12 +366,4 @@ class CompositionAuthority:
             or hashlib.sha256(raw).hexdigest() != record["ciphertext_sha256"]
         ):
             raise ValueError("composition descriptor is missing or corrupt")
-        path = self.private / "descriptor-read.age"
-        path.write_bytes(raw)
-        path.chmod(0o600)
-        try:
-            return LogicalJat.from_dict(
-                json.loads(decrypt(path, [self.material.identity], LIMIT))
-            )
-        finally:
-            path.unlink(missing_ok=True)
+        return LogicalJat.from_dict(self._decode(raw, "descriptor-read.age"))

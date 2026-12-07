@@ -13,6 +13,8 @@ from hmac import compare_digest
 from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
+from .private_paths import AnonymousSecret
+
 KEYSET_CONTROL_KEY = "control/encryption-keyset.v1.json"
 MIGRATION_JOURNAL_KEY = "control/migration-journal.v1.json"
 CONTROL_KEYS = frozenset({KEYSET_CONTROL_KEY, MIGRATION_JOURNAL_KEY})
@@ -457,12 +459,12 @@ class EncryptionKeyset:
 @dataclass(frozen=True)
 class EncryptionMaterial:
     keyset: EncryptionKeyset
-    identity: Path
+    identity: Path | AnonymousSecret
 
     def __post_init__(self):
         from .crypto import derive_recipient
 
-        identity = Path(self.identity)
+        identity = self.identity if isinstance(self.identity, AnonymousSecret) else Path(self.identity)
         actual_recipient = derive_recipient(identity)
         if actual_recipient != self.keyset.operational_recipient:
             raise ValueError("operational recipient does not match identity")

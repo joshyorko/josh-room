@@ -1030,6 +1030,7 @@ function shellQuote(value) {
 }
 
 function sanitizeControllerArgv(argv) {
+  if (argv[0] === "room-edit") return ["room-edit", argv[1]];
   if (argv[0] === "status" && argv.includes("--workspace")) return ["status", "[local workspace redacted]"];
   if (argv[0] === "recovery" && argv[1] === "observe") return ["recovery", "observe", "[selected file redacted]"];
   if (argv[0] === "composition") return ["composition", "plan", "[local selection redacted]"];
@@ -1127,6 +1128,8 @@ function controllerFailure(result, { controllerExitStatus, controllerStderr } = 
 }
 
 async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, stdinPayload, options = {}) {
+  const roomEdit = args[0] === "room-edit";
+  const pickerPipe = roomEdit && Boolean(options.inventoryHandler);
   const progressDirectory = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-progress-"));
   fs.chmodSync(progressDirectory, 0o700);
   const progressPath = path.join(progressDirectory, "events.jsonl");
@@ -1143,7 +1146,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
     environment = managedRuntime.mergeRuntimeEnvironment(process.env, { ...(runtime.env || {}), JOSH_ROOM_PROGRESS_FILE: progressPath });
     credentialsCleanup = await writeRuntimeCredentials(environment, {
       extensionMode: runtime.mode !== "local-build-fallback" || Boolean(runtime.jatArtifact),
-      authFree: ["status", "agents"].includes(args[0])
+      authFree: roomEdit || ["status", "agents"].includes(args[0])
         || (args[0] === "composition" && ["plan", "inventory", "reconcile"].includes(args[1]))
         || (options.localConfigurationOnly && args[0] === "dimensions" && !args.includes("--with-hierarchy")),
     });
@@ -1155,7 +1158,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
     throw error;
   }
   return new Promise((resolve, reject) => {
-    if (args[0] === "recovery" && args.includes("--include-text")) {
+    if (roomEdit || (args[0] === "recovery" && args.includes("--include-text"))) {
       // Text preview is pipe-only; never put reversible content in runtime receipts.
       delete environment.JOSH_ROOM_RESULT_FILE;
     } else {
@@ -1214,7 +1217,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
       child.stdin.on("error", () => pending?.reject(new Error("Inventory input closed")));
       child.stdout.on("data", (chunk) => {
         buffer += chunk.toString();
-        if (buffer.length > 65536) {
+        if (buffer.length > (pickerPipe ? 3 * 1024 * 1024 : 65536)) {
           pending?.reject(new Error("Inventory response exceeded page budget"));
           terminateChild(child);
           return;
@@ -1229,7 +1232,10 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
           try {
             const value = JSON.parse(line);
             if (value?.ok === false) {
-              const error = new Error("Inventory refused stale, unsafe or unavailable input");
+              const error = new Error(pickerPipe
+                ? (args[1] === "foreground" && value.error === "Another writer changed this Room edit object"
+                  ? value.error : "Room edit could not be verified.")
+                : "Inventory refused stale, unsafe or unavailable input");
               error.recoverable = value.recoverable === true;
               current.reject(error);
             }
@@ -1242,7 +1248,8 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         if (sessionClosed) return reject(new Error("Inventory session closed"));
         if (pending) return reject(new Error("Concurrent inventory request"));
         const frame = JSON.stringify(body) + "\n";
-        if (Buffer.byteLength(frame, "utf8") > 120000) {
+        const limit = pickerPipe ? (args[1] === "foreground" && body.action === "commit" ? 3 * 1024 * 1024 : 8192) : 120000;
+        if (Buffer.byteLength(frame, "utf8") > limit) {
           const error = new Error("Inventory request exceeds frame budget");
           error.recoverable = true;
           return reject(error);
@@ -1255,14 +1262,16 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         child.stdin.end();
       });
     }
+    if (roomEdit) child.stdin?.on("error", () => { /* Process exit and the RCC receipt report failure. */ });
     if (stdinPayload !== undefined) child.stdin.end(stdinPayload);
     let stdout = "";
     let stderr = "";
     let cancelled = Boolean(cancellationToken?.isCancellationRequested);
     const append = (current, chunk) => (current + chunk.toString()).slice(-1024 * 1024);
+    let roomEditOverflow = false;
     const streamBuffers = { stdout: "", stderr: "" };
     const stream = (name, chunk) => {
-      if (name !== "stderr") return;
+      if (roomEdit || name !== "stderr") return;
       const current = streamBuffers[name] + chunk.toString();
       const lines = current.split(/\r?\n/);
       streamBuffers[name] = lines.pop() || "";
@@ -1273,8 +1282,22 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         progressReporter?.event({ stage: "controller", message: sanitized });
       }
     };
-    child.stdout.on("data", (chunk) => { stdout = append(stdout, chunk); stream("stdout", chunk); });
-    child.stderr.on("data", (chunk) => { stderr = append(stderr, chunk); stream("stderr", chunk); });
+    child.stdout.on("data", (chunk) => {
+      if (!roomEdit) {
+        stdout = append(stdout, chunk);
+      } else if (!pickerPipe && !roomEditOverflow) {
+        if (stdout.length + chunk.length > 3 * 1024 * 1024) {
+          stdout = "";
+          roomEditOverflow = true;
+          terminateChild(child);
+        } else {
+          stdout += chunk.toString();
+        }
+      }
+    });
+    child.stderr.on("data", (chunk) => {
+      if (!roomEdit) { stderr = append(stderr, chunk); stream("stderr", chunk); }
+    });
     const cancellation = cancellationToken?.onCancellationRequested(() => {
       cancelled = true;
       cleanup();
@@ -1287,6 +1310,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
     });
     child.on("close", (code) => {
       cancellation?.dispose();
+      if (roomEditOverflow) { cleanup(); reject(new Error("Room edit response exceeded the size limit.")); return; }
       let result;
       const managedController = runtime.mode !== "local-build-fallback" && Boolean(runtime.controllerArtifact);
       let receipt;
@@ -1323,7 +1347,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         cleanup();
         const failure = new Error(String(detail));
         if (Number.isFinite(receiptExit)) failure.receipt_exit_status = receiptExit;
-        failure.stdout = sanitizeControllerText(stdout);
+        if (!roomEdit) failure.stdout = sanitizeControllerText(stdout);
         failure.stderr = sanitizeControllerText(stderr);
         if (Number.isFinite(code)) failure.controller_exit_status = code;
         reject(failure);
@@ -1331,6 +1355,11 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
       }
       if (receiptPresent && receiptExit !== 0) {
         cleanup();
+        if (roomEdit) {
+          try { result = parseControllerOutput(stdout); } catch (_error) { /* Fail closed below. */ }
+          reject(result?.ok === false ? controllerFailure(result) : new Error("Room edit could not be verified."));
+          return;
+        }
         if (result && result.ok === false && args[0] === "workspace-check") {
           resolve({ stdout: JSON.stringify(redactResultDiagnostics(result)), stderr, runtime, controllerExitStatus: code });
         } else if (result && result.ok === false) {
@@ -1360,8 +1389,12 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         return;
       }
       if (code === 0) {
-        resolve({ stdout, stderr, runtime });
+        resolve({ stdout: pickerPipe ? '{"ok":true}' : stdout, stderr, runtime });
       } else {
+        if (roomEdit) {
+          reject(new Error("Room edit could not be verified."));
+          return;
+        }
         const error = new Error(`Josh Room exited with status ${code}`);
         try {
           error.result = redactResultDiagnostics(parseControllerOutput(stdout));
@@ -1393,7 +1426,13 @@ async function runJoshRoom(args, cwd, cancellationToken, progressReporter, stdin
   try {
     const execution = await executeJoshRoom(args, cwd, cancellationToken, progressReporter, stdinPayload, options);
     const { stdout, runtime } = execution;
-    const result = parseControllerOutput(stdout);
+    let result;
+    try {
+      result = parseControllerOutput(stdout);
+    } catch (error) {
+      if (args[0] !== "room-edit") throw error;
+      throw new Error("Room edit returned an invalid response.");
+    }
     // `status` and `workspace-check` return authoritative validation results, including failures.
     if (!result.ok && !["status", "workspace-check"].includes(args[0])) {
       throw controllerFailure(result, {
@@ -1662,6 +1701,7 @@ function setRoomDirty(dirty) {
 const CONTROLLER_MARKER_TEMP = /^\.josh-room\.[a-z0-9_]{8}$/;
 
 function relativeWorkspacePath(uri) {
+  if (uri.scheme && uri.scheme !== "file") return undefined;
   let root;
   try {
     root = activeWorkspace();
@@ -6935,6 +6975,113 @@ function activateNative(context) {
   register(context, "joshRoom.selectDimension", selectDimension);
   register(context, "joshRoom.editStorageSettings", editStorageSettings);
   register(context, "joshRoom.enter", enterRoom);
+  const { createRoomDrafts, SCHEME } = require("./room-drafts");
+  const roomDrafts = createRoomDrafts(vscode, (action, binding, request) => {
+    assertWorkspaceTrusted("open or save a Room draft");
+    return runJoshRoom([
+      "room-edit", action, binding.project, "--dimension", binding.dimension, "--snapshot", binding.snapshot,
+      ...(binding.namespace ? ["--namespace", binding.namespace] : []),
+    ], activeWorkspace(), undefined, undefined, Buffer.from(JSON.stringify(request)), { timeoutMs: 300000 });
+  });
+  context.subscriptions.push(roomDrafts,
+    vscode.workspace.registerFileSystemProvider(SCHEME, roomDrafts.provider, { isCaseSensitive: true }),
+    vscode.workspace.onDidCloseTextDocument(roomDrafts.release));
+  const tabs = vscode.window.tabGroups;
+  if (tabs) {
+    context.subscriptions.push(tabs.onDidChangeTabs(({ closed }) => {
+      for (const tab of closed) {
+        const uri = tab.input?.uri;
+        if (uri?.scheme !== SCHEME) continue;
+        const stillVisible = tabs.all.some(group => group.tabs.some(other =>
+          other.input?.uri?.toString() === uri.toString()));
+        if (!stillVisible) roomDrafts.releaseTab(uri);
+      }
+    }));
+  }
+  register(context, "joshRoom.openRoomFile", async (item) => {
+    if (process.platform !== "linux") throw new Error("Native Room editing currently requires a Linux extension host.");
+    const cwd = activeWorkspace();
+    const supported = (room) => ["minio", "s3"].includes(nativeRegistry.providerKey(room?.provider || room?.dimension?.provider));
+    const bindingFor = (entry) => {
+      if (entry?.kind === "catalog-child-point" && !entry.room?.room_id) {
+        throw new Error("Choose an exact Catalog child recovery point from Rooms.");
+      }
+      const point = catalogSnapshotContext(entry);
+      if (point && supported(point)) return {
+        project: point.project_id, dimension: point.dimension_id, snapshot: point.snapshot_id, namespace: point.namespace,
+      };
+      const room = roomProject(entry);
+      const dimension = explicitDimensionId(room);
+      if (supported(room) && room.id && dimension) return {
+        project: room.id, dimension, snapshot: snapshotIdentity(entry) || "latest",
+      };
+      return undefined;
+    };
+    const preferred = bindingFor(item);
+    const pickerOptions = {
+      title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
+    };
+    const choicesFor = catalog => {
+      const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
+        const binding = bindingFor(room);
+        return binding ? [{ label: roomLabel(room), binding }] : [];
+      });
+      const visit = entry => {
+        if (["catalog-point", "catalog-child-point"].includes(entry.kind)) {
+          const binding = bindingFor(entry);
+          if (binding) choices.push({
+            label: entry.kind === "catalog-child-point"
+              ? `${entry.catalog.display_name || "Catalog Room"} / ${entry.room?.path || "Child Room"}`
+              : entry.catalog.display_name || "Catalog Room",
+            description: `${entry.label} · ${entry.dimension.display_name || binding.dimension}`, binding,
+          });
+        }
+        for (const child of entry.children || []) visit(child);
+      };
+      for (const entry of nativeRegistry.buildProviderTree(catalog)) visit(entry);
+      return choices;
+    };
+    return roomDrafts.openWithLease(
+      async (handle, signal) => {
+        const cancellation = createCancellationController();
+        const cancel = () => cancellation.cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+        try {
+          return await runJoshRoom(["room-edit", "foreground"], cwd, cancellation.token, undefined, undefined, {
+            timeoutMs: 300000,
+            inventoryHandler: read => handle(body => {
+              assertWorkspaceTrusted("open or save a Room draft");
+              return read(body);
+            }),
+          });
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          cancellation.dispose();
+        }
+      },
+      async read => {
+        const select = async binding => {
+          const selected = await roomDrafts.select(binding, (action, point, body) =>
+            read({ action, ...point, namespace: point.namespace ?? null, body }));
+          assertWorkspaceTrusted("open a Room draft");
+          return selected;
+        };
+        if (preferred) return select(preferred);
+        // Room rows already displayed by the extension are navigation only.
+        // The controller reauthenticates the Dimension and the selected pin.
+        const displayed = lastKnownCatalog ? choicesFor(lastKnownCatalog) : [];
+        if (displayed.length) {
+          const refresh = { label: "Refresh Room list", alwaysShow: true };
+          const selection = await vscode.window.showQuickPick([...displayed, refresh], pickerOptions);
+          if (!selection || selection.binding) return selection ? select(selection.binding) : undefined;
+        }
+        const selected = await vscode.window.showQuickPick(choicesFor(await read({ action: "choices" })), pickerOptions);
+        if (selected) return select(selected.binding);
+      },
+    );
+  });
+  register(context, "joshRoom.saveRoomDraft", roomDrafts.saveActive);
   register(context, "joshRoom.link", linkRoom);
   register(context, "joshRoom.repair", repairRoom);
   register(context, "joshRoom.remove", removeRoom);

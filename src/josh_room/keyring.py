@@ -59,6 +59,10 @@ class SecureBackendError(RuntimeError):
     """Raised when no approved native secret authority can be used."""
 
 
+class NativeSecretNotFound(SecureBackendError):
+    """The available native store has no entry matching the requested scope."""
+
+
 class NativeSecretBackendUnavailable(RuntimeError):
     """Native custody is unavailable; callers must not substitute plaintext storage."""
 
@@ -299,7 +303,10 @@ def _validate_field(field: str) -> str:
 def _linux_lookup(profile: str, field: str) -> str:
     result = _run([_SECRET_SERVICE_COMMAND, "lookup", *_secret_attributes(profile, field)])
     value = str(getattr(result, "stdout", "") or "").rstrip("\n")
-    if int(getattr(result, "returncode", 1)) or not value:
+    status = int(getattr(result, "returncode", 1))
+    if status == 1 and not value and not getattr(result, "stderr", ""):
+        raise NativeSecretNotFound("secure secret does not exist")
+    if status or not value:
         raise SecureBackendError("secure secret is unavailable")
     return value
 
@@ -679,6 +686,8 @@ def lookup_room_store_secret(domain_id: str, generation: int) -> str:
         raise NativeSecretBackendUnavailable("OS Secret Service is unavailable")
     try:
         value = secure_lookup(profile, "room-store-secret")
+    except NativeSecretNotFound:
+        raise
     except SecureBackendError as error:
         raise RuntimeError("OS Secret Service Room Store secret is unavailable") from error
     return validate_room_store_secret(value)

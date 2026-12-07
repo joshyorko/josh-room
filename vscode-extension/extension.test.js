@@ -257,6 +257,7 @@ function createVscodeMock(workspaceFolder, textDocuments = [], settings = {}) {
         fire(value) {
           for (const listener of this.listeners) listener(value);
         }
+        dispose() { this.listeners = []; }
       },
       env: {
         clipboard: { writeText: async () => {} },
@@ -289,6 +290,7 @@ function createVscodeMock(workspaceFolder, textDocuments = [], settings = {}) {
         onDidChangeTextDocument() { return { dispose() {} }; },
         onDidSaveTextDocument() { return { dispose() {} }; },
         onDidCloseTextDocument() { return { dispose() {} }; },
+        registerFileSystemProvider() { return { dispose() {} }; },
         onDidRenameFiles() { return { dispose() {} }; },
       },
       window: {
@@ -3074,6 +3076,46 @@ test("a failed Dimension loader leaves the healthy Dimension usable", async () =
   const catalog = await extension.__test__.loadCatalog(root, "Loading test catalog");
   assert.deepEqual(catalog.dimensions.map((dimension) => dimension.id), ["unavailable", "healthy"]);
   assert.deepEqual(catalog.projects.map((project) => project.id), ["healthy-room"]);
+});
+
+test("Open Room File palette uses one controller call for the picker", async (t) => {
+  if (process.platform !== "linux") return t.skip("native Room editing requires Linux");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-native-picker-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { vscode, commandCallbacks, quickPickCalls } = createVscodeMock(root);
+  let choiceRequests = 0;
+  const spawnHarness = createSpawnHarness(({ args, child }) => {
+    assert.deepEqual(args, ["room-edit", "foreground", "--json"]);
+    child.stdin.write = (line) => {
+      assert.deepEqual(JSON.parse(line), { action: "choices" });
+      choiceRequests++;
+      child.stdout.emit("data", Buffer.from(JSON.stringify({
+        ok: true, dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
+          rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }],
+      }) + "\n"));
+    };
+    child.stdin.end = (line) => {
+      assert.deepEqual(JSON.parse(line), { action: "close" });
+      child.closeWith();
+    };
+    return { autoClose: false };
+  });
+  const extension = loadExtension(vscode, spawnHarness.spawn);
+  extension.activate({ extensionPath: root, globalStorageUri: { fsPath: root }, subscriptions: [] });
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")(), "cancelled");
+  assert.equal(spawnHarness.calls.length, 1);
+  assert.match(JSON.stringify(quickPickCalls), /Synthetic Room/);
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")({
+    id: "fixture", dimension: { id: "minio", provider: "minio" },
+  }), "cancelled");
+  assert.equal(spawnHarness.calls.length, 2, "each picker owns one managed lease");
+  assert.equal(choiceRequests, 1, "the selected sidebar Room bypasses the catalog lookup");
+  const rooms = new extension.__test__.HierarchyRoomsProvider();
+  await rooms.setCatalog({ dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
+    rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }] });
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")(), "cancelled");
+  assert.equal(choiceRequests, 1, "displayed Room rows do not require an extra network discovery");
+  assert.match(JSON.stringify(quickPickCalls.at(-1)), /Refresh Room list/);
 });
 
 test("a legacy Dimension loader preserves migration state and action", async () => {
@@ -6678,7 +6720,7 @@ test("MinIO connection editing checks Workspace Trust before credential prompts"
 test("bare age identities are redacted from controller diagnostics", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-age-redaction-test-"));
   const { vscode, statusItem, logLines } = createVscodeMock(root);
-  const secret = "AGE-SECRET-KEY-1Qsynthetic-private-material";
+  const secret = ["AGE", "SECRET", "KEY", crypto.randomBytes(20).toString("hex")].join("-");
   const spawnHarness = createSpawnHarness(() => ({ autoClose: false }));
   const extension = loadExtension(vscode, spawnHarness.spawn);
   extension.__test__.setStatusItem(statusItem);

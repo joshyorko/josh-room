@@ -27,10 +27,22 @@ class Target:
         if self.image != IMAGE and not self.image.startswith("sha256:"):
             raise ValueError("Provider fixture image must be its exact local content ID")
         self.provider = self.image != IMAGE
+        self.performance = os.environ.get("PILOT_PERF_MODE")
+        self.performance_mount = []
+        if self.performance:
+            directory = Path(os.environ["PILOT_PERF_SEED"])
+            if (not self.provider or self.performance not in {"seed", "clone"}
+                    or not directory.is_absolute() or not directory.is_relative_to("/tmp")
+                    or directory.resolve(strict=True) != directory or not directory.is_dir()
+                    or directory.stat().st_uid != os.getuid() or directory.stat().st_mode & 0o077
+                    or (self.performance == "seed" and any(directory.iterdir()))):
+                raise ValueError("Performance seed requires a private disposable fixture directory")
+            self.performance_mount = ["-v", f"{directory}:/pilot-seed:{'ro' if self.performance == 'clone' else 'rw'}",
+                "-e", f"PILOT_PERF_MODE={self.performance}", "-e", "JOSH_ROOM_WORKSPACE_ROOT=/pilot/materialized"]
         self.provenance["image"] = self.image
 
-    def docker(self, *args):
-        process = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120)
+    def docker(self, *args, timeout=120):
+        process = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
         if process.returncode:
             raise RuntimeError(f"Docker {args[0]} failed: {process.stderr[:500]}")
         return process.stdout
@@ -41,6 +53,7 @@ class Target:
             if self.provider:
                 # Save qualification uses a small valid source; discovery keeps its omission fixture.
                 workspace = self.root / "workspace"
+                (workspace / "README.md").write_text("Synthetic Catalog parent\n")
                 for child in ("a", "b"):
                     (workspace / "projects" / child).rename(workspace / child)
                 for directory in ("projects", "deep", "folders", "nonportable:name"):
@@ -50,6 +63,10 @@ class Target:
                 shutil.copyfile(binary, self.root / "minio")
                 (self.root / "minio").chmod(0o700)
                 shutil.copyfile(Path(__file__).with_name("provider_fixture.py"), self.root / "provider_fixture.py")
+                shutil.copyfile(Path(__file__).with_name("draft_fixture.py"), self.root / "draft_fixture.py")
+                if self.performance:
+                    (self.root / "materialized").mkdir(mode=0o700)
+                    shutil.copyfile(Path(__file__).with_name("performance_fixture.py"), self.root / "performance_fixture.py")
             shutil.copyfile(self.vsix, self.root / "candidate.vsix")
             self.provenance["vsix_sha256"] = hashlib.sha256(self.vsix.read_bytes()).hexdigest()
             with zipfile.ZipFile(self.vsix) as archive:
@@ -58,13 +75,13 @@ class Target:
             settings.parent.mkdir(parents=True)
             settings.write_text(json.dumps({"security.workspace.trust.enabled": False,
                 "workbench.startupEditor": "none", "telemetry.telemetryLevel": "off", "update.mode": "none",
-                "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False}))
+                "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False, "files.autoSave": "off"}))
             self.docker("run", "-d", "--name", self.name, "--user", f"{os.getuid()}:{os.getgid()}",
                 "--memory", "2g", "--cpus", "2", "--pids-limit", "512", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "-p", "127.0.0.1::8080", "-v", f"{self.root}:/pilot:Z",
                 "-e", "HOME=/pilot/home", "-e", "XDG_CONFIG_HOME=/pilot/config", "-e", "XDG_CACHE_HOME=/pilot/cache",
                 "-e", "XDG_STATE_HOME=/pilot/state", "-e", "DBUS_SESSION_BUS_ADDRESS=unix:path=/pilot/keyring-runtime/bus",
-                "--entrypoint", "/bin/sh", self.image, "-c",
+                *self.performance_mount, "--entrypoint", "/bin/sh", self.image, "-c",
                 "mkdir -p /pilot/home; if [ -x /usr/bin/gnome-keyring-daemon ]; then "
                 "mkdir -m 700 /pilot/keyring-runtime; dbus-daemon --session --address=unix:path=/pilot/keyring-runtime/bus --fork; "
                 "printf 'synthetic-disposable-unlock\\n' | gnome-keyring-daemon --unlock --components=secrets "
@@ -125,14 +142,42 @@ class Target:
         (self.output / "target.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
 
     def fixture_operation(self, mode):
-        if not self.provider or mode not in {"enroll", "cold_restore", "verify_child"}:
+        if mode == "perf_acquire_jat" and self.performance == "clone":
+            started = time.monotonic()
+            extension = f"/pilot/extensions/joshyorko.josh-room-{self.package['version']}"
+            script = """
+                const extension = process.argv[1];
+                const runtime = require(extension + '/runtime.js');
+                const context = {extensionPath: extension, globalStorageUri:
+                    {fsPath: '/pilot/profile/User/globalStorage/joshyorko.josh-room'}};
+                (async () => {
+                    const rcc = await runtime.ensureManagedJatRcc(context);
+                    const jat = await runtime.ensureJatRuntime(context, undefined, rcc);
+                    process.stdout.write(JSON.stringify({rcc: rcc.version, artifact: jat.artifact, source: jat.sourceSha}));
+                })().catch(error => { process.stderr.write(error.name); process.exitCode = 1; });
+            """
+            receipt = json.loads(self.docker("exec", self.name, "/usr/lib/code-server/lib/node",
+                                            "-e", script, extension, timeout=240))
+            receipt["acquisition_seconds"] = round(time.monotonic() - started, 3)
+            (self.output / "fixture-perf_acquire_jat.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            return receipt
+        performance_operations = {"perf_seed", "perf_calibrate", "perf_open_start", "perf_open_end", "perf_save_start",
+                                  "perf_save_end", "perf_hydrated", "perf_selective", "perf_published", "perf_draft",
+                                  "perf_diagnose_hydrate"}
+        if not self.provider or mode not in ({"enroll", "cold_restore", "verify_child",
+                "ordinary_baseline", "ordinary_verify", "catalog_baseline", "catalog_verify",
+                "split_baseline", "split_verify", "ordinary_seed", "catalog_seed", "split_seed", "runtime_source"}
+                | (performance_operations if self.performance else set())):
             raise ValueError("Synthetic provider operation unavailable")
+        if mode == "perf_seed" and self.performance != "seed":
+            raise ValueError("The sealed provider clone is read-only")
         base = "/pilot/profile/User/globalStorage/joshyorko.josh-room"
         manifest = json.loads((self.root / f"extensions/joshyorko.josh-room-{self.package['version']}/runtime/manifest.json").read_text())
         rcc = f"{base}/runtime/rcc/{manifest['rcc']['version']}/linux-x64/rcc"
         controller = f"/pilot/extensions/joshyorko.josh-room-{self.package['version']}/runtime/controller"
         environment = {"ROBOCORP_HOME": base + "/robocorp", "RCC_HOLOTREE_MODE": "private",
             "PYTHONPATH": controller, "JOSH_ROOM_CONFIG_DIR": base + "/config", "JOSH_ROOM_INSTANCE": base + "/state/josh-room",
+            "JOSH_ROOM_EXTENSION_VERSION": self.package["version"],
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/pilot/keyring-runtime/bus", "JOSH_ROOM_EXTENSION_MODE": "0"}
         flags = [part for key, value in environment.items() for part in ("-e", key + "=" + value)]
         command = [rcc, "--no-build", "env", "exec", "--artifact", manifest["controller"]["environment_artifacts"]["linux-x64"]["digest"],
@@ -150,9 +195,12 @@ class Target:
             filename = "provider-ready.json"
         else:
             self.docker("exec", *flags, self.name, *command)
-            filename = "cold-receipt.json" if mode == "cold_restore" else "hydration-receipt.json"
+            filename = {"cold_restore": "cold-receipt.json", "verify_child": "hydration-receipt.json"}.get(mode, f"fixture-{mode}.json")
         receipt = json.loads((self.root / filename).read_text())
         (self.output / filename).write_text(json.dumps(receipt, indent=2) + "\n")
+        runtime_receipt = f"fixture-{mode}-rcc.json"
+        if (self.root / runtime_receipt).exists():
+            shutil.copyfile(self.root / runtime_receipt, self.output / runtime_receipt)
         return receipt
 
     def __exit__(self, *_):

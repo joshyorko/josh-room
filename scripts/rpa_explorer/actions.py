@@ -5,8 +5,13 @@ import re
 import time
 from pathlib import PurePosixPath
 
+from playwright.sync_api import expect
 from robocorp import browser
+from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, validate_product_action
 from ownership import SessionFence
+
+
+DRAFT_TAB = '.tabs-container .tab[data-resource-name="README.md"]'
 
 
 def read_receipt(page, call):
@@ -34,6 +39,7 @@ class Workbench:
         self.page.locator(".monaco-workbench").wait_for(timeout=60000)
         self.titles = {item["command"]: item["title"] for item in target.package["contributes"]["commands"]}
         self.dispatched_commands = set()
+        self.entry_started = None
         self.fence = SessionFence(target.name, 1, target.provenance["vsix_sha256"], "0" * 64, (target.name,))
 
     def call(self, function, *args, **kwargs):
@@ -50,6 +56,10 @@ class Workbench:
         if command not in self.ledger.mission["commands"]:
             raise ValueError("Command outside mission")
         title = self.titles[command]
+        if command in {"joshRoom.openRoomFile", "joshRoom.enter"}:
+            self.entry_started = time.monotonic()
+        if command == "joshRoom.save":
+            self.workspace_save_started = time.monotonic()
         self.call(self.page.keyboard.press, "F1")
         value = ">" + title
         self.call(self.page.locator(".quick-input-widget input").first.fill, value)
@@ -63,6 +73,76 @@ class Workbench:
         selected = exact.first if exact.count() else self.page.locator(".quick-input-list .monaco-list-row").filter(has_text=label).first
         self.call(selected.click)
         self.transition(label)
+
+    def toggle(self, label, checked):
+        # Checkbox changes leave Quick Input open. Scope to the checkbox itself:
+        # clicking a duplicate label can hit an action or a different row.
+        picker = self.page.locator(".quick-input-widget:visible .quick-input-list")
+        checkbox = picker.locator(".monaco-list-row .monaco-custom-toggle").and_(
+            picker.get_by_role("checkbox", name=label, exact=True))
+        checkbox.wait_for()
+        before = str(not checked).lower()
+        if checkbox.get_attribute("aria-checked") != before:
+            raise AssertionError("Picker checkbox did not start in the opposite state")
+        self.call(checkbox.click)
+        checkbox.and_(picker.locator(f'[aria-checked="{str(checked).lower()}"]')).wait_for()
+
+    def draft_tab(self, state=""):
+        return self.page.locator(f"{DRAFT_TAB}.active{state}")
+
+    def draft_editor(self):
+        # The synthetic file fits within the first viewport. Do not inspect
+        # Monaco models or set editor contents through a hidden API.
+        return self.page.locator('.editor-instance .monaco-editor[data-uri^="josh-room-draft://"][data-uri$="/README.md"]:visible')
+
+    def workspace_editor(self):
+        return self.page.locator('.editor-instance .monaco-editor[data-uri$="/materialized/synthetic-draft-ordinary/README.md"]:visible')
+
+    def editor_line(self, editor, marker):
+        line = re.compile(r"^" + r"\s+".join(map(re.escape, DRAFT_MARKERS[marker].split())) + r"$")
+        editor.locator(".view-line").filter(has_text=line).wait_for()
+
+    def draft_assert(self, marker, dirty):
+        self.draft_tab(".dirty" if dirty else ":not(.dirty)").wait_for()
+        self.editor_line(self.draft_editor(), marker)
+
+    def edit(self, editor, marker):
+        self.call(editor.locator(".view-line").first.click)
+        self.call(self.page.keyboard.press, "Control+End")
+        self.call(self.page.keyboard.insert_text, DRAFT_MARKERS[marker])
+        self.call(self.page.keyboard.press, "Enter")
+
+    def draft_edit(self, marker):
+        self.draft_tab(":not(.dirty)").wait_for()
+        self.edit(self.draft_editor(), marker)
+        self.draft_assert(marker, True)
+
+    def draft_save(self, via, outcome):
+        self.draft_tab(".dirty").wait_for()
+        self.draft_editor().wait_for()
+        toasts = self.page.locator(".notifications-toasts .notification-list-item")
+        success = toasts.filter(has_text=DRAFT_OUTCOMES["committed"])
+        notice = toasts.filter(has_text=DRAFT_OUTCOMES[outcome])
+        # A previously displayed toast cannot satisfy a second save assertion.
+        success.wait_for(state="hidden")
+        if outcome != "committed":
+            notice.wait_for(state="hidden")
+        started = time.monotonic()
+        if via == "command":
+            self.command("joshRoom.saveRoomDraft")
+        else:
+            self.call(self.page.keyboard.press, "Control+s")
+        notice.wait_for(timeout=60000)
+        acknowledged = time.monotonic()
+        committed = outcome == "committed"
+        self.draft_tab(":not(.dirty)" if committed else ".dirty").wait_for()
+        if not committed and success.is_visible():
+            raise AssertionError("Rejected save emitted a success notice")
+        timing = {"draft_save_outcome": outcome, "via": via,
+                  "save_to_notice_seconds": round(acknowledged - started, 3)}
+        if self.entry_started is not None:
+            timing["open_command_to_notice_seconds"] = round(acknowledged - self.entry_started, 3)
+        self.fixture_receipts.append(timing)
 
     def folder(self, path):
         parsed = PurePosixPath(path)
@@ -79,7 +159,7 @@ class Workbench:
                 return input?.value.replace(/\\/$/, '') === path &&
                     [...widget.querySelectorAll('.monaco-list-row')].some(row => row.innerText.trim() === '..');
             }""", arg=path)
-        self.call(widget.get_by_role("button", name="OK", exact=True).click)
+        self.call(widget.get_by_role("button", name=re.compile(r"^(OK|Save this folder)$")).click)
         box.wait_for(state="hidden")
 
     def observe(self, batch):
@@ -101,11 +181,59 @@ class Workbench:
 
     def action(self, action):
         self.ledger.admit(action)
+        validate_product_action(action)
         kind = action["kind"]
         if kind == "command":
             self.command(action["command"])
         elif kind == "choose":
             self.choose(action["label"])
+        elif kind == "toggle":
+            self.toggle(action["label"], action["checked"])
+        elif kind == "draft_assert":
+            self.draft_assert(action["marker"], action["dirty"])
+        elif kind == "draft_edit":
+            self.draft_edit(action["marker"])
+        elif kind == "draft_save":
+            self.draft_save(action["via"], action["outcome"])
+        elif kind == "draft_tab":
+            tabs = self.page.locator(DRAFT_TAB)
+            expect(tabs).to_have_count(2, timeout=20000)
+            self.call(tabs.nth(action["index"]).click)
+            tabs.nth(action["index"]).and_(self.draft_tab()).wait_for()
+            self.draft_editor().wait_for()
+        elif kind == "draft_close":
+            tab = self.draft_tab(":not(.dirty)")
+            self.draft_editor().wait_for()
+            tabs = self.page.locator(DRAFT_TAB)
+            count = tabs.count()
+            self.call(tab.locator(".tab-actions .action-label.codicon-close-small").click)
+            expect(tabs).to_have_count(count - 1)
+        elif kind in {"entry_ready", "workspace_readme", "workspace_edit", "workspace_save_ack"}:
+            if not self.target.performance:
+                raise ValueError("Action requires the matched performance fixture")
+            if kind == "workspace_readme":
+                self.page.wait_for_url(re.compile(r"folder=.*synthetic-draft-ordinary"), timeout=60000)
+                self.call(self.page.locator(".explorer-folders-view").get_by_text("README.md", exact=True).click)
+            elif kind == "entry_ready":
+                surface = action["surface"]
+                editor = self.draft_editor() if surface == "selective" else self.workspace_editor()
+                self.editor_line(editor, "original")
+                assert self.entry_started is not None
+                self.fixture_receipts.append({"entry_surface": surface,
+                    "palette_to_editable_seconds": round(time.monotonic() - self.entry_started, 3)})
+            elif kind == "workspace_edit":
+                editor = self.workspace_editor()
+                self.editor_line(editor, "original")
+                self.edit(editor, "durable")
+                self.draft_tab(".dirty").wait_for()
+                self.call(self.page.keyboard.press, "Control+s")
+                self.draft_tab(":not(.dirty)").wait_for()
+                self.editor_line(editor, "durable")
+            else:
+                status = self.page.locator(".statusbar-item").filter(has_text="Synthetic Draft Ordinary")
+                status.filter(has=self.page.locator(".codicon-pass")).wait_for(timeout=60000)
+                self.fixture_receipts.append({"workspace_save_to_notice_seconds":
+                    round(time.monotonic() - self.workspace_save_started, 3)})
         elif kind == "folder":
             self.folder(action["path"])
         elif kind == "text":

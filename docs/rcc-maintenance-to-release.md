@@ -41,11 +41,16 @@ the generated PR description.
 
 ## RCC v18.20.0 adoption
 
-The controller source uses RCC provider schema v1 with Rattler for native
-packages and pip for PyPI packages. The `rcc-provider-plan-v1` dependency guard
-prevents older RCC releases from attempting to solve that plan. Rattler disables
-Conda link scripts. The candidate build solves the source plan and verifies that
-the new platform freezes retain the provider order.
+The published controller baseline uses Rattler and pip. The UV-native candidate
+uses RCC's guarded schema-v1 `uv-runtime` and `uv` providers. RCC stages Python
+3.13.11 and the same direct application requirements. The build hook verifies
+the official age 1.3.1 archive and installs `age` and `age-keygen` in the managed
+prefix. The controller build checks the normalized freeze against declared
+providers, versions, requirements, and hooks before exporting the artifact.
+
+Promotion requires freshly generated Linux and Windows freezes, verified
+archives and consumer pins, and the normal installed and release gates. The
+published artifacts remain the active pins until that promotion.
 
 The [published JAT v0.1.24 runtime](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.24-jat-runtime)
 uses RCC v18.20.0. The controller source must reach `main` before maintenance

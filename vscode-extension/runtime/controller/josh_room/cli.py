@@ -705,10 +705,18 @@ def build_parser() -> argparse.ArgumentParser:
     enter = commands.add_parser("enter")
     enter.add_argument("project", nargs="?")
     enter.add_argument("--snapshot", default="latest")
-    enter.add_argument("--ide", choices=("vscode-insiders", "vscode", "terminal"), default="vscode-insiders")
+    enter.add_argument("--ide", choices=("vscode-insiders", "vscode", "terminal", "nvim"), default="vscode-insiders")
+    enter.add_argument("--path", help="Edit one saved Room Store text file on demand with --ide nvim")
     enter.add_argument("--backend", choices=("local", "r2", "minio", "s3"), default="r2")
     enter.add_argument("--dimension")
     _json_option(enter)
+    room_edit = commands.add_parser("room-edit")
+    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session", "foreground"))
+    room_edit.add_argument("project", nargs="?")
+    room_edit.add_argument("--dimension")
+    room_edit.add_argument("--snapshot", default="latest")
+    room_edit.add_argument("--namespace")
+    _json_option(room_edit)
     serve = commands.add_parser("serve")
     serve.add_argument("project")
     serve.add_argument("--snapshot", default="latest")
@@ -745,7 +753,7 @@ def build_parser() -> argparse.ArgumentParser:
         _json_option(command)
     room_store = commands.add_parser("room-store")
     room_store_commands = room_store.add_subparsers(dest="room_store_command", required=True)
-    for action in ("verify", "optimize", "reconcile"):
+    for action in ("verify", "optimize", "reconcile", "prepare-edit"):
         room_store_action = room_store_commands.add_parser(action)
         room_store_action.add_argument("--dimension", required=True)
         if action == "verify":
@@ -753,6 +761,10 @@ def build_parser() -> argparse.ArgumentParser:
             room_store_action.add_argument("--read-data-subset")
         elif action == "optimize":
             room_store_action.add_argument("--confirm", action="store_true")
+        elif action == "prepare-edit":
+            room_store_action.add_argument("project")
+            room_store_action.add_argument("--snapshot", required=True)
+            room_store_action.add_argument("--path", action="append", required=True)
         _json_option(room_store_action)
     jat = commands.add_parser("jat")
     jat_commands = jat.add_subparsers(dest="jat_command", required=True)
@@ -891,6 +903,41 @@ def main(argv=None):
         return _exit_code(result)
     initialize_system_trust()
     args = build_parser().parse_args(argv)
+    if args.command == "room-edit":
+        from .instant_edit import EditError, managed_edit
+
+        try:
+            with sigterm_cancellation():
+                if sys.platform != "linux" or not args.json:
+                    raise EditError("Native Room editing requires Linux and the managed JSON transport")
+                if args.edit_action in {"choices", "session", "foreground"}:
+                    if args.project or args.dimension or args.namespace or args.snapshot != "latest":
+                        raise EditError("Room file choices do not accept a recovery point")
+                    if args.edit_action != "choices":
+                        return _room_file_session(_instance_root(), sys.stdin.buffer,
+                                                  foreground=args.edit_action == "foreground")
+                    result = _room_file_choices(_instance_root())
+                else:
+                    if not args.project or not args.dimension:
+                        raise EditError("Room editing requires a Room and a Dimension")
+                    result = managed_edit(
+                        _instance_root(), _effective_dimension(args), args.project,
+                        args.snapshot, args.edit_action, sys.stdin.buffer, namespace=args.namespace,
+                    )
+        except CLICancelled:
+            result = {"ok": False, "error": "Room edit cancelled"}
+            print(json.dumps(result))
+            return 130
+        except EditError as error:
+            result = {"ok": False, "error": str(error)}
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+            result = {"ok": False, "error": "Room edit could not be verified"}
+        response = json.dumps(result)
+        if len(response) >= 3 * 1024 * 1024:
+            result = {"ok": False, "error": "Room edit response exceeded the size limit"}
+            response = json.dumps(result)
+        print(response)
+        return _exit_code(result)
     if args.command == "homebrew":
         import tarfile
 
@@ -942,18 +989,23 @@ def main(argv=None):
                     return _exit_code(preflight)
                 runtime_loaded = False
                 scoped_minio = _uses_minio_encryption(args)
+                on_demand_edit = args.command == "enter" and args.ide == "nvim"
+                published_edit = on_demand_edit and scoped_minio
+                prepare_edit = args.command == "room-store" and args.room_store_command == "prepare-edit"
                 identity_free_commands = {"auth", "setup", "status", "workspace", "workspace-check", "encryption", "device", "harvest", "hook", "view"}
-                identity_context = nullcontext() if args.command in identity_free_commands or scoped_minio else _identity_environment()
+                identity_context = nullcontext() if args.command in identity_free_commands or scoped_minio or on_demand_edit else _identity_environment()
                 with _provider_error_boundary(args), identity_context:
                     if args.command not in identity_free_commands and not scoped_minio:
                         runtime_loaded = load_runtime_session()
-                    with _selected_encryption_environment(args, instance) if scoped_minio else nullcontext() as selected_material:
+                    with _selected_encryption_environment(args, instance) if scoped_minio and not published_edit else nullcontext() as selected_material:
                         if selected_material is not None:
                             args._selected_encryption_material = selected_material
                         if _requires_oauth(args):
                             if not load_runtime_session(require_r2=True):
                                 raise _r2_authorization_required()
-                        elif _requires_encryption(args) and args.command != "dimensions" and not runtime_loaded and not _encryption_material_ready():
+                        elif (_requires_encryption(args) and args.command != "dimensions" and not runtime_loaded
+                              and not published_edit and not (prepare_edit and selected_material is not None)
+                              and not _encryption_material_ready()):
                             raise _encryption_authorization_required()
                         result = dispatch(args, instance)
             except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -1191,6 +1243,10 @@ def _selected_encryption_environment(args, instance: Path):
         with _encryption_material_environment(material):
             yield material
         return
+    if args.command == "room-store" and args.room_store_command == "prepare-edit":
+        with ExitStack() as identity_scope:
+            yield resolve_encryption_material(selected, backend, allow_initialize=False, identity_scope=identity_scope)
+        return
     def resolve_selected(identity_path):
         return resolve_encryption_material(selected, backend, identity_path=identity_path, allow_initialize=False)
 
@@ -1244,6 +1300,7 @@ def _open_room_store_context(
     writable: bool = False,
     dimension_id: str | None = None,
     material=None,
+    anonymous_password: bool = False,
 ):
     dimension = (
         DimensionRegistry(private_config() or {}).select(dimension_id)
@@ -1261,6 +1318,7 @@ def _open_room_store_context(
         material,
         project_id=project_id,
         snapshot_id=snapshot_id,
+        **({"anonymous_password": True} if anonymous_password else {}),
     ) as context:
         yield context
 
@@ -2951,6 +3009,28 @@ def dispatch(args, instance: Path) -> dict:
     if args.command == "hydrate":
         return hydrate_command(args, instance)
     if args.command == "enter":
+        path = getattr(args, "path", None)
+        if args.ide == "nvim":
+            if sys.platform != "linux" or getattr(args, "json", False) or not os.isatty(0) or not os.isatty(1):
+                raise ValueError("On-demand editing requires a Linux terminal")
+            if not args.project:
+                raise ValueError("On-demand editing requires a Room ID")
+            from .instant_edit import (
+                edit_from_snapshot,
+                editor_executable,
+                open_published_edit,
+                run_instant_edit,
+            )
+
+            executable = editor_executable()
+            dimension = _effective_dimension(args)
+            if dimension is not None and dimension.provider in {"minio", "s3"}:
+                with open_published_edit(instance, dimension, args.project, args.snapshot) as edit:
+                    return run_instant_edit(edit, executable, path)
+            with _open_room_store_context(args, instance, project_id=args.project, snapshot_id=args.snapshot, anonymous_password=True) as context:
+                return run_instant_edit(edit_from_snapshot(context), executable, path)
+        if path is not None:
+            raise ValueError("--path requires --ide nvim")
         backend = _backend_for_args(args, instance)
         project = args.project or choose_project(instance, backend)
         destination = _workspace_root() / project
@@ -3025,8 +3105,22 @@ def dispatch(args, instance: Path) -> dict:
                     return Recovery(context).diff(args.path, other=Recovery(other), include_text=args.include_text)
             return run_recovery(context, args)
     if args.command == "room-store":
-        config = private_config() or {}
-        dimension = DimensionRegistry(config).select(args.dimension)
+        if args.room_store_command == "prepare-edit":
+            from .instant_edit import edit_from_snapshot
+
+            if args.snapshot == "latest":
+                raise ValueError("Preparing Room entry files requires an exact snapshot ID")
+            dimension = _effective_dimension(args)
+            if dimension is None or dimension.provider not in {"minio", "s3"}:
+                raise ValueError("Preparing Room entry files requires a MinIO or S3 Dimension")
+            with _open_room_store_context(
+                args, instance, project_id=args.project, snapshot_id=args.snapshot, anonymous_password=True,
+            ) as context:
+                edit = edit_from_snapshot(context)
+                paths = tuple(dict.fromkeys(args.path))
+                for path in paths:
+                    edit.prepare(path)
+                return {"ok": True, "snapshot_id": args.snapshot, "prepared_count": len(paths)}
         with _open_room_store_context(args, instance) as context:
             if args.room_store_command == "verify":
                 return verify_room_store(
@@ -3188,6 +3282,95 @@ def _dimension_metadata(dimension_id, dimension):
     if dimension.encryption_domain_id is not None:
         result["encryption_domain_id"] = dimension.encryption_domain_id
     return result
+
+
+def _room_file_choices(instance):
+    from .instant_edit import EditError, room_file_hierarchy
+
+    dimensions = []
+    unavailable = False
+    for _, dimension in DimensionRegistry(private_config() or {}):
+        if dimension.provider not in {"minio", "s3"}:
+            continue
+        try:
+            hierarchy = room_file_hierarchy(instance, dimension)
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
+            unavailable = True
+            continue
+        for room in hierarchy["rooms"]:
+            room["jats"] = [row for row in room["jats"] if row.get("snapshot_id") == room["latest"]]
+        dimensions.append(hierarchy)
+    if unavailable and not dimensions:
+        raise EditError("Room file choices are unavailable")
+    return {"ok": True, "dimensions": dimensions, "offer_synthetic_r2": False, "partial": unavailable}
+
+
+def _room_file_session(instance, stream, *, foreground=False):
+    """Bounded picker and optional one-shot commit. Recheck authority on every operation."""
+    from io import BytesIO
+
+    from .instant_edit import EditError, managed_edit
+
+    binding = None
+    opened_file = None
+    commit_attempted = False
+    sent_choices = False
+    opened = False
+    for _ in range(131 if foreground else 129):
+        limit = 3 * 1024 * 1024 if opened_file and not commit_attempted else 8192
+        line = stream.readline(limit + 1)
+        if not line:
+            return 2
+        if len(line) > limit or not line.endswith(b"\n"):
+            return 2
+        try:
+            req = json.loads(line)
+            if req == {"action": "close"}:
+                return 0
+            action = req["action"]
+            if req == {"action": "choices"} and not sent_choices and binding is None:
+                result = _room_file_choices(instance)
+                sent_choices = True
+            elif (
+                action in {"list", "open"} and (sent_choices or foreground) and not opened
+                or action == "commit" and opened_file and not commit_attempted
+            ):
+                if action == "commit":
+                    commit_attempted = True
+                if set(req) != {"action", "project", "dimension", "snapshot", "namespace", "body"}:
+                    raise ValueError("Invalid picker request")
+                project, dim, snapshot, namespace = (req[k] for k in ("project", "dimension", "snapshot", "namespace"))
+                if not all(isinstance(v, str) and 0 < len(v) <= 128 for v in (project, dim, snapshot)):
+                    raise ValueError("Invalid picker binding")
+                if namespace is not None and (not isinstance(namespace, str) or len(namespace) != 32):
+                    raise ValueError("Invalid picker namespace")
+                if binding is not None and binding != (project, dim, snapshot, namespace):
+                    raise EditError("Room file selection changed its recovery point")
+                dimension = DimensionRegistry(private_config() or {}).select(dim)
+                body = req["body"]
+                if action == "commit" and (body["path"], body["version"], dimension) != opened_file:
+                    raise EditError("Room draft differs from the opened file or Dimension")
+                result = managed_edit(instance, dimension, project, snapshot, action,
+                                      BytesIO(json.dumps(body).encode()), namespace=namespace)
+                binding = (project, dim, result["snapshot_id"], namespace)
+                if action == "open":
+                    opened = True
+                    if foreground:
+                        opened_file = (body["path"], result["version"], dimension)
+            else:
+                raise EditError("This picker only opens one Room file")
+        except EditError as error:
+            result = {"ok": False, "error": str(error)}
+        except (BotoCoreError, ClientError, IndexError, KeyError, OSError, RuntimeError, ValueError, TypeError,
+                subprocess.SubprocessError):
+            result = {"ok": False, "error": "Room edit could not be verified"}
+        response = json.dumps(result)
+        if len(response) >= 3 * 1024 * 1024:
+            response = '{"ok":false,"error":"Room edit response exceeded the size limit"}'
+        print(response, flush=True)
+        if commit_attempted:
+            return 0
+    return 2
 
 
 def _dimension_hierarchy(instance, dimension, backend):

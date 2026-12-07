@@ -31,7 +31,7 @@ jobs:
           version=$(jq -er '.rcc.version' vscode-extension/runtime/controller-artifact-manifest.json)
           url=$(jq -er '.rcc.platforms["linux-x64"].url' vscode-extension/runtime/controller-artifact-manifest.json)
           sha=$(jq -er '.rcc.platforms["linux-x64"].sha256' vscode-extension/runtime/controller-artifact-manifest.json)
-          [[ "$version" =~ ^v18\.19\.[0-9]+$ ]]
+          [[ "$version" =~ ^v18\.(19\.[0-9]+|20\.0)$ ]]
           [[ "$url" == "https://github.com/joshyorko/rcc/releases/download/$version/rcc-linux64" ]]
           [[ "$sha" =~ ^[0-9a-f]{64}$ ]]
           curl --fail --location --proto '=https' --tlsv1.2 "$url" -o "$RUNNER_TEMP/rcc-linux64"
@@ -71,7 +71,7 @@ jobs:
           $pin = $manifest.rcc.platforms.'win32-x64'
           $url = $pin.url
           $sha = $pin.sha256
-          if ($version -notmatch '^v18\.19\.[0-9]+$') { throw 'The manifest has an unexpected RCC version.' }
+          if ($version -notmatch '^v18\.(19\.[0-9]+|20\.0)$') { throw 'The manifest has an unexpected RCC version.' }
           if ($url -ne "https://github.com/joshyorko/rcc/releases/download/$version/rcc-windows64.exe") { throw 'Windows RCC URL is not version-bound.' }
           if ($sha -notmatch '^[0-9a-f]{64}$') { throw 'The Windows RCC manifest checksum is invalid.' }
           $rcc = Join-Path $env:RUNNER_TEMP 'rcc-windows64.exe'

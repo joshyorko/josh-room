@@ -436,3 +436,13 @@ def test_packaged_controller_python_file_sets_are_byte_identical_and_importable(
         )
         assert result.returncode == 0, result.stderr
         assert str(packaged_root) in result.stdout
+
+
+def test_uv_controller_freeze_preserves_declaration():
+    root = Path(__file__).resolve().parents[1] / "vscode-extension/runtime/controller"
+    declared = builder_module._read_yaml(root / "conda.yaml")
+    locked = builder_module._read_yaml(root / "environment_linux_amd64_freeze.yaml")
+    builder_module.validate_freeze(declared, locked)
+    locked["rcc"]["layers"][0]["packages"] = ["python=3.13.10"]
+    with pytest.raises(ValueError, match="declared layers"):
+        builder_module.validate_freeze(declared, locked)

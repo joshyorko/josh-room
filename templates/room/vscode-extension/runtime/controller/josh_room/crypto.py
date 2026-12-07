@@ -7,6 +7,8 @@ import sys
 import tempfile
 from pathlib import Path
 
+from .private_paths import AnonymousSecret
+
 MAX_DECRYPTED_SIZE = 8 * 1024 * 1024 * 1024 + 2 * 1024 * 1024
 
 
@@ -104,15 +106,21 @@ def generate_identity(output: Path) -> Path:
     return output
 
 
-def derive_recipient(identity: Path) -> str:
+def _identity_input(identity: Path | AnonymousSecret) -> tuple[str, tuple[int, ...]]:
+    if isinstance(identity, AnonymousSecret):
+        return identity.subprocess_path, (identity.fd,)
+    return _identity(Path(identity))[1], ()
+
+
+def derive_recipient(identity: Path | AnonymousSecret) -> str:
     """Derive the public recipient without exposing private identity material."""
-    identity = Path(identity)
-    _identity(identity)
+    identity_path, descriptors = _identity_input(identity)
     try:
         process = subprocess.run(
-            [str(_managed_executable("age-keygen")), "-y", str(identity)],
+            [str(_managed_executable("age-keygen")), "-y", identity_path],
             capture_output=True,
             check=False,
+            pass_fds=descriptors,
         )
     except OSError as error:
         raise CryptoError("managed age-keygen is unavailable") from error
@@ -167,7 +175,7 @@ def encrypt_file(source: Path, recipients: list[str], output: Path) -> None:
         temp.unlink(missing_ok=True)
 
 
-def decrypt(path: Path, identity_paths: list[Path], max_bytes: int = MAX_DECRYPTED_SIZE) -> bytes:
+def decrypt(path: Path, identity_paths: list[Path | AnonymousSecret], max_bytes: int = MAX_DECRYPTED_SIZE) -> bytes:
     fd, output_name = tempfile.mkstemp(prefix=".age-compat.", dir=path.parent)
     os.close(fd)
     output = Path(output_name)
@@ -178,19 +186,37 @@ def decrypt(path: Path, identity_paths: list[Path], max_bytes: int = MAX_DECRYPT
         output.unlink(missing_ok=True)
 
 
+def decrypt_bytes(ciphertext: bytes, identity: Path | AnonymousSecret, limit: int) -> bytes:
+    if len(ciphertext) > limit:
+        raise CryptoError("encrypted input exceeds the memory limit")
+    identity_path, descriptors = _identity_input(identity)
+    result = subprocess.run(
+        [str(_managed_executable("age")), "--decrypt", "-i", identity_path],
+        input=ciphertext, capture_output=True, timeout=30, check=False, pass_fds=descriptors,
+    )
+    if result.returncode or len(result.stdout) > limit:
+        raise CryptoError("age could not decrypt the bounded input")
+    return result.stdout
+
+
 def decrypt_file(
-    path: Path, identity_paths: list[Path], output: Path, max_bytes: int = MAX_DECRYPTED_SIZE
+    path: Path, identity_paths: list[Path | AnonymousSecret], output: Path, max_bytes: int = MAX_DECRYPTED_SIZE
 ) -> tuple[int, str]:
     identity_args = []
+    descriptors = []
     for identity in identity_paths:
-        identity_args += _identity(identity)
+        identity_path, identity_fds = _identity_input(identity)
+        identity_args.extend(["-i", identity_path])
+        descriptors.extend(identity_fds)
     args = [str(_managed_executable("age")), "--decrypt", *identity_args]
     output.parent.mkdir(parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(prefix=f".{output.name}.", dir=output.parent)
     os.close(fd)
     temp = Path(temp_name)
     try:
-        proc = subprocess.run([*args, "-o", str(temp), str(path)], capture_output=True, check=False)
+        proc = subprocess.run(
+            [*args, "-o", str(temp), str(path)], capture_output=True, check=False, pass_fds=descriptors,
+        )
         if proc.returncode:
             raise CryptoError(proc.stderr.decode(errors="replace"))
         if temp.stat().st_size > max_bytes:
