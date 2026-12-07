@@ -107,9 +107,8 @@ def _descriptor(authority, state, room, snapshot):
     return record, descriptor
 
 
-@contextmanager
-def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *, read_only=False):
-    """Resolve a committed Catalog recovery point in its own encrypted repository."""
+def resolve_catalog_snapshot(namespace, room, snapshot, authority):
+    """Authenticate the exact committed Catalog recovery point."""
     _identifier(snapshot)
     envelope, _, state = _open(authority, namespace)
     body = state.to_dict()
@@ -120,11 +119,20 @@ def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store
     if not any((pin['room_id'], pin['logical_jat_id'], pin['descriptor_sha256'])
                == (room, snapshot, record['ciphertext_sha256']) for pin in pins):
         raise ValueError('selected Catalog recovery point is not committed')
+    if record['repository_id'] != envelope['repository_id']:
+        raise ValueError('Catalog snapshot repository differs')
+    return envelope, Catalog.from_body(body['dimension_catalog']), record, descriptor
+
+
+@contextmanager
+def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *, read_only=False):
+    """Resolve a committed Catalog recovery point in its own encrypted repository."""
+    envelope, catalog, record, descriptor = resolve_catalog_snapshot(namespace, room, snapshot, authority)
     with store_factory(envelope['secret']) as store:
         repository = store.open_existing(read_only=True) if read_only else store.open_existing()
         if repository.repository_id != envelope['repository_id']:
             raise ValueError('Catalog snapshot repository differs')
-        yield SimpleNamespace(project_id=room, catalog=Catalog.from_body(body['dimension_catalog']),
+        yield SimpleNamespace(project_id=room, catalog=catalog,
             store=store, private_dir=private, material=authority.material, dimension=dimension,
             repository_info=repository, selected_record=record, selected_descriptor=descriptor)
 

@@ -4,6 +4,7 @@ import io
 import json
 import shutil
 import subprocess
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -82,8 +83,6 @@ def edit_session(tmp_path):
 
 
 def test_managed_controller_commits_a_pinned_version_across_requests(edit_session, monkeypatch, tmp_path):
-    from contextlib import contextmanager
-
     edit, storage, path, original, _offline = edit_session
     record = edit().record
 
@@ -117,6 +116,55 @@ def test_managed_controller_commits_a_pinned_version_across_requests(edit_sessio
     with pytest.raises(EditError, match="Another writer"):
         request("commit", body)
     assert request("open", {"path": path}) == {**committed, "text_b64": edited}
+
+
+def test_catalog_commit_checks_pin_without_preparing_the_payload_store(edit_session, monkeypatch, tmp_path):
+    new_edit, storage, path, original, _offline = edit_session
+    ordinary = new_edit()
+    record = ordinary.record
+    namespace = "f" * 32
+    catalog = InstantEdit(ordinary.objects, record, None, namespace=namespace)
+    catalog.open_files[path] = (hashlib.sha256(original.encode()).hexdigest(), None)
+    version = catalog.version(path)
+    authority = SimpleNamespace(backend=ordinary.objects.backend)
+    admitted = True
+
+    @contextmanager
+    def runtime(_instance, _dimension, _material, actual_namespace, *, authority_only, memory_only):
+        assert (actual_namespace, authority_only, memory_only) == (namespace, True, True)
+        yield authority, None, None
+
+    def resolve(actual_namespace, room, snapshot, actual_authority):
+        assert (actual_namespace, room, snapshot, actual_authority) == (
+            namespace, record["room_id"], record["snapshot_id"], authority,
+        )
+        if not admitted:
+            raise ValueError("selected Catalog recovery point is not committed")
+        return None, None, record, None
+
+    monkeypatch.setattr("josh_room.instant_edit._create_backend", lambda *_args: authority.backend)
+    monkeypatch.setattr("josh_room.instant_edit.resolve_encryption_material", lambda *_args, **_kwargs: object())
+    monkeypatch.setattr("josh_room.composition_lifecycle.provider_runtime", runtime)
+    monkeypatch.setattr("josh_room.composition_updates.resolve_catalog_snapshot", resolve)
+    monkeypatch.setattr("josh_room.instant_edit.EditObjects", lambda *_args: ordinary.objects)
+
+    def commit():
+        frame = {"path": path, "version": version, "text_b64": base64.b64encode(b"saved\n").decode()}
+        return managed_edit(
+            tmp_path, SimpleNamespace(provider="minio"), record["room_id"], record["snapshot_id"],
+            "commit", io.BytesIO(json.dumps(frame).encode()), namespace=namespace,
+        )
+
+    admitted = False
+    with pytest.raises(ValueError, match="not committed"):
+        commit()
+    draft_keys = [key for key in storage.objects if "/draft/" in key]
+    assert draft_keys == []
+    admitted = True
+    result = commit()
+    assert result["ok"] and result["version"] != version
+    with pytest.raises(EditError, match="Another writer"):
+        commit()
 
 
 def test_catalog_drafts_bind_namespace_and_do_not_alias_room_drafts(edit_session):

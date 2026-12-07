@@ -344,7 +344,7 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str):
 
 
 @contextmanager
-def open_managed_edit(instance, dimension, project, snapshot, namespace=None):
+def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *, commit_only=False):
     if namespace is None:
         with open_published_edit(instance, dimension, project, snapshot) as edit:
             yield edit
@@ -352,7 +352,7 @@ def open_managed_edit(instance, dimension, project, snapshot, namespace=None):
 
     from .composition_authority import namespace_prefix
     from .composition_lifecycle import provider_runtime
-    from .composition_updates import open_catalog_snapshot
+    from .composition_updates import open_catalog_snapshot, resolve_catalog_snapshot
 
     namespace_prefix(namespace)
     if snapshot == "latest":
@@ -363,8 +363,13 @@ def open_managed_edit(instance, dimension, project, snapshot, namespace=None):
             dimension, backend, allow_initialize=False, identity_scope=scope,
         )
         authority, factory, private = scope.enter_context(provider_runtime(
-            instance, dimension, material, namespace, memory_only=True,
+            instance, dimension, material, namespace, memory_only=True, authority_only=commit_only,
         ))
+        if commit_only:
+            _, _, record, _ = resolve_catalog_snapshot(namespace, project, snapshot, authority)
+            yield InstantEdit(EditObjects(authority.backend, material), record, None, namespace=namespace)
+            return
+
         context = scope.enter_context(open_catalog_snapshot(
             dimension, namespace, project, snapshot, authority, factory, private, read_only=True,
         ))
@@ -395,7 +400,7 @@ def managed_edit(instance, dimension, project, snapshot, action, stream, *, name
         raise
     except (KeyError, TypeError, ValueError):
         raise EditError("Invalid Room edit request") from None
-    with open_managed_edit(instance, dimension, project, snapshot, namespace) as edit:
+    with open_managed_edit(instance, dimension, project, snapshot, namespace, commit_only=action == "commit") as edit:
         result = {"ok": True, "snapshot_id": edit.record["snapshot_id"]}
         if action == "list":
             if path != ".":
