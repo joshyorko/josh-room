@@ -5,6 +5,7 @@ import re
 import time
 from pathlib import PurePosixPath
 
+from playwright.sync_api import expect
 from robocorp import browser
 from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, validate_product_action
 from ownership import SessionFence
@@ -185,8 +186,7 @@ class Workbench:
             self.draft_save(action["via"], action["outcome"])
         elif kind == "draft_tab":
             tabs = self.page.locator(DRAFT_TAB)
-            if tabs.count() != 2:
-                raise AssertionError("Stale-writer control requires exactly two draft tabs")
+            expect(tabs).to_have_count(2, timeout=20000)
             self.call(tabs.nth(action["index"]).click)
             tabs.nth(action["index"]).and_(self.draft_tab()).wait_for()
             self.draft_editor().wait_for()
@@ -196,7 +196,6 @@ class Workbench:
             tabs = self.page.locator(DRAFT_TAB)
             count = tabs.count()
             self.call(tab.locator(".tab-actions .action-label.codicon-close-small").click)
-            from playwright.sync_api import expect
             expect(tabs).to_have_count(count - 1)
         elif kind == "folder":
             self.folder(action["path"])
