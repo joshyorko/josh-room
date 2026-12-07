@@ -6,6 +6,7 @@ import ctypes
 import errno as errno_module
 import os
 import stat
+import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -26,7 +27,21 @@ class AnonymousSecret:
     @staticmethod
     @contextmanager
     def open(data: bytes) -> Iterator[AnonymousSecret]:
-        fd = os.memfd_create("josh-room", os.MFD_CLOEXEC)
+        if sys.platform != "linux":
+            raise OSError("Anonymous Room credentials require Linux")
+        native = getattr(os, "memfd_create", None)
+        if native is not None:
+            fd = native("josh-room", os.MFD_CLOEXEC)
+        else:
+            # Some managed CPython builds omit the wrapper while Linux libc provides it.
+            create = getattr(ctypes.CDLL(None, use_errno=True), "memfd_create", None)
+            if create is None:
+                raise OSError("Anonymous Room credentials are unavailable")
+            create.argtypes = [ctypes.c_char_p, ctypes.c_uint]
+            create.restype = ctypes.c_int
+            fd = create(b"josh-room", 1)  # Linux MFD_CLOEXEC
+            if fd < 0:
+                raise OSError(ctypes.get_errno(), "Could not open a private memory file")
         try:
             os.fchmod(fd, 0o600)
             if os.write(fd, data) != len(data):
