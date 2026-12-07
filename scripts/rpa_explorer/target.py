@@ -129,7 +129,7 @@ class Target:
     def fixture_operation(self, mode):
         if not self.provider or mode not in {"enroll", "cold_restore", "verify_child",
                 "ordinary_baseline", "ordinary_verify", "catalog_baseline", "catalog_verify",
-                "split_baseline", "split_verify", "runtime_source"}:
+                "split_baseline", "split_verify", "ordinary_seed", "catalog_seed", "split_seed", "runtime_source"}:
             raise ValueError("Synthetic provider operation unavailable")
         base = "/pilot/profile/User/globalStorage/joshyorko.josh-room"
         manifest = json.loads((self.root / f"extensions/joshyorko.josh-room-{self.package['version']}/runtime/manifest.json").read_text())
@@ -137,6 +137,7 @@ class Target:
         controller = f"/pilot/extensions/joshyorko.josh-room-{self.package['version']}/runtime/controller"
         environment = {"ROBOCORP_HOME": base + "/robocorp", "RCC_HOLOTREE_MODE": "private",
             "PYTHONPATH": controller, "JOSH_ROOM_CONFIG_DIR": base + "/config", "JOSH_ROOM_INSTANCE": base + "/state/josh-room",
+            "JOSH_ROOM_EXTENSION_VERSION": self.package["version"],
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/pilot/keyring-runtime/bus", "JOSH_ROOM_EXTENSION_MODE": "0"}
         flags = [part for key, value in environment.items() for part in ("-e", key + "=" + value)]
         command = [rcc, "--no-build", "env", "exec", "--artifact", manifest["controller"]["environment_artifacts"]["linux-x64"]["digest"],

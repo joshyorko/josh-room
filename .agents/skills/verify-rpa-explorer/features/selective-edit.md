@@ -7,8 +7,12 @@ control, toggle only `a` and verify the published child before driving the draft
 lane. Full Enter and Save Room are separate whole-workspace operations. Their
 command admission alone does not qualify them.
 
+If publication UI is blocked, use the corresponding `fixture/<scope>_seed`
+after enrollment. It publishes real synthetic storage through the installed
+managed controller. Record publication as fixture setup and UI Save separately.
+
 Use the ordinary, catalog, or split `fixture/<scope>_baseline` after publication,
-with the public recovery receipt copied for Catalog. Select the Room or exact
+with the public recovery receipt copied for a UI-published Catalog. Select the Room or exact
 Catalog recovery point through **Open Room File** and acknowledge the first-use
 plaintext backup notice. Choose `README.md` from the visible file list or the
 visible path prompt. The split case selects the parent and the `a` child

@@ -6,6 +6,7 @@ this process/keyring and no real provider or inherited host configuration exists
 import hashlib
 import json
 import os
+import re
 import secrets
 import subprocess
 import sys
@@ -23,7 +24,13 @@ DIMENSION = "pilot-synthetic"
 def cli(*args):
     result = subprocess.run([sys.executable, "-m", "josh_room", *args, "--json"], capture_output=True, text=True, timeout=180)
     if result.returncode:
-        raise RuntimeError("Fixture CLI failed: " + "/".join(args[:2]))
+        try:
+            failure = json.loads(result.stdout)
+        except ValueError:
+            failure = {}
+        codes = [value for field in ("error", "error_code", "stage") if isinstance(value := failure.get(field), str)
+                 and re.fullmatch(r"[a-z0-9-]{1,64}", value)] if isinstance(failure, dict) else []
+        raise RuntimeError(f"Fixture CLI failed: {'/'.join(args[:2])} (exit {result.returncode}, {', '.join(codes)})")
     return json.loads(result.stdout)
 
 
@@ -114,12 +121,46 @@ def verify_child():
     print(json.dumps(receipt))
 
 
+def publish_draft_fixture(scope):
+    """Seed fixed synthetic inputs. This receipt does not qualify UI Save."""
+    if scope == "ordinary":
+        from josh_room.auth import resolve_encryption_material
+        from josh_room.cli import _scoped_encryption_material
+        from josh_room.config import persisted_config, resolve_dimension
+        from josh_room.room_store_bridge import _create_backend, save_room_store
+        instance = Path(os.environ["JOSH_ROOM_INSTANCE"])
+        dimension = resolve_dimension(persisted_config(), DIMENSION)
+        assert dimension.provider == "minio" and dimension.endpoint == "http://127.0.0.1:19400"
+        backend = _create_backend(dimension, instance)
+        def resolve(identity):
+            return resolve_encryption_material(dimension, backend, allow_initialize=False, identity_path=identity)
+        with _scoped_encryption_material(instance, resolve) as material:
+            saved = save_room_store(instance, dimension, "synthetic-draft-ordinary", ROOT / "workspace/a", material,
+                                    components=[], display_name="Synthetic Draft Ordinary")
+        receipt = {field: saved[field] for field in ("dimension_id", "project_id", "snapshot_id")}
+    else:
+        namespace = "c" * 32 if scope == "catalog" else "d" * 32
+        name = "Synthetic Zero Catalog" if scope == "catalog" else "Synthetic Split Catalog"
+        arguments = ["--workspace", str(ROOT / "workspace"), "--namespace", namespace, "--dimension", DIMENSION,
+                     "--parent-room", "catalog-" + namespace, "--parent-name", name,
+                     "--preserve-content", "--assign", ".=parent"]
+        if scope == "split":
+            arguments.extend(["--assign", "a=child"])
+        plan = cli("composition", "capture-plan", *arguments)
+        saved = cli("composition", "save", *arguments, "--approve", plan["approval_sha256"])
+        receipt = {"dimension_id": DIMENSION, **{field: saved[field] for field in ("namespace", "parent_room_id", "parent_snapshot_id")}}
+        (ROOT / "fixture-catalog-publication.json").write_text(json.dumps(receipt))
+    (ROOT / f"fixture-{scope}_seed.json").write_text(json.dumps({**receipt, "publication": "managed synthetic fixture"}))
+
+
 if __name__ == "__main__":
     try:
         mode = sys.argv[1]
         operations = {"enroll": enroll, "cold_restore": cold_restore, "verify_child": verify_child}
         if mode in operations:
             operations[mode]()
+        elif mode in {"ordinary_seed", "catalog_seed", "split_seed"}:
+            publish_draft_fixture(mode.removesuffix("_seed"))
         else:
             from draft_fixture import evidence
             evidence(mode)

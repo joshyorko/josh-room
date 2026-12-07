@@ -47,7 +47,10 @@ def published(client, scope):
         authority = download(client, "catalog.jroom.age")
         catalog = decrypt(authority)
     else:
-        receipt = json.loads((ROOT / "ui-recovery-receipt.json").read_text())
+        publication = ROOT / "ui-recovery-receipt.json"
+        if not publication.exists():
+            publication = ROOT / "fixture-catalog-publication.json"
+        receipt = json.loads(publication.read_text())
         assert receipt["dimension_id"] == DIMENSION
         namespace = receipt["namespace"]
         assert re.fullmatch(r"[a-z0-9-]{1,100}", namespace)

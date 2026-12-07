@@ -147,7 +147,7 @@ class Workbench:
                 return input?.value.replace(/\\/$/, '') === path &&
                     [...widget.querySelectorAll('.monaco-list-row')].some(row => row.innerText.trim() === '..');
             }""", arg=path)
-        self.call(widget.get_by_role("button", name="OK", exact=True).click)
+        self.call(widget.get_by_role("button", name=re.compile(r"^(OK|Save this folder)$")).click)
         box.wait_for(state="hidden")
 
     def observe(self, batch):
