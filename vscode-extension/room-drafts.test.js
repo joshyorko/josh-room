@@ -176,9 +176,13 @@ test("closing a tab retires its lease and a new tab saves independently", async 
     finished.resolve();
   }, read => f.drafts.select(binding(), (action, _point, body) => read({ action, body })));
   const old = f.document();
+  // VS Code can retain the clean document model after the last tab closes.
+  f.drafts.releaseTab(old.uri);
+  await finished.promise;
+  assert.equal(Buffer.from(f.drafts.provider.readFile(old.uri)).toString(), "base\n");
   f.documents.splice(f.documents.indexOf(old), 1);
   f.drafts.release(old);
-  await finished.promise;
+  await new Promise(resolve => setImmediate(resolve));
   assert.throws(() => f.drafts.provider.readFile(old.uri), /missing/);
   await f.drafts.open(binding());
   const doc = f.document();

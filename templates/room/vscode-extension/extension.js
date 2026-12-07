@@ -6986,6 +6986,18 @@ function activateNative(context) {
   context.subscriptions.push(roomDrafts,
     vscode.workspace.registerFileSystemProvider(SCHEME, roomDrafts.provider, { isCaseSensitive: true }),
     vscode.workspace.onDidCloseTextDocument(roomDrafts.release));
+  const tabs = vscode.window.tabGroups;
+  if (tabs) {
+    context.subscriptions.push(tabs.onDidChangeTabs(({ closed }) => {
+      for (const tab of closed) {
+        const uri = tab.input?.uri;
+        if (uri?.scheme !== SCHEME) continue;
+        const stillVisible = tabs.all.some(group => group.tabs.some(other =>
+          other.input?.uri?.toString() === uri.toString()));
+        if (!stillVisible) roomDrafts.releaseTab(uri);
+      }
+    }));
+  }
   register(context, "joshRoom.openRoomFile", async (item) => {
     if (process.platform !== "linux") throw new Error("Native Room editing currently requires a Linux extension host.");
     const cwd = activeWorkspace();

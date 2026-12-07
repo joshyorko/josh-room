@@ -256,8 +256,13 @@ function createRoomDrafts(vscode, request) {
     });
   }
 
+  function releaseTab(uri) {
+    const file = files.get(uri?.authority);
+    if (file && file.uri.toString() === uri.toString()) file.lease?.close();
+  }
+
   return { provider, select, show, openWithLease, async open(binding) { return show(await select(binding)); },
-    saveActive, release, dispose() {
+    saveActive, release, releaseTab, dispose() {
       disposed = true;
       activeLease?.cancel();
       files.clear();
