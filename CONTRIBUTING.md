@@ -91,6 +91,33 @@ link to retained workflow evidence. Confirm that the checkout used for
 verification is the checkout named by the evidence. Source provenance and
 functional correctness are separate claims; record evidence for both.
 
+## Retain evidence across interruptions
+
+Choose a caller-configurable, private, durable run directory outside Git and
+outside disposable target scratch. On Linux, prefer the explicitly selected
+`JOSH_ROOM_VERIFICATION_ROOT`, or a directory under the XDG state home (default
+`$HOME/.local/state`). Verify that the selected filesystem actually survives a
+reboot; a path spelling alone is not a durability guarantee. Do not hardcode a
+machine-specific absolute path or assume the system temporary directory is
+persistent. If no suitable location is available, report the retention blocker.
+
+Keep the exact candidate identity, sanitized receipts, relevant logs, reports,
+and evidence digests in the durable run directory. Checkpoint each completed
+scenario before starting another expensive operation or handing work to another
+agent. Keep task-owned containers, profiles, inboxes and transient credentials
+isolated and disposable. Reuse verified immutable runtime/package artifacts
+through existing cache mechanisms where available; do not share mutable test
+profiles, credentials or RCC homes between concurrent missions. Retained
+artifacts must satisfy the existing evidence budgets and privacy rules; do not
+archive real secrets, private workspace content or unreviewed diagnostic dumps.
+
+After interruption, verify the retained receipt hashes, candidate and runtime
+identity, and actual cleanup before trusting a completed scenario. Mark missing
+or interrupted evidence as incomplete; replay only affected scenarios in a
+fresh session. Never resume a stale receiver lease or relabel reconstructed
+transcript notes as original receipts. Record the retained evidence location in
+the handoff and PR, using synthetic or relative paths in public documentation.
+
 For cross-platform source-integrity checks, account for platform checkout
 representations such as line endings and file modes. State which representation
 the check verifies. Do not claim portability from one platform's run.

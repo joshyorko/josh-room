@@ -50,7 +50,9 @@ workflow, then dogfood that workflow with
 candidate and its managed runtime. Use the existing RCC robot, not a new harness.
 
 Report the exact candidate, executed runtime, observed UI result, and verified
-postcondition. A CLI/Neovim benchmark, passing unit tests, packaging or managed
+postcondition. Retain sanitized evidence at a configurable, private, reboot-safe
+location and checkpoint completed scenarios as described in CONTRIBUTING.md;
+disposable target scratch is not the only copy of qualification evidence. A CLI/Neovim benchmark, passing unit tests, packaging or managed
 runtime acquisition alone is not installed-extension qualification. If a required
 UI path or prerequisite is missing, report it as a gap and the feature as not
 UI-qualified; do not substitute an easier surface or fake a pass. Explicitly

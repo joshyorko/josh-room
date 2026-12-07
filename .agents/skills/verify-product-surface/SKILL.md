@@ -17,16 +17,19 @@ description: Route user-facing Josh Room design, implementation, performance and
 3. Read [verify-rpa-explorer](../verify-rpa-explorer/SKILL.md) and its feature map
    directly. Use existing RCC robot tasks and supported typed actions. Check
    prerequisites, candidate binding, budgets and cleanup before executing.
-   In particular inspect the mission command allowlist and fixture/action
-   coverage: the present Catalog pilot does not admit native Enter or Save Room.
-   Missing coverage is an explicit blocker, not permission to use CLI evidence.
+   In particular inspect the current mission command allowlist and fixture/action
+   coverage. Command admission alone does not qualify a workflow, and a passing
+   Catalog scenario does not prove native Enter or Save. Missing coverage is an
+   explicit blocker, not permission to use CLI evidence.
 
 ## Evidence gate
 
 - Package and install the exact candidate; retain source SHA plus worktree
   fingerprint if dirty, VSIX digest, installed-file checks, executed controller
   source identity and actual RCC/JAT environment pins. A controller artifact's
-  build-source SHA is not necessarily the VSIX's executed source.
+  build-source SHA is not necessarily the VSIX's executed source. Follow the
+  durable evidence and interruption rules in [CONTRIBUTING.md](../../../CONTRIBUTING.md)
+  and the explorer's launch instructions; checkpoint completed scenarios.
 - Exercise the affected visible workflow; verify semantic UI results AND
   underlying data/pin/recovery postconditions with synthetic fixtures. Measure
   end-to-end latency at the actual user boundary when performance is the goal.

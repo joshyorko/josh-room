@@ -24,10 +24,9 @@ substitute an unavailable model. These instructions apply to all agent harnesses
 ## Coverage preflight
 
 Read `scripts/rpa_explorer/mission.json`, `actions.py`, `target.py` and the
-feature map before starting. The current mission admits nine commands and
-covers scoped Catalog workflows. Native `joshRoom.enter` and `joshRoom.save`
-are not admitted; general editor editing is not yet a qualified action. A
-passing Catalog scenario cannot qualify those operations. Report unsupported
+feature map before starting. Derive command and action coverage from the current
+contract rather than a fixed command count. A passing Catalog scenario cannot
+qualify unrelated Enter, Save or editor operations. Report unsupported
 workflows as NOT RUN with the exact command/fixture/action gap (blocked by
 harness coverage). If the task authorizes extending the harness, keep the
 existing narrow typed actions and session fences, run relevant contract/safety
@@ -35,12 +34,16 @@ checks, and update the feature map only after observed evidence.
 
 ## Launch
 
-Check disk space. Create TASK_ROOT with `mktemp -d /tmp/codex-room-verify-XXXXXX`.
+Check disk space and choose the private, durable run directory described in
+[CONTRIBUTING.md](../../../CONTRIBUTING.md#retain-evidence-across-interruptions).
+Use the configurable launch paths in the [explorer README](../../../scripts/rpa_explorer/README.md).
+Keep TASK_ROOT as disposable scratch and RUN_ROOT as the retained run directory.
 Package the unchanged product using its existing `vscode-extension` npm package
-command into TASK_ROOT/candidate.vsix. Set PILOT_VSIX, ROBOCORP_HOME to the task's
-rcc-home, and PILOT_OUTPUT to a fresh output directory. Existing Docker access,
-host Google Chrome and access to pinned runtime artifacts are prerequisites.
-Never change host configuration to satisfy them.
+command at PILOT_VSIX; place PILOT_OUTPUT and TASK_LOG under RUN_ROOT. Use a
+fresh task-private ROBOCORP_HOME and inbox. Reuse only digest-verified immutable
+artifacts through existing caches. Existing Docker access, host Google Chrome
+and access to pinned runtime artifacts are prerequisites. Never change host
+configuration to satisfy them.
 
 From repo root run `rcc run -r scripts/rpa_explorer/robot.yaml -t verify_selection --silent`
 for deterministic baseline verification. For adaptive exploration, create a
@@ -71,8 +74,11 @@ accepted by the browser action contract.
 ## Evidence
 
 PILOT_STATE supplies compact semantic states, counters, receiver binding and
-receipt references. Keep full screenshots/DOM, product output and Robocorp logs
-in PILOT_OUTPUT, loading only needed evidence. surface.json inventories every
+receipt references. Keep sanitized screenshots/DOM, product output and Robocorp
+logs in durable PILOT_OUTPUT, loading only needed evidence. After each completed
+scenario checkpoint the ledger, receipts, candidate/runtime identities, digests
+and scoped verdict in RUN_ROOT. Checkpoint partial observations as incomplete
+if the mission is still open; do not claim finalized cleanup or replayability. surface.json inventories every
 manifest command, view, menu and setting. Invoked does not mean passed. Verify
 visible reviews/results and restored bytes/Git/pins separately. Provider setup
 is synthetic fixture provisioning. CLI cold parent restoration is distinct
@@ -83,11 +89,13 @@ provider stub, hidden setter or chooser injection is allowed.
 
 Submit `send.py --stop`; await the actual exit, target.json cleanup fields and
 finalized artifact budget. The runner removes only its container, listener and
-private profile/scratch. Retain sanitized evidence before deleting TASK_ROOT and
-generated output/__pycache__. Remove only images/build artifacts this task made.
-Never prune unrelated resources. SIGTERM raises through cleanup; SIGKILL cannot
-promise cleanup. Evidence survives at the retained report location named by the
-run, not in the disposable target.
+private profile/scratch. Retain and verify the sanitized evidence in RUN_ROOT
+before deleting TASK_ROOT and generated output/__pycache__. Remove only
+images/build artifacts this task made. Never prune unrelated resources. SIGTERM
+raises through cleanup; SIGKILL cannot promise cleanup. On reboot or interruption,
+verify retained digests and cleanup, then replay incomplete scenarios in a fresh
+session rather than reviving the old receiver. Include the durable report
+location and exact candidate in handoffs; do not retain credentials or real data.
 
 ## Helpers and feature map
 

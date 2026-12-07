@@ -74,12 +74,39 @@ and final replies. Full Robocorp logs are measured separately after finalization
 
 ## Launch, doctor and drive
 
-Follow `.agents/skills/verify-rpa-explorer/SKILL.md` and its feature map. Set
-TASK_ROOT to a single private `mktemp -d /tmp/codex-room-explorer-XXXXXX` root.
-Package the candidate using the existing `vscode-extension` npm package command.
-Set PILOT_VSIX, PILOT_OUTPUT (fresh path), ROBOCORP_HOME (task-private), PILOT_INBOX
-(empty task directory), and TASK_LOG (task file). Start through the execution
-tool and retain its session handle:
+Follow `.agents/skills/verify-rpa-explorer/SKILL.md` and its feature map.
+Use separate disposable scratch and durable evidence directories, following
+[CONTRIBUTING.md](../../CONTRIBUTING.md#retain-evidence-across-interruptions).
+On Linux, the following is an example of resolving caller-configurable paths,
+not a required product configuration or a machine-specific location:
+
+```sh
+umask 077
+# Select a private filesystem that persists across reboot. Validate the
+# directory's ownership, permissions and absence of unsafe symlinks first.
+VERIFICATION_ROOT="${JOSH_ROOM_VERIFICATION_ROOT:-${XDG_STATE_HOME:-$HOME/.local/state}/josh-room/verification}"
+mkdir -p -- "$VERIFICATION_ROOT"
+RUN_ROOT=$(mktemp -d "$VERIFICATION_ROOT/run.XXXXXXXX")
+TASK_ROOT=$(mktemp -d)
+export PILOT_VSIX="$RUN_ROOT/candidate.vsix"
+export PILOT_OUTPUT="$RUN_ROOT/output"
+export ROBOCORP_HOME="$TASK_ROOT/rcc-home"
+export PILOT_INBOX="$TASK_ROOT/inbox"
+TASK_LOG="$RUN_ROOT/task.log"
+mkdir -m 700 -- "$ROBOCORP_HOME" "$PILOT_INBOX"
+```
+
+Require an absolute, user-owned, private verification root on a durable
+filesystem; reject unsafe overrides and use the platform state-directory
+convention elsewhere. The system temporary directory is fine for disposable
+TASK_ROOT and the target's scratch, but not as the only retained evidence copy.
+Package the candidate using the existing `vscode-extension` npm package command
+at PILOT_VSIX. Use a fresh output directory for every mission (allocate another
+RUN_ROOT for a new mission); record the candidate SHA/digest, exact runtime and
+harness provenance, and checkpoint sanitized evidence after each scenario.
+Reuse digest-verified immutable tool/runtime downloads through existing cache
+mechanisms where supported, not another mission's mutable RCC home or profile.
+Start through the execution tool and retain its session handle:
 
 ```sh
 rcc run -r scripts/rpa_explorer/robot.yaml -t explore_batches --silent > "$TASK_LOG" 2>&1
@@ -166,9 +193,11 @@ optional transport; native UI still executes via RCC/Robocorp Browser.
 ## Cleanup and limits
 
 Only owned container/listener/private target scratch is removed automatically.
-Retain sanitized receipts before deleting TASK_ROOT, generated output and pycache;
-remove only task-created images/build artifacts. No broad pruning. SIGKILL cannot
-promise cleanup. All 54 manifest commands plus views/menus/settings are inventoried;
+Keep sanitized receipts and their digests in RUN_ROOT; verify retention before
+deleting TASK_ROOT, generated output and pycache. Remove only task-created
+images/build artifacts. No broad pruning. SIGKILL cannot promise cleanup. After
+interruption, validate completed evidence and actual cleanup; start a fresh
+receiver for missing scenarios and never restore a stale inbox/lease. All 54 manifest commands plus views/menus/settings are inventoried;
 invoked commands are not all qualified workflows. Provider cancellation audits,
 multi-provider/platform matrices, all components, native cold parent discovery,
 and latest Dakota product fixes remain explicit gaps.
