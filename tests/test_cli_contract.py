@@ -899,6 +899,35 @@ def test_room_file_session_pins_one_selection_and_disallows_writes(monkeypatch, 
     assert cli._room_file_session(tmp_path, BytesIO(b"")) == 2
 
 
+@pytest.mark.parametrize("override", [None, "snapshot", "namespace", "path", "version", "dimension-config"])
+def test_foreground_session_admits_only_the_opened_draft(monkeypatch, capsys, tmp_path, override):
+    from io import BytesIO
+    from josh_room import instant_edit
+
+    calls = []
+    namespace = "1" * 32
+    binding = {"project": "synthetic", "dimension": "synthetic-minio", "snapshot": "pin", "namespace": namespace}
+    configurations = iter(["verified", "changed" if override == "dimension-config" else "verified"])
+    monkeypatch.setattr(cli, "private_config", dict)
+    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: SimpleNamespace(select=lambda _: next(configurations)))
+
+    def edit(_instance, dimension, room, pin, action, stream, *, namespace):
+        calls.append((dimension, room, pin, action, json.load(stream), namespace))
+        return {"ok": True, "snapshot_id": "pin", "version": "opened"}
+
+    monkeypatch.setattr(instant_edit, "managed_edit", edit)
+    opened = {**binding, "action": "open", "body": {"path": "README.md"}}
+    commit = {**binding, "action": "commit", "body": {"path": "README.md", "version": "opened", "text_b64": "YQ=="}}
+    if override in {"snapshot", "namespace"}:
+        commit[override] = "2" * 32
+    if override in {"path", "version"}:
+        commit["body"][override] = "changed"
+    stream = BytesIO("".join(json.dumps(frame) + "\n" for frame in [opened, commit, commit]).encode())
+    assert cli._room_file_session(tmp_path, stream, foreground=True) == 0
+    assert [json.loads(line)["ok"] for line in capsys.readouterr().out.splitlines()] == [True, override is None]
+    assert [call[3] for call in calls] == (["open", "commit"] if override is None else ["open"])
+
+
 def test_extension_controller_returns_stable_encryption_authorization_required_result(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("JOSH_ROOM_EXTENSION_MODE", "1")
     monkeypatch.setattr("josh_room.cli.initialize_system_trust", lambda: None)

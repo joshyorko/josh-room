@@ -3083,10 +3083,12 @@ test("Open Room File palette uses one controller call for the picker", async (t)
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-native-picker-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const { vscode, commandCallbacks, quickPickCalls } = createVscodeMock(root);
+  let choiceRequests = 0;
   const spawnHarness = createSpawnHarness(({ args, child }) => {
-    assert.deepEqual(args, ["room-edit", "session", "--json"]);
+    assert.deepEqual(args, ["room-edit", "foreground", "--json"]);
     child.stdin.write = (line) => {
       assert.deepEqual(JSON.parse(line), { action: "choices" });
+      choiceRequests++;
       child.stdout.emit("data", Buffer.from(JSON.stringify({
         ok: true, dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
           rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }],
@@ -3106,7 +3108,8 @@ test("Open Room File palette uses one controller call for the picker", async (t)
   assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")({
     id: "fixture", dimension: { id: "minio", provider: "minio" },
   }), "cancelled");
-  assert.equal(spawnHarness.calls.length, 1, "the selected sidebar Room bypasses the picker lookup");
+  assert.equal(spawnHarness.calls.length, 2, "each picker owns one managed lease");
+  assert.equal(choiceRequests, 1, "the selected sidebar Room bypasses the catalog lookup");
 });
 
 test("a legacy Dimension loader preserves migration state and action", async () => {

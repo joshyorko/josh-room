@@ -711,7 +711,7 @@ def build_parser() -> argparse.ArgumentParser:
     enter.add_argument("--dimension")
     _json_option(enter)
     room_edit = commands.add_parser("room-edit")
-    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session"))
+    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session", "foreground"))
     room_edit.add_argument("project", nargs="?")
     room_edit.add_argument("--dimension")
     room_edit.add_argument("--snapshot", default="latest")
@@ -910,11 +910,12 @@ def main(argv=None):
             with sigterm_cancellation():
                 if sys.platform != "linux" or not args.json:
                     raise EditError("Native Room editing requires Linux and the managed JSON transport")
-                if args.edit_action in {"choices", "session"}:
+                if args.edit_action in {"choices", "session", "foreground"}:
                     if args.project or args.dimension or args.namespace or args.snapshot != "latest":
                         raise EditError("Room file choices do not accept a recovery point")
-                    if args.edit_action == "session":
-                        return _room_file_session(_instance_root(), sys.stdin.buffer)
+                    if args.edit_action != "choices":
+                        return _room_file_session(_instance_root(), sys.stdin.buffer,
+                                                  foreground=args.edit_action == "foreground")
                     result = _room_file_choices(_instance_root())
                 else:
                     if not args.project or not args.dimension:
@@ -3304,20 +3305,23 @@ def _room_file_choices(instance):
     return {"ok": True, "dimensions": dimensions, "offer_synthetic_r2": False, "partial": unavailable}
 
 
-def _room_file_session(instance, stream):
-    """Bounded read-only picker pipe. Every file operation rechecks current authority."""
+def _room_file_session(instance, stream, *, foreground=False):
+    """Bounded picker and optional one-shot commit. Recheck authority on every operation."""
     from io import BytesIO
 
     from .instant_edit import EditError, managed_edit
 
     binding = None
+    opened_file = None
+    commit_attempted = False
     sent_choices = False
     opened = False
-    for _ in range(129):
-        line = stream.readline(8193)
+    for _ in range(131 if foreground else 129):
+        limit = 3 * 1024 * 1024 if opened_file and not commit_attempted else 8192
+        line = stream.readline(limit + 1)
         if not line:
             return 2
-        if len(line) > 8192:
+        if len(line) > limit or not line.endswith(b"\n"):
             return 2
         try:
             req = json.loads(line)
@@ -3327,7 +3331,12 @@ def _room_file_session(instance, stream):
             if req == {"action": "choices"} and not sent_choices and binding is None:
                 result = _room_file_choices(instance)
                 sent_choices = True
-            elif action in {"list", "open"} and sent_choices and not opened:
+            elif (
+                action in {"list", "open"} and (sent_choices or foreground) and not opened
+                or action == "commit" and opened_file and not commit_attempted
+            ):
+                if action == "commit":
+                    commit_attempted = True
                 if set(req) != {"action", "project", "dimension", "snapshot", "namespace", "body"}:
                     raise ValueError("Invalid picker request")
                 project, dim, snapshot, namespace = (req[k] for k in ("project", "dimension", "snapshot", "namespace"))
@@ -3338,10 +3347,16 @@ def _room_file_session(instance, stream):
                 if binding is not None and binding != (project, dim, snapshot, namespace):
                     raise EditError("Room file selection changed its recovery point")
                 dimension = DimensionRegistry(private_config() or {}).select(dim)
+                body = req["body"]
+                if action == "commit" and (body["path"], body["version"], dimension) != opened_file:
+                    raise EditError("Room draft differs from the opened file or Dimension")
                 result = managed_edit(instance, dimension, project, snapshot, action,
-                                      BytesIO(json.dumps(req["body"]).encode()), namespace=namespace)
+                                      BytesIO(json.dumps(body).encode()), namespace=namespace)
                 binding = (project, dim, result["snapshot_id"], namespace)
-                opened = action == "open"
+                if action == "open":
+                    opened = True
+                    if foreground:
+                        opened_file = (body["path"], result["version"], dimension)
             else:
                 raise EditError("This picker only opens one Room file")
         except EditError as error:
@@ -3353,6 +3368,8 @@ def _room_file_session(instance, stream):
         if len(response) >= 3 * 1024 * 1024:
             response = '{"ok":false,"error":"Room edit response exceeded the size limit"}'
         print(response, flush=True)
+        if commit_attempted:
+            return 0
     return 2
 
 

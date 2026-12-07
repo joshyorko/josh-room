@@ -317,6 +317,10 @@ commit to Room storage. The success notice follows conditional upload and
 ciphertext read-back. A failed or stale write leaves the buffer modified.
 Save actions on ordinary file tabs still save to the local filesystem.
 
+The first draft save can reuse the controller session from Open Room File.
+The session closes after one save attempt, when the tab closes, or after
+30 seconds waiting for a save. Subsequent saves start a managed controller.
+
 VS Code can store plaintext recovery backups of modified native editor
 buffers, even with hot exit turned off. The extension asks before loading
 the first Room file in a session. Use an editor profile suitable for that

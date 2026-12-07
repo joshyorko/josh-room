@@ -78,7 +78,7 @@ test("declining editor backup exposure does not load any Room text", async () =>
   assert.equal(f.document(), undefined);
 });
 
-test("a picker read remains invisible until the managed session closes", async () => {
+test("selection waits for explicit display", async () => {
   const f = fixture(() => assert.fail("opened a separate controller"));
   const selected = await f.drafts.select(binding(), (action, _binding, body) => {
     assert.equal(action, "open");
@@ -88,4 +88,70 @@ test("a picker read remains invisible until the managed session closes", async (
   assert.equal(f.document(), undefined);
   assert.equal(await f.drafts.show(selected), "opened");
   assert.equal(Buffer.from(f.drafts.provider.readFile(f.document().uri)).toString(), "base\n");
+});
+
+test("first durable save waits for its managed receipt without starting another controller", async () => {
+  const f = fixture(() => assert.fail("a second controller was launched"));
+  const receipt = Promise.withResolvers();
+  const sent = Promise.withResolvers();
+  const shown = await f.drafts.openWithLease(async handle => {
+    await handle(async frame => {
+      if (frame.action === "open") {
+        return { snapshot_id: snapshot, version: "opened", text_b64: "YmFzZQo=" };
+      }
+      assert.equal(frame.action, "commit");
+      assert.equal(frame.snapshot, snapshot);
+      assert.equal(frame.body.version, "opened");
+      sent.resolve();
+      return { snapshot_id: snapshot, version: "saved" };
+    });
+    await receipt.promise;
+  }, read => f.drafts.select(binding(), (action, _point, body) => read({ action, body })));
+  assert.equal(shown, "opened");
+  const doc = f.document();
+  doc.content = Buffer.from("new text");
+  doc.isDirty = true;
+  const saved = f.drafts.saveActive();
+  await sent.promise;
+  assert.equal(doc.isDirty, true);
+  assert.deepEqual(f.notices, []);
+  receipt.resolve();
+  assert.equal(await saved, "saved");
+  assert.equal(doc.isDirty, false);
+});
+
+test("a missing final receipt leaves the draft dirty and never retries the write", async () => {
+  const f = fixture(() => assert.fail("write retried after its outcome became uncertain"));
+  await f.drafts.openWithLease(async handle => {
+    await handle(async frame => ({
+      snapshot_id: snapshot, version: frame.action === "open" ? "opened" : "saved", text_b64: "YmFzZQo=",
+    }));
+    throw new Error("RCC receipt missing");
+  }, read => f.drafts.select(binding(), (action, _point, body) => read({ action, body })));
+  const doc = f.document();
+  doc.content = Buffer.from("new text");
+  doc.isDirty = true;
+  await assert.rejects(f.drafts.saveActive(), /still unsaved/);
+  assert.equal(doc.isDirty, true);
+  assert.deepEqual(f.notices, []);
+});
+
+test("deactivation cancels a lease while the picker is waiting", async () => {
+  const f = fixture(() => assert.fail("controller must not commit"));
+  const waiting = Promise.withResolvers();
+  const choose = Promise.withResolvers();
+  const result = f.drafts.openWithLease(async (handle, signal) => {
+    const stopped = new Promise((_, reject) => {
+      signal.addEventListener("abort", () => reject(new Error("disposed")), { once: true });
+    });
+    await Promise.race([stopped, handle(() => assert.fail("picker sent I/O"))]);
+  }, () => {
+    waiting.resolve();
+    return choose.promise;
+  });
+  await waiting.promise;
+  f.drafts.dispose();
+  await assert.rejects(result, /disposed/);
+  choose.resolve(undefined);
+  assert.equal(f.document(), undefined);
 });

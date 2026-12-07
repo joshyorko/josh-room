@@ -5,11 +5,22 @@ const { randomUUID } = require("node:crypto");
 const SCHEME = "josh-room-draft";
 const MAX_BYTES = 2 * 1024 * 1024;
 const SAVED = "Encrypted draft saved to Room storage";
+const LEASE_IDLE_MS = 30000;
+
+function deferred() {
+  let resolve;
+  let reject;
+  const promise = new Promise((accept, refuse) => { resolve = accept; reject = refuse; });
+  return { promise, resolve, reject };
+}
 
 function createRoomDrafts(vscode, request) {
   const files = new Map();
   const events = new vscode.EventEmitter();
   let accepted = false;
+  let activeLease;
+  let opening = false;
+  let disposed = false;
 
   function existing(uri) {
     const found = files.get(uri.authority);
@@ -42,9 +53,12 @@ function createRoomDrafts(vscode, request) {
       const bytes = Uint8Array.from(content);
       file.saving = true;
       try {
-        const result = await request("commit", file, {
+        const body = {
           path: file.path, version: file.version, text_b64: Buffer.from(bytes).toString("base64"),
-        });
+        };
+        const lease = file.lease;
+        file.lease = undefined;
+        const result = await lease?.commit(body) ?? await request("commit", file, body);
         if (result.snapshot_id !== file.snapshot || !isVersion(result.version)) {
           throw new Error("Room storage did not confirm the pinned draft.");
         }
@@ -157,6 +171,71 @@ function createRoomDrafts(vscode, request) {
     return "opened";
   }
 
+  async function openWithLease(run, choose) {
+    if (disposed || opening) throw new Error("A Room file selection is already in progress.");
+    opening = true;
+    activeLease?.close();
+    const displayed = deferred();
+    const released = deferred();
+    const cancellation = new AbortController();
+    let closed = false;
+    let cancelledSelection = false;
+    let idle;
+    const lease = {
+      close() {
+        closed = true;
+        clearTimeout(idle);
+        released.resolve();
+        if (activeLease === lease) activeLease = undefined;
+      },
+      cancel() {
+        cancellation.abort();
+        lease.close();
+      },
+    };
+    activeLease = lease;
+    const execution = Promise.resolve().then(() => run(async (read) => {
+      const selected = await choose(read);
+      if (!selected || closed) {
+        cancelledSelection = true;
+        return;
+      }
+      lease.commit = async (body) => {
+        if (closed) return undefined;
+        clearTimeout(idle);
+        let result;
+        try {
+          result = await read({
+            action: "commit", project: selected.project, dimension: selected.dimension,
+            snapshot: selected.snapshot, namespace: selected.namespace ?? null, body,
+          });
+        } finally {
+          lease.close();
+        }
+        // The pipe result is provisional until the managed RCC exit receipt verifies.
+        await execution;
+        return result;
+      };
+      idle = setTimeout(lease.close, LEASE_IDLE_MS);
+      idle.unref?.();
+      displayed.resolve(await show({ ...selected, lease }));
+      await released.promise;
+    }, cancellation.signal));
+    execution.then(() => {
+      lease.close();
+      if (cancelledSelection) displayed.resolve("cancelled");
+      else displayed.reject(new Error("The managed Room editor session ended before opening the file."));
+    }, (error) => {
+      lease.close();
+      displayed.reject(error);
+    });
+    try {
+      return await displayed.promise;
+    } finally {
+      opening = false;
+    }
+  }
+
   async function saveActive() {
     const document = vscode.window.activeTextEditor?.document;
     if (document?.uri?.scheme !== SCHEME) throw new Error("Open a Room draft before saving it.");
@@ -171,13 +250,19 @@ function createRoomDrafts(vscode, request) {
     const uri = document.uri;
     setImmediate(() => {
       if (!vscode.workspace.textDocuments.some(doc => doc.uri.toString() === uri.toString())) {
+        files.get(uri.authority)?.lease?.close();
         files.delete(uri.authority);
       }
     });
   }
 
-  return { provider, select, show, async open(binding) { return show(await select(binding)); },
-    saveActive, release, dispose() { files.clear(); events.dispose(); } };
+  return { provider, select, show, openWithLease, async open(binding) { return show(await select(binding)); },
+    saveActive, release, dispose() {
+      disposed = true;
+      activeLease?.cancel();
+      files.clear();
+      events.dispose();
+    } };
 }
 
 module.exports = { createRoomDrafts, SCHEME };
