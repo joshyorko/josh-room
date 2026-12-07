@@ -1847,6 +1847,17 @@ def test_native_room_store_cache_mismatch_remains_fatal(monkeypatch, provider):
         bridge._verify_native_room_store_cache(SimpleNamespace(provider=provider), "domain", 1, "secret")
 
 
+@pytest.mark.parametrize("provider", ["minio", "s3"])
+def test_fresh_client_can_open_with_authenticated_remote_room_store_secret(monkeypatch, provider):
+    def missing(*_args):
+        raise keyring.NativeSecretNotFound("no matching entry")
+
+    monkeypatch.setattr(keyring, "lookup_room_store_secret", missing)
+    bridge._verify_native_room_store_cache(SimpleNamespace(provider=provider), "domain", 1, "secret")
+    with pytest.raises(keyring.NativeSecretNotFound):
+        bridge._verify_native_room_store_cache(SimpleNamespace(provider="r2"), "domain", 1, "secret")
+
+
 def test_r2_authenticated_material_needs_no_unavailable_native_cache(monkeypatch):
     monkeypatch.setattr(keyring, "available", lambda: False)
     bridge._verify_native_room_store_cache(

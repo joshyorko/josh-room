@@ -9,13 +9,61 @@ import os
 import re
 import shutil
 import subprocess
+import sys
 import tarfile
 import tempfile
+import time
 from pathlib import Path
 
 SHA256_LENGTH = 64
 RCC_RELEASE = re.compile(r"^v18\.(?:19\.\d+|20\.0)$")
 RCC_ASSETS = {"linux-x64": "rcc-linux64", "win32-x64": "rcc-windows64.exe"}
+PROVIDERS = {"rattler": "0.1.0", "pip": "25.0.1", "uv-runtime": "0.9.26", "uv": "0.9.26"}
+
+
+def _read_yaml(path: Path) -> dict:
+    # Use the repository's pinned parser. This build script also runs on bare CI Python.
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+    try:
+        from josh_room._vendor import yaml
+    finally:
+        sys.path.pop(0)
+    return yaml.safe_load(path.read_text(encoding="utf-8"))
+
+
+def validate_freeze(declared: dict, frozen: dict) -> None:
+    """Verify RCC's normalized freeze against this controller's declared providers."""
+    for body in (declared, frozen):
+        if body.get("dependencies") != "rcc-provider-plan-v1" or body["rcc"]["schema-version"] != 1:
+            raise ValueError("controller environment requires a guarded schema-v1 provider plan")
+    plan = declared["rcc"]
+    if "layers" in plan:
+        expected = plan["layers"]
+    else:
+        selections = plan["package-managers"]
+        listed = plan["dependencies"]
+        expected = [
+            {"provider": selections["conda"], "channels": plan.get("channels", []),
+             "packages": [item for item in listed if isinstance(item, str)]},
+            {"provider": selections["pypi"],
+             "packages": [item for group in listed if isinstance(group, dict) for item in group["pip"]]},
+        ]
+    actual = frozen["rcc"]["layers"]
+    if len(actual) != len(expected) or frozen.get("rccPostInstall", []) != declared.get("rccPostInstall", []):
+        raise ValueError("controller freeze changed layers or post-install commands")
+    for want, got in zip(expected, actual, strict=True):
+        provider = want["provider"]
+        if (
+            provider not in PROVIDERS
+            or got["provider"] != provider
+            or got["version"] != want.get("version", PROVIDERS[provider])
+            or got.get("channels", []) != want.get("channels", [])
+            or not set(want["packages"]) <= set(got["packages"])
+            or any(got.get(key) != want.get(key) for key in ("tool-lock", "native-tool-pin"))
+        ):
+            raise ValueError("controller freeze changed the declared layers, pins or channels")
+        if provider == "uv-runtime" and got["packages"] != want["packages"]:
+            raise ValueError("UV runtime freeze changed the Python owner")
 
 
 def _execution_exit_code(value: dict | list, label: str) -> int:
@@ -150,7 +198,9 @@ def _run(
         "RCC_HOLOTREE_MODE": "private",
         **(environment_overrides or {}),
     }
+    started = time.perf_counter()
     process = subprocess.run([str(rcc), *args], cwd=cwd, env=environment, capture_output=True, text=True, check=False)
+    print(f"RCC {args[0]} phase: {time.perf_counter() - started:.3f}s (exit {process.returncode})", flush=True)
     for line in process.stderr.splitlines():
         print(line, flush=True)
     if process.returncode:
@@ -363,11 +413,7 @@ def build(*, manifest_path: Path, rcc: Path, platform: str, rcc_checksum: str | 
             if not fresh_freeze.is_file():
                 raise RuntimeError(f"fresh RCC solve did not generate {freeze_name}")
             freeze_bytes = fresh_freeze.read_bytes()
-            guard = rb"(?m)^dependencies:[ \t]+rcc-provider-plan-v1[ \t]*\r?$"
-            if re.search(guard, (robot.parent / "conda.yaml").read_bytes()):
-                providers = re.findall(rb"(?m)^[ \t]+(?:-[ \t]+)?provider:[ \t]+([a-z-]+)[ \t]*\r?$", freeze_bytes)
-                if not re.search(guard, freeze_bytes) or providers != [b"rattler", b"pip"]:
-                    raise RuntimeError("fresh controller freeze did not preserve the Rattler and pip provider plan")
+            validate_freeze(_read_yaml(robot.parent / "conda.yaml"), _read_yaml(fresh_freeze))
             (robot.parent / freeze_name).write_bytes(freeze_bytes)
             robot_text = robot.read_text(encoding="utf-8")
             robot.write_text(robot_text.replace("environmentConfigs:\n  - conda.yaml\n", f"environmentConfigs:\n  - {freeze_name}\n  - conda.yaml\n", 1), encoding="utf-8")

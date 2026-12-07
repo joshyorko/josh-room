@@ -1,6 +1,7 @@
 import base64
 import dataclasses
 import json
+from types import SimpleNamespace
 
 import pytest
 from synthetic_identity import synthetic_identity
@@ -173,3 +174,17 @@ def test_unavailable_native_cache_still_validates_material(monkeypatch, domain, 
     monkeypatch.setattr(keyring, "available", lambda: False)
     with pytest.raises(ValueError):
         keyring.store_room_store_secret(domain, generation, value)
+
+
+def test_secret_tool_empty_lookup_differs_from_read_failure(monkeypatch):
+    def lookup(stderr):
+        monkeypatch.setattr(keyring, "_run", lambda *_args: SimpleNamespace(
+            returncode=1, stdout="", stderr=stderr,
+        ))
+        return keyring._linux_lookup("synthetic", "room-store-secret")
+
+    with pytest.raises(keyring.NativeSecretNotFound):
+        lookup("")
+    with pytest.raises(keyring.SecureBackendError) as failure:
+        lookup("locked")
+    assert type(failure.value) is keyring.SecureBackendError

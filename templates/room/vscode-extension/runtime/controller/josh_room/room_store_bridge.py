@@ -1427,6 +1427,12 @@ def _verify_native_room_store_cache(dimension, domain_id, generation, secret):
     """Check an available native cache against authenticated remote material."""
     try:
         cached_secret = keyring.lookup_room_store_secret(domain_id, generation)
+    except keyring.NativeSecretNotFound:
+        if dimension.provider not in {"minio", "s3"}:
+            raise
+        # Fresh clients can have provider credentials without this optional
+        # cache entry. The validated, bound remote keyset remains authoritative.
+        return
     except keyring.NativeSecretBackendUnavailable:
         if dimension.provider not in {"minio", "s3", "r2"}:
             raise
