@@ -711,9 +711,9 @@ def build_parser() -> argparse.ArgumentParser:
     enter.add_argument("--dimension")
     _json_option(enter)
     room_edit = commands.add_parser("room-edit")
-    room_edit.add_argument("edit_action", choices=("list", "open", "commit"))
-    room_edit.add_argument("project")
-    room_edit.add_argument("--dimension", required=True)
+    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit"))
+    room_edit.add_argument("project", nargs="?")
+    room_edit.add_argument("--dimension")
     room_edit.add_argument("--snapshot", default="latest")
     room_edit.add_argument("--namespace")
     _json_option(room_edit)
@@ -910,10 +910,17 @@ def main(argv=None):
             with sigterm_cancellation():
                 if sys.platform != "linux" or not args.json:
                     raise EditError("Native Room editing requires Linux and the managed JSON transport")
-                result = managed_edit(
-                    _instance_root(), _effective_dimension(args), args.project,
-                    args.snapshot, args.edit_action, sys.stdin.buffer, namespace=args.namespace,
-                )
+                if args.edit_action == "choices":
+                    if args.project or args.dimension or args.namespace or args.snapshot != "latest":
+                        raise EditError("Room file choices do not accept a recovery point")
+                    result = _room_file_choices(_instance_root())
+                else:
+                    if not args.project or not args.dimension:
+                        raise EditError("Room editing requires a Room and a Dimension")
+                    result = managed_edit(
+                        _instance_root(), _effective_dimension(args), args.project,
+                        args.snapshot, args.edit_action, sys.stdin.buffer, namespace=args.namespace,
+                    )
         except CLICancelled:
             result = {"ok": False, "error": "Room edit cancelled"}
             print(json.dumps(result))
@@ -922,7 +929,11 @@ def main(argv=None):
             result = {"ok": False, "error": str(error)}
         except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
             result = {"ok": False, "error": "Room edit could not be verified"}
-        print(json.dumps(result))
+        response = json.dumps(result)
+        if len(response) >= 3 * 1024 * 1024:
+            result = {"ok": False, "error": "Room edit response exceeded the size limit"}
+            response = json.dumps(result)
+        print(response)
         return _exit_code(result)
     if args.command == "homebrew":
         import tarfile
@@ -3268,6 +3279,27 @@ def _dimension_metadata(dimension_id, dimension):
     if dimension.encryption_domain_id is not None:
         result["encryption_domain_id"] = dimension.encryption_domain_id
     return result
+
+
+def _room_file_choices(instance):
+    from .instant_edit import EditError
+
+    dimensions = []
+    unavailable = False
+    for _, dimension in DimensionRegistry(private_config() or {}):
+        if dimension.provider not in {"minio", "s3"}:
+            continue
+        try:
+            hierarchy = _dimension_hierarchy_with_encryption(instance, dimension)
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError):
+            unavailable = True
+            continue
+        for room in hierarchy["rooms"]:
+            room["jats"] = [row for row in room["jats"] if row.get("snapshot_id") == room["latest"]]
+        dimensions.append(hierarchy)
+    if unavailable and not dimensions:
+        raise EditError("Room file choices are unavailable")
+    return {"ok": True, "dimensions": dimensions, "offer_synthetic_r2": False, "partial": unavailable}
 
 
 def _dimension_hierarchy(instance, dimension, backend):

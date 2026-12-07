@@ -3078,6 +3078,29 @@ test("a failed Dimension loader leaves the healthy Dimension usable", async () =
   assert.deepEqual(catalog.projects.map((project) => project.id), ["healthy-room"]);
 });
 
+test("Open Room File palette uses one controller call for the picker", async (t) => {
+  if (process.platform !== "linux") return t.skip("native Room editing requires Linux");
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-native-picker-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { vscode, commandCallbacks, quickPickCalls } = createVscodeMock(root);
+  const spawnHarness = createSpawnHarness(({ args }) => {
+    assert.deepEqual(args, ["room-edit", "choices", "--json"]);
+    return { stdout: JSON.stringify({
+      ok: true, dimensions: [{ id: "minio", provider: "minio", display_name: "Synthetic MinIO",
+        rooms: [{ id: "fixture", display_name: "Synthetic Room", latest: "saved" }] }],
+    }) };
+  });
+  const extension = loadExtension(vscode, spawnHarness.spawn);
+  extension.activate({ extensionPath: root, globalStorageUri: { fsPath: root }, subscriptions: [] });
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")(), "cancelled");
+  assert.equal(spawnHarness.calls.length, 1);
+  assert.match(JSON.stringify(quickPickCalls), /Synthetic Room/);
+  assert.equal(await commandCallbacks.get("joshRoom.openRoomFile")({
+    id: "fixture", dimension: { id: "minio", provider: "minio" },
+  }), "cancelled");
+  assert.equal(spawnHarness.calls.length, 1, "the selected sidebar Room bypasses the picker lookup");
+});
+
 test("a legacy Dimension loader preserves migration state and action", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-legacy-dimension-loader-test-"));
   const { vscode } = createVscodeMock(root);

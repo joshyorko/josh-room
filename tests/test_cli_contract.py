@@ -840,6 +840,31 @@ def test_room_edit_large_response_is_pipe_only(tmp_path, monkeypatch, capsys):
     assert not receipt.exists()
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="native Room editing requires Linux")
+def test_room_file_choices_reads_only_eligible_dimensions(monkeypatch, capsys):
+    monkeypatch.setattr(cli, "initialize_system_trust", lambda: None)
+    monkeypatch.setattr(cli, "private_config", dict)
+    dimensions = [SimpleNamespace(dimension_id=name, provider=provider)
+                  for name, provider in (("r2", "r2"), ("good", "minio"), ("unavailable", "s3"))]
+    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: [(d.dimension_id, d) for d in dimensions])
+    calls = []
+
+    def hierarchy(_instance, dimension):
+        calls.append(dimension.dimension_id)
+        if dimension.dimension_id == "unavailable":
+            raise ValueError("synthetic unavailable")
+        return {"id": "good", "provider": "minio", "rooms": [{
+            "id": "synthetic", "latest": "current", "jats": [{"snapshot_id": "previous"}, {"snapshot_id": "current"}],
+        }], "catalogs": [{"namespace": "1" * 32}]}
+
+    monkeypatch.setattr(cli, "_dimension_hierarchy_with_encryption", hierarchy)
+    assert main(["room-edit", "choices", "--json"]) == 0
+    result = json.loads(capsys.readouterr().out)
+    assert calls == ["good", "unavailable"] and result["partial"] and not result["offer_synthetic_r2"]
+    assert result["dimensions"][0]["rooms"][0]["jats"] == [{"snapshot_id": "current"}]
+    assert result["dimensions"][0]["catalogs"] == [{"namespace": "1" * 32}]
+
+
 def test_extension_controller_returns_stable_encryption_authorization_required_result(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("JOSH_ROOM_EXTENSION_MODE", "1")
     monkeypatch.setattr("josh_room.cli.initialize_system_trust", lambda: None)

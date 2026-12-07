@@ -1257,7 +1257,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         child.stdin.end();
       });
     }
-    if (roomEdit) child.stdin.on("error", () => { /* Process exit and the RCC receipt report failure. */ });
+    if (roomEdit) child.stdin?.on("error", () => { /* Process exit and the RCC receipt report failure. */ });
     if (stdinPayload !== undefined) child.stdin.end(stdinPayload);
     let stdout = "";
     let stderr = "";
@@ -7002,7 +7002,7 @@ function activateNative(context) {
     };
     const preferred = bindingFor(item);
     if (preferred) return roomDrafts.open(preferred);
-    const catalog = await loadCatalog(cwd);
+    const catalog = await runJoshRoom(["room-edit", "choices"], cwd, undefined, undefined, undefined, { timeoutMs: 300000 });
     const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
       const binding = bindingFor(room);
       return binding ? [{ label: roomLabel(room), binding }] : [];
