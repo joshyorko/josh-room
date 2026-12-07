@@ -705,10 +705,18 @@ def build_parser() -> argparse.ArgumentParser:
     enter = commands.add_parser("enter")
     enter.add_argument("project", nargs="?")
     enter.add_argument("--snapshot", default="latest")
-    enter.add_argument("--ide", choices=("vscode-insiders", "vscode", "terminal"), default="vscode-insiders")
+    enter.add_argument("--ide", choices=("vscode-insiders", "vscode", "terminal", "nvim"), default="vscode-insiders")
+    enter.add_argument("--path", help="Edit one saved Room Store text file on demand with --ide nvim")
     enter.add_argument("--backend", choices=("local", "r2", "minio", "s3"), default="r2")
     enter.add_argument("--dimension")
     _json_option(enter)
+    room_edit = commands.add_parser("room-edit")
+    room_edit.add_argument("edit_action", choices=("list", "open", "commit"))
+    room_edit.add_argument("project")
+    room_edit.add_argument("--dimension", required=True)
+    room_edit.add_argument("--snapshot", default="latest")
+    room_edit.add_argument("--namespace")
+    _json_option(room_edit)
     serve = commands.add_parser("serve")
     serve.add_argument("project")
     serve.add_argument("--snapshot", default="latest")
@@ -745,7 +753,7 @@ def build_parser() -> argparse.ArgumentParser:
         _json_option(command)
     room_store = commands.add_parser("room-store")
     room_store_commands = room_store.add_subparsers(dest="room_store_command", required=True)
-    for action in ("verify", "optimize", "reconcile"):
+    for action in ("verify", "optimize", "reconcile", "prepare-edit"):
         room_store_action = room_store_commands.add_parser(action)
         room_store_action.add_argument("--dimension", required=True)
         if action == "verify":
@@ -753,6 +761,10 @@ def build_parser() -> argparse.ArgumentParser:
             room_store_action.add_argument("--read-data-subset")
         elif action == "optimize":
             room_store_action.add_argument("--confirm", action="store_true")
+        elif action == "prepare-edit":
+            room_store_action.add_argument("project")
+            room_store_action.add_argument("--snapshot", required=True)
+            room_store_action.add_argument("--path", action="append", required=True)
         _json_option(room_store_action)
     jat = commands.add_parser("jat")
     jat_commands = jat.add_subparsers(dest="jat_command", required=True)
@@ -891,6 +903,27 @@ def main(argv=None):
         return _exit_code(result)
     initialize_system_trust()
     args = build_parser().parse_args(argv)
+    if args.command == "room-edit":
+        from .instant_edit import EditError, managed_edit
+
+        try:
+            with sigterm_cancellation():
+                if sys.platform != "linux" or not args.json:
+                    raise EditError("Native Room editing requires Linux and the managed JSON transport")
+                result = managed_edit(
+                    _instance_root(), _effective_dimension(args), args.project,
+                    args.snapshot, args.edit_action, sys.stdin.buffer, namespace=args.namespace,
+                )
+        except CLICancelled:
+            result = {"ok": False, "error": "Room edit cancelled"}
+            print(json.dumps(result))
+            return 130
+        except EditError as error:
+            result = {"ok": False, "error": str(error)}
+        except (BotoCoreError, ClientError, OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+            result = {"ok": False, "error": "Room edit could not be verified"}
+        print(json.dumps(result))
+        return _exit_code(result)
     if args.command == "homebrew":
         import tarfile
 
@@ -942,18 +975,23 @@ def main(argv=None):
                     return _exit_code(preflight)
                 runtime_loaded = False
                 scoped_minio = _uses_minio_encryption(args)
+                on_demand_edit = args.command == "enter" and args.ide == "nvim"
+                published_edit = on_demand_edit and scoped_minio
+                prepare_edit = args.command == "room-store" and args.room_store_command == "prepare-edit"
                 identity_free_commands = {"auth", "setup", "status", "workspace", "workspace-check", "encryption", "device", "harvest", "hook", "view"}
-                identity_context = nullcontext() if args.command in identity_free_commands or scoped_minio else _identity_environment()
+                identity_context = nullcontext() if args.command in identity_free_commands or scoped_minio or on_demand_edit else _identity_environment()
                 with _provider_error_boundary(args), identity_context:
                     if args.command not in identity_free_commands and not scoped_minio:
                         runtime_loaded = load_runtime_session()
-                    with _selected_encryption_environment(args, instance) if scoped_minio else nullcontext() as selected_material:
+                    with _selected_encryption_environment(args, instance) if scoped_minio and not published_edit else nullcontext() as selected_material:
                         if selected_material is not None:
                             args._selected_encryption_material = selected_material
                         if _requires_oauth(args):
                             if not load_runtime_session(require_r2=True):
                                 raise _r2_authorization_required()
-                        elif _requires_encryption(args) and args.command != "dimensions" and not runtime_loaded and not _encryption_material_ready():
+                        elif (_requires_encryption(args) and args.command != "dimensions" and not runtime_loaded
+                              and not published_edit and not (prepare_edit and selected_material is not None)
+                              and not _encryption_material_ready()):
                             raise _encryption_authorization_required()
                         result = dispatch(args, instance)
             except (OSError, RuntimeError, TypeError, ValueError) as error:
@@ -1191,6 +1229,10 @@ def _selected_encryption_environment(args, instance: Path):
         with _encryption_material_environment(material):
             yield material
         return
+    if args.command == "room-store" and args.room_store_command == "prepare-edit":
+        with ExitStack() as identity_scope:
+            yield resolve_encryption_material(selected, backend, allow_initialize=False, identity_scope=identity_scope)
+        return
     def resolve_selected(identity_path):
         return resolve_encryption_material(selected, backend, identity_path=identity_path, allow_initialize=False)
 
@@ -1244,6 +1286,7 @@ def _open_room_store_context(
     writable: bool = False,
     dimension_id: str | None = None,
     material=None,
+    anonymous_password: bool = False,
 ):
     dimension = (
         DimensionRegistry(private_config() or {}).select(dimension_id)
@@ -1261,6 +1304,7 @@ def _open_room_store_context(
         material,
         project_id=project_id,
         snapshot_id=snapshot_id,
+        **({"anonymous_password": True} if anonymous_password else {}),
     ) as context:
         yield context
 
@@ -2951,6 +2995,28 @@ def dispatch(args, instance: Path) -> dict:
     if args.command == "hydrate":
         return hydrate_command(args, instance)
     if args.command == "enter":
+        path = getattr(args, "path", None)
+        if args.ide == "nvim":
+            if sys.platform != "linux" or getattr(args, "json", False) or not os.isatty(0) or not os.isatty(1):
+                raise ValueError("On-demand editing requires a Linux terminal")
+            if not args.project:
+                raise ValueError("On-demand editing requires a Room ID")
+            from .instant_edit import (
+                edit_from_snapshot,
+                editor_executable,
+                open_published_edit,
+                run_instant_edit,
+            )
+
+            executable = editor_executable()
+            dimension = _effective_dimension(args)
+            if dimension is not None and dimension.provider in {"minio", "s3"}:
+                with open_published_edit(instance, dimension, args.project, args.snapshot) as edit:
+                    return run_instant_edit(edit, executable, path)
+            with _open_room_store_context(args, instance, project_id=args.project, snapshot_id=args.snapshot, anonymous_password=True) as context:
+                return run_instant_edit(edit_from_snapshot(context), executable, path)
+        if path is not None:
+            raise ValueError("--path requires --ide nvim")
         backend = _backend_for_args(args, instance)
         project = args.project or choose_project(instance, backend)
         destination = _workspace_root() / project
@@ -3025,8 +3091,22 @@ def dispatch(args, instance: Path) -> dict:
                     return Recovery(context).diff(args.path, other=Recovery(other), include_text=args.include_text)
             return run_recovery(context, args)
     if args.command == "room-store":
-        config = private_config() or {}
-        dimension = DimensionRegistry(config).select(args.dimension)
+        if args.room_store_command == "prepare-edit":
+            from .instant_edit import edit_from_snapshot
+
+            if args.snapshot == "latest":
+                raise ValueError("Preparing Room entry files requires an exact snapshot ID")
+            dimension = _effective_dimension(args)
+            if dimension is None or dimension.provider not in {"minio", "s3"}:
+                raise ValueError("Preparing Room entry files requires a MinIO or S3 Dimension")
+            with _open_room_store_context(
+                args, instance, project_id=args.project, snapshot_id=args.snapshot, anonymous_password=True,
+            ) as context:
+                edit = edit_from_snapshot(context)
+                paths = tuple(dict.fromkeys(args.path))
+                for path in paths:
+                    edit.prepare(path)
+                return {"ok": True, "snapshot_id": args.snapshot, "prepared_count": len(paths)}
         with _open_room_store_context(args, instance) as context:
             if args.room_store_command == "verify":
                 return verify_room_store(

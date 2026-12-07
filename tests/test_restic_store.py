@@ -715,6 +715,26 @@ def test_composition_backup_attaches_an_exact_tag_for_crash_reconciliation(tmp_p
     ]
 
 
+@pytest.mark.parametrize(("kind", "size", "tree"), [
+    ("dir", 0, "b" * 64),
+    ("symlink", 0, "b" * 64),
+    ("file", 9, "b" * 64),
+    ("file", 1, "c" * 64),
+])
+def test_pinned_file_refuses_invalid_listing_before_dump(tmp_path, kind, size, tree):
+    snapshot = "a" * 64
+    events = [
+        {"message_type": "snapshot", "id": snapshot, "tree": tree,
+         "paths": ["."], "time": "2026-10-02T00:00:00Z"},
+        {"message_type": "node", "name": "entry", "path": "/entry", "type": kind, "size": size},
+    ]
+    listing = ("\n".join(json.dumps(event) for event in events) + "\n").encode()
+    store, factory = initialized_store(tmp_path, [FakeProcess(listing)])
+    with store, pytest.raises(api().ResticStoreError):
+        store.read_snapshot_file(snapshot, "b" * 64, "/entry", max_bytes=8)
+    assert factory.calls[-1].args[1:4] == ["--no-lock", "ls", "--json"]
+
+
 @pytest.mark.integration
 @pytest.mark.skipif(os.name == "nt", reason="Windows already forces every content scan")
 def test_real_first_snapshot_ignores_other_room_automatic_parent(tmp_path):

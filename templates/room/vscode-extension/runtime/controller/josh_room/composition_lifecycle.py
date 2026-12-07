@@ -833,7 +833,8 @@ def _composition_cache_directory(
 
 @contextmanager
 def provider_runtime(instance, dimension, material, namespace, *, authority_session=None, authority_only=False,
-                     capture_workspace=None, staging_bytes=0):
+                     capture_workspace=None, staging_bytes=0, memory_only=False):
+    from .private_paths import AnonymousSecret
     from .room_store_bridge import (
         _create_backend,
         _private_operation_directory,
@@ -863,6 +864,7 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
             material,
             private,
             receipt_dir=receipt_dir,
+            **({"memory_only": True} if memory_only else {}),
         )
         if authority_only:
             yield authority, None, private
@@ -909,12 +911,16 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
         )
 
         def store_factory(secret):
-            password.write_text(secret + "\n")
-            password.chmod(0o600)
+            if memory_only:
+                password_input = staging.enter_context(AnonymousSecret.open((secret + "\n").encode("ascii")))
+            else:
+                password.write_text(secret + "\n")
+                password.chmod(0o600)
+                password_input = password
             return _restic_store_factory(
                 repository=repository,
                 cache_dir=cache,
-                password_file=password,
+                password_file=password_input,
                 provider_env=_provider_environment(dimension),
                 executable=executable,
                 ca_bundle=dimension.option("ca_bundle"),

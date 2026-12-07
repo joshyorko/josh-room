@@ -108,7 +108,7 @@ def _descriptor(authority, state, room, snapshot):
 
 
 @contextmanager
-def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private):
+def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *, read_only=False):
     """Resolve a committed Catalog recovery point in its own encrypted repository."""
     _identifier(snapshot)
     envelope, _, state = _open(authority, namespace)
@@ -121,7 +121,7 @@ def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store
                == (room, snapshot, record['ciphertext_sha256']) for pin in pins):
         raise ValueError('selected Catalog recovery point is not committed')
     with store_factory(envelope['secret']) as store:
-        repository = store.open_existing()
+        repository = store.open_existing(read_only=True) if read_only else store.open_existing()
         if repository.repository_id != envelope['repository_id']:
             raise ValueError('Catalog snapshot repository differs')
         yield SimpleNamespace(project_id=room, catalog=Catalog.from_body(body['dimension_catalog']),

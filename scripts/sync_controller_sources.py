@@ -8,7 +8,9 @@ from pathlib import Path
 
 def synchronize(root: Path, *, names: list[str] | None = None) -> list[str]:
     source = root / "src/josh_room"
-    files = [source / name for name in names] if names else sorted(source.glob("*.py"))
+    files = [source / name for name in names] if names else sorted(
+        [*source.glob("*.py"), *source.glob("*.lua")]
+    )
     files.extend([source / "workspace_capture_defaults.json"])
     files.extend(sorted(path for path in (source / "_vendor").rglob("*")
                         if path.suffix in {".py", ".json"} or path.name == "LICENSE"))

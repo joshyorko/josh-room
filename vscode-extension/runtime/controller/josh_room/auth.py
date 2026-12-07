@@ -7,6 +7,7 @@ import time
 import urllib.request
 import uuid
 import webbrowser
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from hmac import compare_digest
 from pathlib import Path
@@ -35,6 +36,7 @@ from .keyring import (
     store_room_store_secret,
 )
 from .private_paths import (
+    AnonymousSecret,
     protect_private_directory,
     protect_private_file,
     verify_private_path,
@@ -900,6 +902,7 @@ def _material_for_keyset(
     identity_path: Path | None = None,
     *,
     require_existing_identity: bool = False,
+    identity_scope: ExitStack | None = None,
 ) -> EncryptionMaterial:
     if require_existing_identity and identity_path is None:
         raise ValueError("existing encryption identity handoff is required")
@@ -916,12 +919,16 @@ def _material_for_keyset(
         validate_operational_identity(path.read_text())
         return EncryptionMaterial(keyset, path)
 
+    if identity_scope is not None:
+        identity = identity_scope.enter_context(AnonymousSecret.open((keyset.operational_identity + "\n").encode()))
+        return EncryptionMaterial(keyset, identity)
     try:
         identity_value = lookup_encryption_identity(keyset.encryption_domain_id, keyset.key_generation)
     except (RuntimeError, OSError):
         identity_value = keyset.operational_identity
     path = Path(identity_path) if identity_path is not None else _encryption_material_path(keyset.encryption_domain_id, keyset.key_generation)
-    material = EncryptionMaterial(keyset, _write_encryption_identity(path, identity_value))
+    identity = _write_encryption_identity(path, identity_value)
+    material = EncryptionMaterial(keyset, identity)
     try:
         store_encryption_identity(keyset.encryption_domain_id, keyset.key_generation, identity_value)
     except (RuntimeError, OSError):
@@ -1213,6 +1220,7 @@ def resolve_encryption_material(
     preserve_identity_path: bool = False,
     allow_initialize: bool = True,
     occupied=(),
+    identity_scope: ExitStack | None = None,
 ) -> EncryptionMaterial | None:
     """Resolve one selected Dimension's operational age material.
 
@@ -1229,10 +1237,10 @@ def resolve_encryption_material(
     if keyset is not None:
         _assert_keyset_matches_dimension(dimension, keyset)
         return _material_for_keyset(
-            keyset, identity_path, require_existing_identity=require_existing_identity,
+            keyset, identity_path, require_existing_identity=require_existing_identity, identity_scope=identity_scope,
         )
     handoff = recovery_handoff or os.environ.get("JOSH_ROOM_RECOVERY_HANDOFF")
-    if require_existing_identity or not allow_initialize or not recovery_recipients and not handoff:
+    if identity_scope is not None or require_existing_identity or not allow_initialize or not recovery_recipients and not handoff:
         catalog, _catalog_etag = backend.read_catalog()
         if catalog is not None:
             raise EncryptionStateError(

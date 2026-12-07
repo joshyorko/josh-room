@@ -16,6 +16,7 @@ from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from enum import StrEnum
+from itertools import chain
 from pathlib import Path
 from typing import Any, Self
 from urllib.parse import urlsplit
@@ -23,6 +24,7 @@ from urllib.parse import urlsplit
 from .adapter_contract import CancellationToken
 from .cancellation import terminate_owned_process
 from .private_paths import (
+    AnonymousSecret,
     PrivatePathError,
     protect_private_directory,
     verify_private_path,
@@ -590,7 +592,7 @@ class ResticStore:
         *,
         repository: str | Path,
         cache_dir: Path,
-        password_file: Path,
+        password_file: Path | AnonymousSecret,
         ca_bundle: Path | None = None,
         provider_env: Mapping[str, str] | None = None,
         s3_bucket_lookup: str | None = None,
@@ -642,7 +644,7 @@ class ResticStore:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION) from None
         self._repository = repository_value
         self._cache_dir = Path(cache_dir)
-        self._password_file = Path(password_file)
+        self._password_file = password_file if isinstance(password_file, AnonymousSecret) else Path(password_file)
         self._ca_bundle = Path(ca_bundle) if ca_bundle is not None else None
         self._provider_env = self._validate_provider_env(provider_env or {})
         if s3_bucket_lookup not in {None, "dns", "path"}:
@@ -656,6 +658,7 @@ class ResticStore:
         self._max_capture_bytes = max_capture_bytes
         self._max_entries = max_entries
         self._entered = False
+        self._read_only = False
         self._active_process: Any | None = None
         self._repository_info: RepositoryInfo | None = None
         self.data_added_bytes = 0
@@ -677,7 +680,10 @@ class ResticStore:
         if self._entered:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         try:
-            password_stat = self._password_file.lstat()
+            password_stat = (
+                os.fstat(self._password_file.fd) if isinstance(self._password_file, AnonymousSecret)
+                else self._password_file.lstat()
+            )
         except OSError:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION) from None
         if (
@@ -687,7 +693,8 @@ class ResticStore:
         ):
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         try:
-            verify_private_path(self._password_file, directory=False)
+            if not isinstance(self._password_file, AnonymousSecret):
+                verify_private_path(self._password_file, directory=False)
         except PrivatePathError:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION) from None
         if self._ca_bundle is not None:
@@ -729,6 +736,7 @@ class ResticStore:
             self._terminate_process(process)
         self._active_process = None
         self._entered = False
+        self._read_only = False
         self._snapshot_info.clear()
 
     def _ensure_open(self) -> None:
@@ -741,7 +749,10 @@ class ResticStore:
             {
                 "LC_ALL": "C",
                 "RESTIC_REPOSITORY": self._repository,
-                "RESTIC_PASSWORD_FILE": str(self._password_file),
+                "RESTIC_PASSWORD_FILE": (
+                    self._password_file.subprocess_path if isinstance(self._password_file, AnonymousSecret)
+                    else str(self._password_file)
+                ),
                 "RESTIC_CACHE_DIR": str(self._cache_dir),
                 "RESTIC_PROGRESS_FPS": "2",
             }
@@ -752,6 +763,12 @@ class ResticStore:
         return env
 
     def _spawn(self, args: list[str], *, cwd: Path | None = None) -> Any:
+        if self._read_only:
+            command = args[1] if args[0] == "--no-lock" else args[0]
+            if command not in {"version", "cat", "ls", "dump", "snapshots"}:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+            if command != "version" and args[0] != "--no-lock":
+                args = ["--no-lock", *args]
         if self._s3_bucket_lookup is not None:
             args = ["-o", f"s3.bucket-lookup={self._s3_bucket_lookup}", *args]
         kwargs: dict[str, Any] = {
@@ -763,6 +780,8 @@ class ResticStore:
         }
         if os.name == "posix":
             kwargs["start_new_session"] = True
+            if isinstance(self._password_file, AnonymousSecret):
+                kwargs["pass_fds"] = (self._password_file.fd,)
         elif os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
@@ -850,15 +869,16 @@ class ResticStore:
             if len(buffered) > self._max_json_event_bytes:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
 
-    def _read_capture(self, process: Any) -> bytes:
+    def _read_capture(self, process: Any, *, max_bytes: int | None = None) -> bytes:
         stdout = process.stdout
         if stdout is None:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        limit = self._max_capture_bytes if max_bytes is None else min(max_bytes, self._max_capture_bytes)
         deadline = time.monotonic() + self._command_timeout
         descriptor = _nonblocking_descriptor(stdout)
         if descriptor is None:
-            output = stdout.read(self._max_capture_bytes + 1)
-            if len(output) > self._max_capture_bytes:
+            output = stdout.read(limit + 1)
+            if len(output) > limit:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
             return output
         output = bytearray()
@@ -867,7 +887,7 @@ class ResticStore:
                 self._terminate(process)
                 raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
             try:
-                chunk = os.read(descriptor, min(64 * 1024, self._max_capture_bytes + 1 - len(output)))
+                chunk = os.read(descriptor, min(64 * 1024, limit + 1 - len(output)))
             except BlockingIOError:
                 time.sleep(0.01)
                 continue
@@ -876,7 +896,7 @@ class ResticStore:
             if not chunk:
                 return bytes(output)
             output.extend(chunk)
-            if len(output) > self._max_capture_bytes:
+            if len(output) > limit:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
 
     def _capture(self, args: list[str], *, allowed_exit_codes: frozenset[int] = frozenset({0})) -> tuple[int, bytes]:
@@ -928,9 +948,10 @@ class ResticStore:
         self._repository_info = info
         return info
 
-    def open_existing(self) -> RepositoryInfo:
+    def open_existing(self, *, read_only: bool = False) -> RepositoryInfo:
         """Validate an existing repository without creating or migrating it."""
         self._ensure_open()
+        self._read_only = read_only
         self._snapshot_info.clear()
         self._ensure_version()
         info = self._read_repository_info(allow_missing=True)
@@ -962,7 +983,9 @@ class ResticStore:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION) from None
         if not root.is_dir():
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
-        protected = [self._password_file, self._cache_dir]
+        protected = [self._cache_dir]
+        if isinstance(self._password_file, Path):
+            protected.append(self._password_file)
         if self._ca_bundle is not None:
             protected.append(self._ca_bundle)
         if not self._repository.startswith("s3:"):
@@ -1234,6 +1257,44 @@ class ResticStore:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
             by_name[node_name] = node
         return by_name
+
+    def read_snapshot_file(self, snapshot_id: str, tree_id: str, path: str, *, max_bytes: int) -> bytes:
+        """Read a bounded file from the exact snapshot and corroborate its tree and type."""
+        self._require_initialized()
+        snapshot_id = _validate_snapshot_id(snapshot_id)
+        tree_id = _validate_snapshot_id(tree_id)
+        if _normalize_virtual_path(path, self._max_json_event_bytes) == "." or max_bytes < 0:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+        # Admit the exact file first. Restic's dump command can archive directories.
+        with self._process(["--no-lock", "ls", "--json", snapshot_id, path]) as listing:
+            events = self._read_lines(listing)
+            first = next(events, b"")
+            header = _json_object(first, max_event_bytes=self._max_json_event_bytes)
+            expected = _parse_snapshot_record(header, snapshot_id)
+            if expected.tree_id != tree_id:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            entries = parse_snapshot_entries(
+                chain((first,), events), expected,
+                max_event_bytes=self._max_json_event_bytes, max_entries=1,
+            )
+            entry = next(entries, None)
+            if (
+                entry is None or entry.path != path[1:] or entry.entry_type != "file"
+                or entry.size is None or entry.size > max_bytes
+                or next(entries, None) is not None
+            ):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            code = self._wait(listing)
+            if code:
+                self._raise_exit(code)
+        with self._process(["--no-lock", "dump", snapshot_id, path]) as dump:
+            data = self._read_capture(dump, max_bytes=entry.size)
+            code = self._wait(dump)
+            if code:
+                self._raise_exit(code)
+            if len(data) != entry.size:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            return data
 
     def verify_file_blobs(self, blob_ids: Iterable[str]) -> tuple[int, str]:
         """Stream and cryptographically verify one file's Restic data blobs, returning (size, sha256)."""

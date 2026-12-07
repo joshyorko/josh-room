@@ -4,6 +4,7 @@ import os
 import stat
 import subprocess
 import sys
+from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -803,6 +804,40 @@ def test_minio_snapshot_requires_explicit_encryption_authorization_without_r2_ro
     result = json.loads(capsys.readouterr().out)
     assert result["error_code"] == "encryption-authorization-required"
     assert result["authorization_purpose"] == "encryption"
+
+
+@pytest.mark.parametrize("material_ready", [True, False])
+def test_prepare_edit_accepts_scoped_material_without_identity_environment(monkeypatch, capsys, material_ready):
+    selected = object() if material_ready else None
+    monkeypatch.setattr(cli, "initialize_system_trust", lambda: None)
+    monkeypatch.setattr(cli, "_uses_minio_encryption", lambda _args: True)
+    monkeypatch.setattr(cli, "_selected_encryption_environment", lambda *_args: nullcontext(selected))
+    monkeypatch.setattr(cli, "_requires_encryption", lambda _args: True)
+    monkeypatch.setattr(cli, "_requires_oauth", lambda _args: False)
+    monkeypatch.setattr(cli, "_encryption_material_ready", lambda: False)
+
+    def dispatch(args, _instance):
+        assert material_ready and args._selected_encryption_material is selected
+        return {"ok": True}
+
+    monkeypatch.setattr(cli, "dispatch", dispatch)
+    assert main(["room-store", "prepare-edit", "demo", "--dimension", "backup",
+                 "--snapshot", "a" * 32, "--path", "notes.txt", "--json"]) == (0 if material_ready else 2)
+    assert json.loads(capsys.readouterr().out)["ok"] is material_ready
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="native Room editing uses anonymous Linux credentials")
+def test_room_edit_large_response_is_pipe_only(tmp_path, monkeypatch, capsys):
+    content = "A" * 150_000
+    receipt = tmp_path / "result.json"
+    monkeypatch.setenv("JOSH_ROOM_RESULT_FILE", str(receipt))
+    monkeypatch.setattr(cli, "initialize_system_trust", lambda: None)
+    monkeypatch.setattr(cli, "_effective_dimension", lambda _args: SimpleNamespace(provider="minio"))
+    monkeypatch.setattr("josh_room.instant_edit.managed_edit",
+                        lambda *_args, **_kwargs: {"ok": True, "text_b64": content})
+    assert main(["room-edit", "open", "demo", "--dimension", "backup", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)["text_b64"] == content
+    assert not receipt.exists()
 
 
 def test_extension_controller_returns_stable_encryption_authorization_required_result(tmp_path, monkeypatch, capsys):

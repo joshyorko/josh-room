@@ -257,6 +257,7 @@ function createVscodeMock(workspaceFolder, textDocuments = [], settings = {}) {
         fire(value) {
           for (const listener of this.listeners) listener(value);
         }
+        dispose() { this.listeners = []; }
       },
       env: {
         clipboard: { writeText: async () => {} },
@@ -289,6 +290,7 @@ function createVscodeMock(workspaceFolder, textDocuments = [], settings = {}) {
         onDidChangeTextDocument() { return { dispose() {} }; },
         onDidSaveTextDocument() { return { dispose() {} }; },
         onDidCloseTextDocument() { return { dispose() {} }; },
+        registerFileSystemProvider() { return { dispose() {} }; },
         onDidRenameFiles() { return { dispose() {} }; },
       },
       window: {
@@ -6678,7 +6680,7 @@ test("MinIO connection editing checks Workspace Trust before credential prompts"
 test("bare age identities are redacted from controller diagnostics", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-age-redaction-test-"));
   const { vscode, statusItem, logLines } = createVscodeMock(root);
-  const secret = "AGE-SECRET-KEY-1Qsynthetic-private-material";
+  const secret = ["AGE", "SECRET", "KEY", crypto.randomBytes(20).toString("hex")].join("-");
   const spawnHarness = createSpawnHarness(() => ({ autoClose: false }));
   const extension = loadExtension(vscode, spawnHarness.spawn);
   extension.__test__.setStatusItem(statusItem);

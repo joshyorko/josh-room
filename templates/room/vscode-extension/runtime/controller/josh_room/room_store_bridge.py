@@ -11,7 +11,7 @@ import re
 import stat
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from importlib.metadata import PackageNotFoundError, version
@@ -35,6 +35,7 @@ from .logical_jat import MAX_LOGICAL_JAT_BYTES, LogicalJat
 from .minio import MinioBackend, MinioConfig, validate_bucket_name
 from .operations import _display_name, _encrypt_catalog, _read_remote_catalog
 from .private_paths import (
+    AnonymousSecret,
     PrivatePathError,
     protect_private_directory,
     protect_private_file,
@@ -454,7 +455,7 @@ def _restic_store_factory(
     *,
     repository: str,
     cache_dir: Path,
-    password_file: Path,
+    password_file: Path | AnonymousSecret,
     provider_env: Mapping[str, str],
     ca_bundle: str | None,
     executable: Path,
@@ -748,6 +749,44 @@ def _latest_descriptor(
 
 
 @contextmanager
+def open_pinned_room_store_files(instance, dimension, material):
+    """Open a read-only file reader using the already selected keyset."""
+    _scope(dimension, material)
+    keyset = material.keyset.room_store
+    if (
+        dimension.provider not in {"minio", "s3"}
+        or keyset is None
+        or keyset.repository_id is None
+        or keyset.repository_format != 2
+        or keyset.repository_prefix != ROOM_STORE_PREFIX
+    ):
+        raise RoomStoreBridgeError("bound Room Store keyset is unavailable", code="room-store-unavailable")
+    executable = _verified_restic_executable(
+        runtime_root=Path(instance).parent / "josh-room-runtime", install=True,
+    )
+    cache_dir = _cache_directory(dimension)
+    _private_cache(cache_dir)
+    with (
+        AnonymousSecret.open(keyset.secret.encode("ascii") + b"\n") as password,
+        _restic_store_factory(
+            repository=_repository_locator(dimension),
+            cache_dir=cache_dir,
+            password_file=password,
+            provider_env=_provider_environment(dimension),
+            **_s3_lookup_option(dimension),
+            ca_bundle=dimension.option("ca_bundle"),
+            executable=executable,
+        ) as opened,
+    ):
+        info = opened.open_existing(read_only=True)
+        if info.repository_id != keyset.repository_id or info.repository_format != keyset.repository_format:
+            raise RoomStoreBridgeError(
+                "Restic repository does not match its bound identity", code="repository-binding-mismatch",
+            )
+        yield opened
+
+
+@contextmanager
 def open_existing_room_store(
     instance: Path,
     dimension: DimensionConfig,
@@ -756,6 +795,7 @@ def open_existing_room_store(
     project_id: str | None = None,
     snapshot_id: str = "latest",
     authority_session: Any | None = None,
+    anonymous_password: bool = False,
 ):
     """Open an already-bound store, preparing local tools without remote writes."""
     if dimension.provider == "r2":
@@ -778,7 +818,7 @@ def open_existing_room_store(
         runtime_root=instance.parent / "josh-room-runtime",
         install=True,
     )
-    with _private_operation_directory() as operation_dir:
+    with _private_operation_directory() as operation_dir, ExitStack() as password_scope:
         credential_dir = operation_dir / "credentials"
         staging_dir = operation_dir / "staging"
         credential_dir.mkdir(mode=0o700)
@@ -823,31 +863,41 @@ def open_existing_room_store(
                     "bound Room Store keyset is unavailable",
                     code="room-store-unavailable",
                 )
-            _verify_native_room_store_cache(dimension, domain_id, key_generation, secret)
-            password_fd = os.open(
-                password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-            )
-            try:
-                secure_private_file(password_fd, password_file)
-                with os.fdopen(password_fd, "wb") as output:
-                    password_fd = -1
-                    output.write(secret.encode("ascii") + b"\n")
-                    output.flush()
-                    os.fsync(output.fileno())
-            finally:
-                if password_fd >= 0:
-                    os.close(password_fd)
+            if anonymous_password and dimension.provider in {"minio", "s3"}:
+                if keyset != material.keyset:
+                    raise RoomStoreBridgeError(
+                        "Room Store keyset changed while opening the recovery point",
+                        code="room-store-keyset-changed",
+                    )
+            else:
+                _verify_native_room_store_cache(dimension, domain_id, key_generation, secret)
+            password = secret.encode("ascii") + b"\n"
+            if anonymous_password:
+                password_input = password_scope.enter_context(AnonymousSecret.open(password))
+            else:
+                password_input = password_file
+                password_fd = os.open(password_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                try:
+                    secure_private_file(password_fd, password_file)
+                    with os.fdopen(password_fd, "wb") as output:
+                        password_fd = -1
+                        output.write(password)
+                        output.flush()
+                        os.fsync(output.fileno())
+                finally:
+                    if password_fd >= 0:
+                        os.close(password_fd)
             store = _restic_store_factory(
                 repository=repository,
                 cache_dir=cache_dir,
-                password_file=password_file,
+                password_file=password_input,
                 provider_env=provider_env,
                 **_s3_lookup_option(dimension),
                 ca_bundle=dimension.option("ca_bundle"),
                 executable=executable,
             )
             with store as opened:
-                repository_info = opened.open_existing()
+                repository_info = opened.open_existing(read_only=True) if anonymous_password else opened.open_existing()
                 if (
                     repository_info.repository_id != bound_repository_id
                     or repository_info.repository_format != repository_format

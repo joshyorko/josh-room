@@ -6,9 +6,37 @@ import ctypes
 import errno as errno_module
 import os
 import stat
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
+
+
+@dataclass(frozen=True, slots=True)
+class AnonymousSecret:
+    """A Linux memory file owned by a single foreground operation."""
+
+    fd: int
+
+    @property
+    def subprocess_path(self) -> str:
+        return f"/proc/self/fd/{self.fd}"
+
+    @staticmethod
+    @contextmanager
+    def open(data: bytes) -> Iterator[AnonymousSecret]:
+        fd = os.memfd_create("josh-room", os.MFD_CLOEXEC)
+        try:
+            os.fchmod(fd, 0o600)
+            if os.write(fd, data) != len(data):
+                raise OSError("Could not write a private memory file")
+            yield AnonymousSecret(fd)
+        finally:
+            os.close(fd)
+
+    def read_bytes(self) -> bytes:
+        return os.pread(self.fd, os.fstat(self.fd).st_size, 0)
 
 
 class PrivatePathError(RuntimeError):

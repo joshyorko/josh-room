@@ -702,7 +702,7 @@ def _read_remote_catalog(backend, identity_value, instance: Path, dimension_id: 
         path = Path(handle.name)
         handle.write(encrypted)
     try:
-        return Catalog.from_body(json.loads(decrypt(path, [Path(identity_value)])), dimension_id, encryption_domain_id), etag
+        return Catalog.from_body(json.loads(decrypt(path, [identity_value])), dimension_id, encryption_domain_id), etag
     finally:
         path.unlink(missing_ok=True)
 

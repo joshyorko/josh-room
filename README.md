@@ -270,6 +270,7 @@ josh-room snapshot create <project> [--source <path>] [--image <ref> ... | --all
 josh-room hydrate <project> --destination <path> [--backend local|r2] [--ide terminal|vscode|vscode-insiders] [--json]
 josh-room enter [<project>] [--backend local|r2] [--ide terminal|vscode|vscode-insiders] [--json]
 josh-room serve <project> [--snapshot latest|<id>] [--backend local|r2|minio] [--dimension <id>] [--json]
+josh-room enter <project> --ide nvim --path <room-relative-file> [--snapshot latest|<id>] [--dimension <id>]
 josh-room provider connection list [--json]
 josh-room provider connection create|update|reconnect|disconnect [options] [--json]
 josh-room provider bucket list|create|check [options] [--json]
@@ -298,7 +299,85 @@ The older `connections` and `buckets` command families remain compatibility
 aliases only. `enter` resolves the selected Dimension and Room, reuses a
 corroborated device-local materialization when present, or hydrates into the
 configured workspace root and launches the selected IDE only after durable
-completion.
+completion. For a single edit before hydration, use on-demand editing.
+
+### Edit a Room file before hydration
+
+In VS Code with a Linux extension host, run **Josh Room: Open Room File…**,
+choose a MinIO or S3 Room, and browse to a UTF-8 text file up to 2 MiB.
+The same picker offers exact Catalog parent and child recovery points.
+You can also enter a relative path. To reopen a draft against an older
+snapshot, use **Open Room File…** on that recovery point in the Rooms view.
+The editor reads the pinned file and any existing draft without hydrating
+the workspace. Opening a parent file leaves child recovery points pinned.
+**Enter Room…** still opens the full filesystem workspace.
+
+On a Room draft tab, **Save Room Draft** and the editor's Save action both
+commit to Room storage. The success notice follows conditional upload and
+ciphertext read-back. A failed or stale write leaves the buffer modified.
+Save actions on ordinary file tabs still save to the local filesystem.
+
+VS Code can store plaintext recovery backups of modified native editor
+buffers, even with hot exit turned off. The extension asks before loading
+the first Room file in a session. Use an editor profile suitable for that
+plaintext exposure. The extension and controller pass file text through
+memory and pipes. The remote draft is encrypted for its recovery recipients.
+
+Use a Linux terminal with Neovim 0.10 or later and age installed. Sign in to a Dimension
+with a Room Store snapshot.
+
+```bash
+josh-room enter room-synthetic --dimension minio-main --ide nvim
+```
+
+Choose a file in Neovim or append `--path notes.txt` to open it directly.
+Use `:RoomBrowse` or `:RoomOpen relative/path.txt` to switch files.
+Enter pins the recovery point selected from the encrypted Catalog and
+reads existing UTF-8 text files up to 2 MiB from its Restic snapshot.
+Save publishes the usual snapshot. You can choose the file after
+publication. On first use, the managed Restic runtime may need installing.
+Large directory trees, repository indexes, and storage latency can add
+time. Use full hydration for a local filesystem tree, builds, or other editors.
+
+For frequently used entry files, MinIO and S3 publishers can still opt
+in to a bounded age-encrypted copy from an exact snapshot. Opening that
+file directly with `--path` skips Restic.
+In VS Code, choosing **Enter a relative path** for the same file also skips
+Restic.
+
+```bash
+josh-room room-store prepare-edit room-synthetic --dimension minio-main \
+  --snapshot <id> --path notes.txt
+```
+
+Use `:w` to save an encrypted draft to the Dimension. Neovim acknowledges
+the write after a conditional upload and verification of the exact ciphertext
+from storage. A rejected or unconfirmed write leaves the buffer modified.
+S3-compatible editing requires conditional PUT support and permission to
+read and write the edit objects and distinguish missing keys. After a newer
+snapshot is published, use `--snapshot <id>` to reopen the draft against
+its original recovery point.
+
+The latest draft for each pinned path survives loss of the client disk
+as long as the bucket retains the object. Josh Room prints its opaque
+object key on a normal editor exit. To recover with the offline recovery
+identity, download the object from that Dimension. If you lost the key
+receipt, list `edit/v2/draft/` and identify the draft by the Room, path,
+and snapshot ID inside the decrypted file. Catalog drafts use
+`composition/v1/<namespace>/edit/v2/draft/`. The draft also contains the
+original file digest. Run this command in a private terminal.
+
+```bash
+age --decrypt --identity /path/to/recovery.agekey /path/to/saved-draft.age
+```
+
+Keep a separate copy of the ciphertext for recovery after bucket loss.
+The prepared file and draft use locators derived from the operational
+identity. If the identity changes, recover an existing draft using its
+object key and offline identity, and prepare the entry file again. Drafts
+from the earlier local-edit candidate can still be decrypted from their
+original `edit-drafts` directory. To put a draft into a new Room snapshot,
+hydrate the Room, apply the recovered text, and use the regular Save workflow.
 
 ## Opt-in agent session checkpoint
 
