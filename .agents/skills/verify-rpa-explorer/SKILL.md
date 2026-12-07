@@ -1,18 +1,37 @@
 ---
 name: verify-rpa-explorer
-description: Launch, doctor, drive and clean the real installed Josh Room VSIX through task-owned RCC Robocorp Browser automations; verify scoped Catalog selection, Save and cold child hydration with synthetic fixtures.
+description: Dogfood and qualify user-facing Josh Room changes through the actual installed VS Code VSIX and managed runtime with task-owned RCC Robocorp Browser automation, including Enter, Save, Catalog and recovery. Use for UI changes or controller/runtime changes that affect the editor workflow.
 ---
 
 # Verify the installed Room explorer
 
-Read `scripts/rpa_explorer/roles.json` explicitly before assigning roles. This is
-invocation-scoped Codex/T3 configuration, not a Cursor rule or a global override.
-Use live `orchestrator_capabilities` and `delegate_task` provider/model/options.
-Never invent provider IDs, substitute an unavailable model or exceed xhigh.
-Coordinator Sol 6.2 high and independent judgment Astra 6.2 high ran in this
-session; Luna is catalog-only and Antigravity Neon is unqualified. Preserve
-existing user pins. This skill explicitly loads the role file; no automatic
-Codex routing from a Cursor model rule is claimed.
+Begin with [verify-product-surface](../verify-product-surface/SKILL.md). Select
+an affected workflow from the current manifest and command implementation, not
+just the nearest existing Catalog example. The current robot's feature map and
+typed action contract define what is actually supported; inspect them before
+claiming coverage. Record missing actions or prerequisites as unqualified.
+Extend the existing narrow contract only when the task authorizes it and use
+the receiver safety skill when its fence or accounting changes. Never bypass
+it with arbitrary browser injection or a substitute CLI demo.
+
+A single agent can drive a mission. If delegating in T3, read
+`scripts/rpa_explorer/roles.json` and the live `orchestrator_capabilities`
+catalog; preserve user pins and use supported provider/model/options. The role
+file records historical pilot evidence, not a requirement to use Codex or a
+claim that another provider has been qualified. Never invent model IDs or
+substitute an unavailable model. These instructions apply to all agent harnesses.
+
+## Coverage preflight
+
+Read `scripts/rpa_explorer/mission.json`, `actions.py`, `target.py` and the
+feature map before starting. The current mission admits nine commands and
+covers scoped Catalog workflows. Native `joshRoom.enter` and `joshRoom.save`
+are not admitted; general editor editing is not yet a qualified action. A
+passing Catalog scenario cannot qualify those operations. Report unsupported
+workflows as NOT RUN with the exact command/fixture/action gap (blocked by
+harness coverage). If the task authorizes extending the harness, keep the
+existing narrow typed actions and session fences, run relevant contract/safety
+checks, and update the feature map only after observed evidence.
 
 ## Launch
 

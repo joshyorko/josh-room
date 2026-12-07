@@ -6,6 +6,19 @@ The original deterministic pilot and its immutable evidence remain in
 changed. The product candidate remains explicit; separate Dakota fixes are not
 qualified by these runs.
 
+## Scope and routing
+
+This is the existing installed-extension verification harness. For changes to
+user-facing behavior, follow the [product-surface skill](../../.agents/skills/verify-product-surface/SKILL.md)
+and select the affected visible workflow before running a mission. The current
+`mission.json` admits nine Catalog-oriented commands; native `joshRoom.enter`
+and `joshRoom.save` are not admitted. General editor editing is not qualified
+by these actions. Inspect the current allowlist, fixture and action contract.
+If the required path is unsupported, record the exact coverage blocker; do not
+claim success from an unrelated Catalog run or replace the installed UI with
+a CLI demo. Extend the existing bounded action contract only within the task's
+authorized scope, then verify the receiver and update the feature map.
+
 ## Three distinct lanes
 
 - `explore_batches`: a human/agent chooses typed batches from actual returned

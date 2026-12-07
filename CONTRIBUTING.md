@@ -21,6 +21,29 @@ If none of those contracts change, write a concrete reason. For example:
 Do not add empty or unrelated edits to make the documentation section look
 complete. Do not use “N/A” or “docs unchanged” without saying why.
 
+## Qualify the affected product surface
+
+Follow [verify-product-surface](.agents/skills/verify-product-surface/SKILL.md)
+for user-facing changes, including backend/controller changes that alter a
+native workflow. Trace the affected extension command and run the actual
+installed candidate through
+[verify-rpa-explorer](.agents/skills/verify-rpa-explorer/SKILL.md). Identify the
+VSIX digest, executed controller source, environment pins and target; retain
+sanitized UI observations and corroborating postconditions. Do not count an
+unrelated RPA scenario as qualification of a new feature.
+
+If the harness cannot exercise the affected path, record the missing coverage
+or prerequisite and the unqualified behavior. A scoped CLI experiment may be
+reviewed on its own evidence, but cannot be labeled extension-complete. For
+pure documentation or unrelated maintenance, state why UI qualification is not
+applicable. The policy is not an automatic CI gate: the current CI does not run
+the RPA explorer. Future enforcement should reuse its receipts and candidate
+binding rather than require a blanket full UI suite for every change. Start
+with cheap contract tests and manifest/mission coverage drift checks, plus an
+affected-workflow evidence check that rejects a missing or mismatched receipt
+or missing blocked/out-of-scope reason. Validate a future check against the
+historical CLI-only completion report; do not treat this proposal as implemented.
+
 ## Report exact verification evidence
 
 For each check, name the command or workflow, the scope it covered, and its
@@ -37,6 +60,7 @@ different level:
 | Mock or fixture test | The tested logic handles the supplied synthetic inputs. | That the actual command, package, runtime, platform, or provider works. |
 | Actual CLI entry point | The checked-out command starts and performs the tested operation. | VSIX installation, native RCC/JAT execution, another platform, or live-provider behavior. |
 | VSIX package check | The built extension package contains the checked files and metadata. | Successful installation or behavior on a target platform. |
+| Installed VSIX workflow (RPA) | The observed user workflow and independently checked postconditions on the exact installed candidate and executed runtime. | Other commands, providers, platforms, or workflows not actually exercised. |
 | Native RCC/JAT run | The tested operation works with the named RCC and JAT artifacts. | Other versions, platforms, or providers. |
 | Platform qualification | The named checks passed on the named operating system and architecture. | Untested platforms or live-provider behavior. |
 | Live-provider check | The named operation worked against the named real provider under the recorded conditions. | Other providers, credentials, environments, or operations. |

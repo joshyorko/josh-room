@@ -1,6 +1,9 @@
 # Josh Room agent boundaries
 
-Josh Room is a public-first, one-owner CLI for encrypted workspace snapshots.
+Josh Room is a public-first, one-owner, extension-first product for encrypted
+development workspaces. The native VS Code extension (`vscode-extension/`) is
+the primary user application. The CLI and managed controller supply the shared
+domain operations; OMP is a secondary agent-native surface.
 
 - Room of Requirement owns the base image and template.
 - Josh All The Things owns capture/restore and Hauler details.
@@ -36,9 +39,40 @@ or examples. A fixed MinIO keyset intentionally makes a bucket credential an
 enrollment-capable trust decision, but it never stores a recovery private
 identity in the bucket.
 
-Verify with the focused Python tests, the real JAT/age local vertical when those
-tools are installed, JSON/shell checks, secret scanning, and `git diff --check`.
+## Product-first verification
+
+For any change to user-visible behavior (including controller changes that affect
+it), read [verify-product-surface](.agents/skills/verify-product-surface/SKILL.md)
+before designing the change. Read the file directly if your agent does not
+automatically discover repository skills. Trace the affected installed-extension
+workflow, then dogfood that workflow with
+[verify-rpa-explorer](.agents/skills/verify-rpa-explorer/SKILL.md) using the actual
+candidate and its managed runtime. Use the existing RCC robot, not a new harness.
+
+Report the exact candidate, executed runtime, observed UI result, and verified
+postcondition. A CLI/Neovim benchmark, passing unit tests, packaging or managed
+runtime acquisition alone is not installed-extension qualification. If a required
+UI path or prerequisite is missing, report it as a gap and the feature as not
+UI-qualified; do not substitute an easier surface or fake a pass. Explicitly
+scoped CLI-only experiments and unrelated maintenance do not require a UI run.
+
+Run affected Python tests (`uv run pytest`), JavaScript extension tests
+(`node --test vscode-extension/*.test.js`), OMP tests when affected, the real
+JAT/age local vertical when applicable and installed, JSON/shell checks, secret
+scanning, and `git diff --check`. Use
+[verify-discovery-admission](.agents/skills/verify-discovery-admission/SKILL.md)
+when changing discovery admission and
+[verify-rpa-explorer-safety](.agents/skills/verify-rpa-explorer-safety/SKILL.md)
+when changing receiver fencing or accounting.
 Report unavailable tools and secret-gated R2 tests as skipped, never passed.
+
+| Rule | Verification / enforcement |
+| --- | --- |
+| Exercise the affected primary product workflow | Installed VSIX RPA semantic assertions and actual postconditions; required by policy, not yet an automatic CI gate. |
+| Bind evidence to the candidate and managed runtime | Existing candidate/session/installed-file checks, controller parity and runtime receipts; verify the executed source as well as environment pins. |
+| Keep the RPA target isolated and bounded | Existing session fence, mission budgets, synthetic fixture and cleanup checks. |
+
+Do not mistake this rule table for proof that an agent ran the checks.
 
 For every pull request, state the documentation impact, exact verification
 evidence, and remaining limits. Follow [CONTRIBUTING.md](CONTRIBUTING.md) for

@@ -18,6 +18,11 @@ Josh Room native VS Code UX ──┬── managed pinned RCC
                               └── invokes JAT capture/restore/serve substrate
 ```
 
+The native VS Code extension is the primary application surface. The CLI and
+managed controller are shared implementation/automation interfaces, not a
+substitute for the extension's user workflow. Keep domain logic in the existing
+controller and qualify changes through the affected installed surface.
+
 Josh Room owns logical projects, encrypted catalog resolution, snapshot
 envelopes, encryption orchestration, local/R2 transport, safe hydration,
 receipts, the CLI, and the thin Room template. It does not own base images,

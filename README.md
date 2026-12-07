@@ -1,7 +1,11 @@
 # Josh Room
 
-Your development workspaces, on demand.
+Your development workspaces, on demand, through the native VS Code extension.
 
+The standalone VSIX is the primary Josh Room application: manage storage,
+Dimensions, Rooms, recovery points, Save, Enter and JAT tools from the native
+editor UI. The Python CLI and managed controller provide the shared encrypted
+snapshot operations; the OMP extension is a secondary agent-native surface.
 Josh Room gives logical names to encrypted development-workspace snapshots and
 restores them into a local or remote development workspace.
 
@@ -12,9 +16,8 @@ Cloudflare remains the R2-only authority. Provider credentials and encryption
 material are separate, and private identities or credentials never appear in
 config, workspace files, logs, receipts, argv, Git, or examples.
 
-```bash
-josh-room enter hive
-```
+Open the **Josh Room** Activity Bar view in VS Code or VS Code Insiders, connect
+storage, and choose a Room to enter. See the standalone VSIX instructions below.
 
 Josh's All the Things provides the separate Hauler capture and restore
 substrate. Josh Room provides project identity, age encryption, private R2
@@ -122,7 +125,9 @@ The optional golden-host template copies the native extension without running a
 JAT workload. On a plain host, the packaged extension owns RCC bootstrap and
 the JAT artifact owns Hauler.
 
-Daily use is:
+For daily use, open the Josh Room Activity Bar view, connect or select storage,
+then use the native Enter Room and Save Room commands. For CLI automation or a
+scoped diagnostic, the underlying operations are also available:
 
 ```bash
 josh-room doctor --backend r2
@@ -305,6 +310,12 @@ Codex and the narrow Claude linear-text slice are history-only. T3 capture remai
 blocked on a missing upstream identity-preserving recovery API. Normal Save and Enter are unchanged.
 
 ## Evidence and current limits
+
+For user-facing changes, qualify the actual installed candidate with the existing
+[RCC RPA explorer](scripts/rpa_explorer/README.md) and
+[product-surface verification skill](.agents/skills/verify-product-surface/SKILL.md).
+CLI/Neovim, unit-test, packaging and managed-runtime results are separate
+engineering evidence, not proof of the native extension workflow.
 
 The test suite includes real synthetic JAT/Hauler/age local hydration and a
 secret-gated private R2 create/read-back/catalog/fresh-hydrate acceptance test.
