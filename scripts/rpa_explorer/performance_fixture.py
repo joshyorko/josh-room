@@ -174,6 +174,8 @@ def evidence(mode):
             if phase == "open_start":
                 assert not HYDRATED.exists()
                 result["snapshot_id"] = seed["snapshot_id"]
+                cache = ROOT / "cache/josh-room/room-store"
+                result["room_store_cache_files"] = sum(path.is_file() for path in cache.rglob("*"))
         else:
             result = {"checkpoint": phase, "audit_delta": dict(current - Counter(json.loads(start.read_text())))}
     elif phase == "hydrated":
@@ -203,6 +205,22 @@ def evidence(mode):
         assert digest((HYDRATED / "payload.bin").read_bytes()) == seed["payload_sha256"]
         result = {"original_snapshot": seed["snapshot_id"], "published_snapshot": marker["snapshot_id"],
                   "remote_readme_sha256": digest(text), "unrelated_file_unchanged": True}
+    elif phase == "diagnose_hydrate":
+        from josh_room.auth import resolve_encryption_material
+        from josh_room.cli import _scoped_encryption_material
+        from josh_room.room_store_bridge import RoomStoreBridgeError, _create_backend, hydrate_room_store
+        instance = ROOT / "perf-diagnostic"
+        backend = _create_backend(dimension, instance)
+        def resolve(identity):
+            return resolve_encryption_material(dimension, backend, allow_initialize=False, identity_path=identity)
+        with _scoped_encryption_material(instance, resolve) as material:
+            try:
+                hydrate_room_store(instance, dimension, ROOM, HYDRATED, material, snapshot_id=seed["snapshot_id"])
+                result = {"fixture_only": True, "restore": hydrate_receipt(seed)}
+            except RoomStoreBridgeError as failure:
+                fields = ("error_type", "error_site", "error_line", "missing_attribute")
+                result = {"fixture_only": True, "code": failure.code,
+                          **{key: failure.result[key] for key in fields if key in (failure.result or {})}}
     else:
         raise ValueError("Unknown performance fixture")
     (ROOT / f"fixture-{mode}.json").write_text(json.dumps(result))
