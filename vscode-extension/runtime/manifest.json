@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "extension_version": "1.0.6",
+  "extension_version": "1.0.7",
   "rcc": {
     "version": "v18.20.0",
     "platforms": {
@@ -22,63 +22,63 @@
     "robot": "runtime/controller/robot.yaml",
     "environment_artifacts": {
       "linux-x64": {
-        "digest": "sha256:af05ca49a7e66e8607bdcfe46a623d2ee87db377f4474ac863f990afbb4ce5ee",
-        "specification_digest": "sha256:5381c4b2a1cf2ffaef3abb78c1f0609d37907a2f6093a4260ba8ab5c91736839",
+        "digest": "sha256:56af8e6023bcde232db2a8d169e99e4a78d0489fb65691cab53c1806a88d1b13",
+        "specification_digest": "sha256:54ad0262ac65d933fd09d212e28b8a557290fbffc6ff2a5cda0d6ae75e9a253d",
         "platform": "linux-x64",
         "archive": {
           "asset": "josh-room-controller-linux-amd64.rcca",
-          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-cce7e1ef235b16c5b02f73ae96fb23c74871fa01-106d95154f8f3e9c48a1c26b37a2ec603c18f79e9bd9b21f46e3f5fab138b2c2/josh-room-controller-linux-amd64.rcca",
-          "sha256": "6ac4d6c1b5297bf268a52fe1426f262b8bc9ead96078b50b94074c8071d2b516",
-          "size": 101270527
+          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-301643ab1e6dbca867b6f90a20d589b8e542918c-0b8e3157ab8107699b3cc2fd6aacb865db2054031e57c6dbc324c25a7499272b/josh-room-controller-linux-amd64.rcca",
+          "sha256": "bf7053f7545c1f4d7bd3dc4e64b8eee57b1b6536e8977c098d6b50118bc7f8af",
+          "size": 101274731
         },
-        "source_sha": "cce7e1ef235b16c5b02f73ae96fb23c74871fa01",
+        "source_sha": "301643ab1e6dbca867b6f90a20d589b8e542918c",
         "rcc_version": "v18.20.0",
         "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-        "input_digest": "sha256:81ca28820ad5eaa5298a41ed1ecaa208b2d770a77b5a40ac41f4937b96819900",
+        "input_digest": "sha256:c2eedb575e0b82ae8bfb464f3d997fa754dec45f46998f4be55a82cfd8154d96",
         "freeze": {
           "asset": "environment_linux_amd64_freeze.yaml",
-          "sha256": "809d0a3a9691595f40439982029e5693391e966490ee6aafa0b99928e67358bd",
+          "sha256": "39dce832a142ee0bdfed976b5af4a2e1db854fb6b2f2fde0c802ecb37c2044b2",
           "size": 956
         }
       },
       "win32-x64": {
-        "digest": "sha256:7924b8a6d5d4c76d7253a61e04316ba45f1a719b1f646533f40b5b74de23ea68",
-        "specification_digest": "sha256:3cecb543ccf9d3ab8ea0c9a944084a2c7b1ff9d37e0f71981bb2d12d6e95802b",
+        "digest": "sha256:8c0d103a3a4f0e4593b69539f2cea2e1482bfe636f621be640834a76c6c46a2e",
+        "specification_digest": "sha256:a3519bf8a3d14bddce27ff294852538549d58463dae83789aa097e3c36c7689e",
         "platform": "win32-x64",
         "archive": {
           "asset": "josh-room-controller-windows-amd64.rcca",
-          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-cce7e1ef235b16c5b02f73ae96fb23c74871fa01-106d95154f8f3e9c48a1c26b37a2ec603c18f79e9bd9b21f46e3f5fab138b2c2/josh-room-controller-windows-amd64.rcca",
-          "sha256": "142fc13033a653aac503af59949951ea6ce9a8ba95734fa599d2904d6627c079",
-          "size": 78188875
+          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-301643ab1e6dbca867b6f90a20d589b8e542918c-0b8e3157ab8107699b3cc2fd6aacb865db2054031e57c6dbc324c25a7499272b/josh-room-controller-windows-amd64.rcca",
+          "sha256": "367ef5d868a68906dc1f0c732036da6ebabcd3b5ccd8f7b5b109d29cf40173d8",
+          "size": 78189071
         },
-        "source_sha": "cce7e1ef235b16c5b02f73ae96fb23c74871fa01",
+        "source_sha": "301643ab1e6dbca867b6f90a20d589b8e542918c",
         "rcc_version": "v18.20.0",
         "rcc_sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
-        "input_digest": "sha256:9db0bf42a1ab08d8da1bdc9b8e763c84a6d874159e060c6c2383a30a13590d86",
+        "input_digest": "sha256:96cf4af9536449b192b44b03354c6929220aaf5f5f8e6cc70e2aa0cc5fc2c042",
         "freeze": {
           "asset": "environment_windows_amd64_freeze.yaml",
-          "sha256": "5829a327e8eed366b9c5242df624ba3ee5fa52b9f229cfed74bdbe9318a60304",
+          "sha256": "e93b87460f8f924679db8e612e69e01dd7da9ac651ea463eb8aeb115250813ff",
           "size": 881
         }
       }
     },
     "environment_artifact": {
-      "digest": "sha256:af05ca49a7e66e8607bdcfe46a623d2ee87db377f4474ac863f990afbb4ce5ee",
-      "specification_digest": "sha256:5381c4b2a1cf2ffaef3abb78c1f0609d37907a2f6093a4260ba8ab5c91736839",
+      "digest": "sha256:56af8e6023bcde232db2a8d169e99e4a78d0489fb65691cab53c1806a88d1b13",
+      "specification_digest": "sha256:54ad0262ac65d933fd09d212e28b8a557290fbffc6ff2a5cda0d6ae75e9a253d",
       "platform": "linux-x64",
       "archive": {
         "asset": "josh-room-controller-linux-amd64.rcca",
-        "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-cce7e1ef235b16c5b02f73ae96fb23c74871fa01-106d95154f8f3e9c48a1c26b37a2ec603c18f79e9bd9b21f46e3f5fab138b2c2/josh-room-controller-linux-amd64.rcca",
-        "sha256": "6ac4d6c1b5297bf268a52fe1426f262b8bc9ead96078b50b94074c8071d2b516",
-        "size": 101270527
+        "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-301643ab1e6dbca867b6f90a20d589b8e542918c-0b8e3157ab8107699b3cc2fd6aacb865db2054031e57c6dbc324c25a7499272b/josh-room-controller-linux-amd64.rcca",
+        "sha256": "bf7053f7545c1f4d7bd3dc4e64b8eee57b1b6536e8977c098d6b50118bc7f8af",
+        "size": 101274731
       },
-      "source_sha": "cce7e1ef235b16c5b02f73ae96fb23c74871fa01",
+      "source_sha": "301643ab1e6dbca867b6f90a20d589b8e542918c",
       "rcc_version": "v18.20.0",
       "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-      "input_digest": "sha256:81ca28820ad5eaa5298a41ed1ecaa208b2d770a77b5a40ac41f4937b96819900",
+      "input_digest": "sha256:c2eedb575e0b82ae8bfb464f3d997fa754dec45f46998f4be55a82cfd8154d96",
       "freeze": {
         "asset": "environment_linux_amd64_freeze.yaml",
-        "sha256": "809d0a3a9691595f40439982029e5693391e966490ee6aafa0b99928e67358bd",
+        "sha256": "39dce832a142ee0bdfed976b5af4a2e1db854fb6b2f2fde0c802ecb37c2044b2",
         "size": 956
       }
     }

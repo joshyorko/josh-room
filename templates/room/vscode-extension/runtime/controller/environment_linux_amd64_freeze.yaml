@@ -18,7 +18,7 @@ rcc:
     - libffi=3.5.2
     - libgcc=16.2.0
     - libgomp=16.2.0
-    - liblzma=5.8.3
+    - liblzma=5.8.5
     - libmpdec=4.0.0
     - libsqlite=3.54.1
     - libuuid=2.42.4
