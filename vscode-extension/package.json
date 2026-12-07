@@ -844,7 +844,7 @@
         },
         {
           "command": "joshRoom.openRoomFile",
-          "when": "view == joshRoom.rooms && (viewItem == room || viewItem == current-room || viewItem == logical-jat || viewItem == catalog-point || viewItem == catalog-child-point)",
+          "when": "view == joshRoom.rooms && viewItem =~ /^(room|current-room|logical-jat|catalog-point(-deletable)?|catalog-child-point)$/",
           "group": "2_open@2"
         },
         {
