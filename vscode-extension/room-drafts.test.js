@@ -42,7 +42,7 @@ function fixture(request, consent = "Open Room File") {
   };
   const drafts = createRoomDrafts(vscode, request);
   provider = drafts.provider;
-  return { drafts, notices, document: () => document };
+  return { drafts, notices, document: () => document, documents: vscode.workspace.textDocuments };
 }
 
 test("native draft saves only after a pinned remote commit and keeps dirty state on rejection", async () => {
@@ -154,4 +154,37 @@ test("deactivation cancels a lease while the picker is waiting", async () => {
   await assert.rejects(result, /disposed/);
   choose.resolve(undefined);
   assert.equal(f.document(), undefined);
+});
+
+test("closing a tab retires its lease and a new tab saves independently", async () => {
+  const finished = Promise.withResolvers();
+  let opens = 0;
+  let commits = 0;
+  const f = fixture(async action => {
+    if (action === "open") {
+      opens++;
+      return { snapshot_id: snapshot, version: "reopened", text_b64: "YmFzZQo=" };
+    }
+    commits++;
+    return { snapshot_id: snapshot, version: "saved" };
+  });
+  await f.drafts.openWithLease(async handle => {
+    await handle(async frame => {
+      assert.equal(frame.action, "open");
+      return { snapshot_id: snapshot, version: "opened", text_b64: "YmFzZQo=" };
+    });
+    finished.resolve();
+  }, read => f.drafts.select(binding(), (action, _point, body) => read({ action, body })));
+  const old = f.document();
+  f.documents.splice(f.documents.indexOf(old), 1);
+  f.drafts.release(old);
+  await finished.promise;
+  assert.throws(() => f.drafts.provider.readFile(old.uri), /missing/);
+  await f.drafts.open(binding());
+  const doc = f.document();
+  doc.content = Buffer.from("new text");
+  doc.isDirty = true;
+  assert.equal(await f.drafts.saveActive(), "saved");
+  assert.equal(opens, 1);
+  assert.equal(commits, 1);
 });

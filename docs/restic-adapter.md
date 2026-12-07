@@ -115,18 +115,15 @@ Each tree blob is bounded by the adapter's capture limit, 4 MiB by default.
 A larger directory tree fails closed rather than returning an incomplete
 inventory.
 
-Selective editing under Restic 0.19.1 checks the repository configuration,
-validates the exact snapshot tree and file type and size with `ls --json`,
-then reads the bounded file through `dump`. Each command opens the repository.
-A single-open replacement needs a supported Restic read operation that
-validates the expected repository ID and format, full snapshot and tree IDs,
-path, regular-file type and byte bound before returning data. The existing
-`dump` command can archive a directory and supplies no matching admission
-witness. A future pin needs an upstream release or a maintained, reproducible
-build from an exact Restic source revision with its BSD-2-Clause notice and
-dependency notices. Qualify the checksum-pinned artifact on admitted platforms
-with existing TLS and backend credentials, malformed bindings, oversized
-files, cancellation and bounded metadata use before changing the runtime pin.
+Managed selective editing builds one read command against the checksum-pinned
+Restic 0.19.1 source. The RCC artifact contains the executable, its checksum,
+source and toolchain provenance, and license notices. The command uses Restic's
+native backend and TLS configuration. It opens the repository once, checks
+its ID and format, verifies the full snapshot and tree IDs, and admits only
+the exact regular file within the byte budget. It returns content only after
+checking the complete file. It still loads the repository index and bounds
+the size of each traversed directory tree. Standalone reads continue to use
+the stock Restic commands. Capture and hydration keep their existing runtime.
 
 `restore()` requires a new destination path and delegates staging/promotion
 policy to its caller. `check(read_data=False, read_data_subset=None)` runs only
