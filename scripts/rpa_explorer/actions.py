@@ -191,11 +191,11 @@ class Workbench:
             tabs.nth(action["index"]).and_(self.draft_tab()).wait_for()
             self.draft_editor().wait_for()
         elif kind == "draft_close":
-            tab = self.draft_tab(":not(.dirty)")
+            self.draft_tab(":not(.dirty)").wait_for()
             self.draft_editor().wait_for()
             tabs = self.page.locator(DRAFT_TAB)
             count = tabs.count()
-            self.call(tab.locator(".tab-actions .action-label.codicon-close").click)
+            self.call(self.page.keyboard.press, "Control+F4")
             from playwright.sync_api import expect
             expect(tabs).to_have_count(count - 1)
         elif kind == "folder":
