@@ -13,6 +13,7 @@ import urllib.request
 import zipfile
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from josh_room.tls import system_ssl_context
 
 RESTIC = "0.19.1"
