@@ -125,11 +125,17 @@ def resolve_catalog_snapshot(namespace, room, snapshot, authority):
 
 
 @contextmanager
-def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *, read_only=False):
+def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *,
+                          read_only=False, exact_read=False):
     """Resolve a committed Catalog recovery point in its own encrypted repository."""
     envelope, catalog, record, descriptor = resolve_catalog_snapshot(namespace, room, snapshot, authority)
     with store_factory(envelope['secret']) as store:
-        repository = store.open_existing(read_only=True) if read_only else store.open_existing()
+        if exact_read:
+            from .restic_store import RepositoryInfo
+            workspace = descriptor.to_dict()["workspace"]
+            repository = store.bind_exact_reader(RepositoryInfo(envelope["repository_id"], workspace["repository_format"]))
+        else:
+            repository = store.open_existing(read_only=True) if read_only else store.open_existing()
         if repository.repository_id != envelope['repository_id']:
             raise ValueError('Catalog snapshot repository differs')
         yield SimpleNamespace(project_id=room, catalog=catalog,

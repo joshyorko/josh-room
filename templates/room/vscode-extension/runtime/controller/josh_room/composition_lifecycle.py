@@ -833,7 +833,7 @@ def _composition_cache_directory(
 
 @contextmanager
 def provider_runtime(instance, dimension, material, namespace, *, authority_session=None, authority_only=False,
-                     capture_workspace=None, staging_bytes=0, memory_only=False):
+                     capture_workspace=None, staging_bytes=0, memory_only=False, exact_read=False):
     from .private_paths import AnonymousSecret
     from .room_store_bridge import (
         _create_backend,
@@ -906,8 +906,9 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
                 or resolved_workspace.is_relative_to(resolved_cache)
             ):
                 raise ValueError("composition cache must be outside the capture workspace")
-        executable = _verified_restic_executable(
-            runtime_root=Path(instance).parent / "josh-room-runtime", install=True
+        executable = (
+            _verified_restic_executable(runtime_root=Path(instance).parent / "josh-room-runtime", install=True)
+            if not exact_read else None
         )
 
         def store_factory(secret):

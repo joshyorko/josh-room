@@ -17,6 +17,42 @@ def api():
     return importlib.import_module("josh_room.restic_store")
 
 
+def test_exact_reader_verifies_prefix_binary_before_dispatch(monkeypatch, tmp_path):
+    import hashlib
+
+    module = api()
+    monkeypatch.setattr(module.sys, "prefix", str(tmp_path))
+    directory = tmp_path / ("Scripts" if os.name == "nt" else "bin")
+    directory.mkdir()
+    executable = directory / ("josh-room-restic.exe" if os.name == "nt" else "josh-room-restic")
+    executable.write_bytes(b"synthetic compiled reader")
+    (tmp_path / "josh-room-restic-reader.json").write_text(json.dumps({
+        "schema": 1, "restic": module.RESTIC_VERSION,
+        "binary_sha256": hashlib.sha256(executable.read_bytes()).hexdigest(),
+    }))
+    calls = []
+
+    def process(args, **_kwargs):
+        calls.append(args)
+        return FakeProcess(b"read")
+
+    password = tmp_path / "password"
+    password.write_text("synthetic")
+    password.chmod(0o600)
+    expected = module.RepositoryInfo("a" * 64, 2)
+    with module.ResticStore(repository=tmp_path, cache_dir=tmp_path / "cache",
+                            password_file=password, process_factory=process) as store:
+        assert store.bind_exact_reader(expected) == expected
+        assert store.read_snapshot_file("b" * 64, "c" * 64, "/any/eligible.txt", max_bytes=5) == b"read"
+        with pytest.raises(module.ResticStoreError):
+            store._capture(["ls"])
+        executable.write_bytes(b"modified")
+        with pytest.raises(module.ResticStoreError):
+            store.bind_exact_reader(expected)
+    assert calls == [[str(executable), "--no-lock", "room-read", expected.repository_id,
+                      "b" * 64, "c" * 64, "/any/eligible.txt", "5"]]
+
+
 def test_repository_config_rejects_bool_format_and_invalid_repository_id():
     module = api()
     repository_id = "a" * 64

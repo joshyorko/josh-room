@@ -659,6 +659,7 @@ class ResticStore:
         self._max_entries = max_entries
         self._entered = False
         self._read_only = False
+        self._exact_reader = False
         self._active_process: Any | None = None
         self._repository_info: RepositoryInfo | None = None
         self.data_added_bytes = 0
@@ -737,6 +738,7 @@ class ResticStore:
         self._active_process = None
         self._entered = False
         self._read_only = False
+        self._exact_reader = False
         self._snapshot_info.clear()
 
     def _ensure_open(self) -> None:
@@ -763,9 +765,11 @@ class ResticStore:
         return env
 
     def _spawn(self, args: list[str], *, cwd: Path | None = None) -> Any:
+        if self._exact_reader and args[:2] != ["--no-lock", "room-read"]:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         if self._read_only:
             command = args[1] if args[0] == "--no-lock" else args[0]
-            if command not in {"version", "cat", "ls", "dump", "snapshots"}:
+            if command not in {"version", "cat", "ls", "dump", "snapshots", "room-read"}:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
             if command != "version" and args[0] != "--no-lock":
                 args = ["--no-lock", *args]
@@ -1265,6 +1269,14 @@ class ResticStore:
         tree_id = _validate_snapshot_id(tree_id)
         if _normalize_virtual_path(path, self._max_json_event_bytes) == "." or max_bytes < 0:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+        if self._exact_reader:
+            with self._process([
+                "--no-lock", "room-read", self.repository_info.repository_id,
+                snapshot_id, tree_id, path, str(max_bytes),
+            ]) as reader:
+                data = self._read_capture(reader, max_bytes=max_bytes)
+                self._raise_exit(self._wait(reader))
+                return data
         # Admit the exact file first. Restic's dump command can archive directories.
         with self._process(["--no-lock", "ls", "--json", snapshot_id, path]) as listing:
             events = self._read_lines(listing)
@@ -1295,6 +1307,36 @@ class ResticStore:
             if len(data) != entry.size:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
             return data
+
+    def bind_exact_reader(self, expected: RepositoryInfo) -> RepositoryInfo:
+        """Defer repository verification to one read using the authenticated binding."""
+        self._ensure_open()
+        if expected.repository_format != SUPPORTED_REPOSITORY_FORMAT:
+            raise ResticStoreError(ResticStoreErrorCode.REPOSITORY_FORMAT)
+        prefix = Path(sys.prefix)
+        directory = "Scripts" if os.name == "nt" else "bin"
+        suffix = ".exe" if os.name == "nt" else ""
+        executable = prefix / directory / f"josh-room-restic{suffix}"
+        try:
+            receipt = prefix / "josh-room-restic-reader.json"
+            if receipt.stat().st_size > 4096 or receipt.is_symlink() or executable.is_symlink():
+                raise ValueError
+            metadata = json.loads(receipt.read_bytes())
+            digest = metadata["binary_sha256"]
+            if metadata["schema"] != 1 or metadata["restic"] != RESTIC_VERSION or not _REPOSITORY_ID.fullmatch(digest):
+                raise ValueError
+            with executable.open("rb") as stream:
+                if not 0 < os.fstat(stream.fileno()).st_size <= 64 * 1024 * 1024:
+                    raise ValueError
+                if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                    raise ValueError
+        except (OSError, KeyError, ValueError, TypeError):
+            raise ResticStoreError(ResticStoreErrorCode.VERSION_MISMATCH) from None
+        self._executable = str(executable)
+        self._read_only = True
+        self._repository_info = expected
+        self._exact_reader = True
+        return expected
 
     def verify_file_blobs(self, blob_ids: Iterable[str]) -> tuple[int, str]:
         """Stream and cryptographically verify one file's Restic data blobs, returning (size, sha256)."""

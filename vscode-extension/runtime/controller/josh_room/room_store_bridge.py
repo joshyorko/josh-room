@@ -749,7 +749,7 @@ def _latest_descriptor(
 
 
 @contextmanager
-def open_pinned_room_store_files(instance, dimension, material):
+def open_pinned_room_store_files(instance, dimension, material, *, exact_read=False):
     """Open a read-only file reader using the already selected keyset."""
     _scope(dimension, material)
     keyset = material.keyset.room_store
@@ -761,8 +761,9 @@ def open_pinned_room_store_files(instance, dimension, material):
         or keyset.repository_prefix != ROOM_STORE_PREFIX
     ):
         raise RoomStoreBridgeError("bound Room Store keyset is unavailable", code="room-store-unavailable")
-    executable = _verified_restic_executable(
-        runtime_root=Path(instance).parent / "josh-room-runtime", install=True,
+    executable = (
+        _verified_restic_executable(runtime_root=Path(instance).parent / "josh-room-runtime", install=True)
+        if not exact_read else None
     )
     cache_dir = _cache_directory(dimension)
     _private_cache(cache_dir)
@@ -778,7 +779,11 @@ def open_pinned_room_store_files(instance, dimension, material):
             executable=executable,
         ) as opened,
     ):
-        info = opened.open_existing(read_only=True)
+        if exact_read:
+            from .restic_store import RepositoryInfo
+            info = opened.bind_exact_reader(RepositoryInfo(keyset.repository_id, keyset.repository_format))
+        else:
+            info = opened.open_existing(read_only=True)
         if info.repository_id != keyset.repository_id or info.repository_format != keyset.repository_format:
             raise RoomStoreBridgeError(
                 "Restic repository does not match its bound identity", code="repository-binding-mismatch",

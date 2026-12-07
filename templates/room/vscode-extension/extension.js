@@ -1232,7 +1232,10 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
           try {
             const value = JSON.parse(line);
             if (value?.ok === false) {
-              const error = new Error(pickerPipe ? "Room file selection could not be verified." : "Inventory refused stale, unsafe or unavailable input");
+              const error = new Error(pickerPipe
+                ? (args[1] === "foreground" && value.error === "Another writer changed this Room edit object"
+                  ? value.error : "Room edit could not be verified.")
+                : "Inventory refused stale, unsafe or unavailable input");
               error.recoverable = value.recoverable === true;
               current.reject(error);
             }
@@ -1245,7 +1248,8 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         if (sessionClosed) return reject(new Error("Inventory session closed"));
         if (pending) return reject(new Error("Concurrent inventory request"));
         const frame = JSON.stringify(body) + "\n";
-        if (Buffer.byteLength(frame, "utf8") > (pickerPipe ? 8192 : 120000)) {
+        const limit = pickerPipe ? (args[1] === "foreground" && body.action === "commit" ? 3 * 1024 * 1024 : 8192) : 120000;
+        if (Buffer.byteLength(frame, "utf8") > limit) {
           const error = new Error("Inventory request exceeds frame budget");
           error.recoverable = true;
           return reject(error);
@@ -7002,11 +7006,33 @@ function activateNative(context) {
       return undefined;
     };
     const preferred = bindingFor(item);
-    if (preferred) return roomDrafts.open(preferred);
-    let selection;
-    await runJoshRoom(["room-edit", "session"], cwd, undefined, undefined, undefined, {
-      timeoutMs: 300000,
-      inventoryHandler: async (read) => {
+    return roomDrafts.openWithLease(
+      async (handle, signal) => {
+        const cancellation = createCancellationController();
+        const cancel = () => cancellation.cancel();
+        signal.addEventListener("abort", cancel, { once: true });
+        if (signal.aborted) cancel();
+        try {
+          return await runJoshRoom(["room-edit", "foreground"], cwd, cancellation.token, undefined, undefined, {
+            timeoutMs: 300000,
+            inventoryHandler: read => handle(body => {
+              assertWorkspaceTrusted("open or save a Room draft");
+              return read(body);
+            }),
+          });
+        } finally {
+          signal.removeEventListener("abort", cancel);
+          cancellation.dispose();
+        }
+      },
+      async read => {
+        const select = async binding => {
+          const selected = await roomDrafts.select(binding, (action, point, body) =>
+            read({ action, ...point, namespace: point.namespace ?? null, body }));
+          assertWorkspaceTrusted("open a Room draft");
+          return selected;
+        };
+        if (preferred) return select(preferred);
         const catalog = await read({ action: "choices" });
         const choices = nativeRegistry.flattenDimensionRooms(catalog).flatMap(room => {
           const binding = bindingFor(room);
@@ -7028,14 +7054,9 @@ function activateNative(context) {
         const selected = await vscode.window.showQuickPick(choices, {
           title: "Open Room File", placeHolder: "Choose a MinIO or S3 Room or Catalog recovery point",
         });
-        if (selected) selection = await roomDrafts.select(selected.binding, (action, binding, body) => {
-          assertWorkspaceTrusted("open a Room draft");
-          return read({ action, ...binding, namespace: binding.namespace ?? null, body });
-        });
+        if (selected) return select(selected.binding);
       },
-    });
-    assertWorkspaceTrusted("open a Room draft");
-    return roomDrafts.show(selection);
+    );
   });
   register(context, "joshRoom.saveRoomDraft", roomDrafts.saveActive);
   register(context, "joshRoom.link", linkRoom);

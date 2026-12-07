@@ -292,7 +292,7 @@ def edit_from_snapshot(context) -> InstantEdit:
 
 
 @contextmanager
-def open_published_edit(instance: Path, dimension, project: str, snapshot: str):
+def open_published_edit(instance: Path, dimension, project: str, snapshot: str, *, exact_read=False):
     with ExitStack() as scope:
         backend = _create_backend(dimension, instance)
         identity = os.environ.get("JOSH_ROOM_ENCRYPTION_MATERIAL")
@@ -332,7 +332,9 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str):
                     raise EditError("Published recovery point descriptor is unavailable")
                 descriptor = LogicalJat.from_json(objects.decrypt(encrypted))
                 corroborate_logical_snapshot(project, record, descriptor)
-                store = scope.enter_context(open_pinned_room_store_files(instance, dimension, material))
+                store = scope.enter_context(open_pinned_room_store_files(
+                    instance, dimension, material, **({"exact_read": True} if exact_read else {}),
+                ))
                 context = SimpleNamespace(
                     catalog=catalog, dimension=dimension, material=material, project_id=project,
                     repository_info=store.repository_info, selected_record=record,
@@ -344,9 +346,9 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str):
 
 
 @contextmanager
-def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *, commit_only=False):
+def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *, commit_only=False, exact_read=False):
     if namespace is None:
-        with open_published_edit(instance, dimension, project, snapshot) as edit:
+        with open_published_edit(instance, dimension, project, snapshot, **({"exact_read": True} if exact_read else {})) as edit:
             yield edit
         return
 
@@ -364,6 +366,7 @@ def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *,
         )
         authority, factory, private = scope.enter_context(provider_runtime(
             instance, dimension, material, namespace, memory_only=True, authority_only=commit_only,
+            **({"exact_read": True} if exact_read else {}),
         ))
         if commit_only:
             _, _, record, _ = resolve_catalog_snapshot(namespace, project, snapshot, authority)
@@ -372,6 +375,7 @@ def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *,
 
         context = scope.enter_context(open_catalog_snapshot(
             dimension, namespace, project, snapshot, authority, factory, private, read_only=True,
+            **({"exact_read": True} if exact_read else {}),
         ))
         record, _descriptor = _selected_logical_record(context)
         yield InstantEdit(EditObjects(authority.backend, context.material), record, lambda: context, namespace=namespace)
@@ -400,7 +404,9 @@ def managed_edit(instance, dimension, project, snapshot, action, stream, *, name
         raise
     except (KeyError, TypeError, ValueError):
         raise EditError("Invalid Room edit request") from None
-    with open_managed_edit(instance, dimension, project, snapshot, namespace, commit_only=action == "commit") as edit:
+    exact_read = action == "open" and os.environ.get("JOSH_ROOM_EXTENSION_MODE") == "1"
+    with open_managed_edit(instance, dimension, project, snapshot, namespace, commit_only=action == "commit",
+                           **({"exact_read": True} if exact_read else {})) as edit:
         result = {"ok": True, "snapshot_id": edit.record["snapshot_id"]}
         if action == "list":
             if path != ".":

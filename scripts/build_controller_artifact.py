@@ -413,7 +413,8 @@ def build(*, manifest_path: Path, rcc: Path, platform: str, rcc_checksum: str | 
             if not fresh_freeze.is_file():
                 raise RuntimeError(f"fresh RCC solve did not generate {freeze_name}")
             freeze_bytes = fresh_freeze.read_bytes()
-            validate_freeze(_read_yaml(robot.parent / "conda.yaml"), _read_yaml(fresh_freeze))
+            declared = _read_yaml(robot.parent / "conda.yaml")
+            validate_freeze(declared, _read_yaml(fresh_freeze))
             (robot.parent / freeze_name).write_bytes(freeze_bytes)
             robot_text = robot.read_text(encoding="utf-8")
             robot.write_text(robot_text.replace("environmentConfigs:\n  - conda.yaml\n", f"environmentConfigs:\n  - {freeze_name}\n  - conda.yaml\n", 1), encoding="utf-8")
@@ -438,6 +439,7 @@ def build(*, manifest_path: Path, rcc: Path, platform: str, rcc_checksum: str | 
                 "PYTHONPATH": str(robot.parent),
                 "JOSH_ROOM_CONTROLLER_ROOT": str(robot.parent),
                 "JOSH_ROOM_EXTENSION_MODE": "1",
+                "JOSH_ROOM_VERIFY_RESTIC_READER": str(int("python restic-reader/build.py" in declared.get("rccPostInstall", []))),
             }
             exec_receipt = Path(temporary) / "exec-receipt.json"
             execution = _run(
