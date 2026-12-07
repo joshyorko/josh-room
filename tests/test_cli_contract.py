@@ -902,6 +902,7 @@ def test_room_file_session_pins_one_selection_and_disallows_writes(monkeypatch, 
 @pytest.mark.parametrize("override", [None, "snapshot", "namespace", "path", "version", "dimension-config"])
 def test_foreground_session_admits_only_the_opened_draft(monkeypatch, capsys, tmp_path, override):
     from io import BytesIO
+
     from josh_room import instant_edit
 
     calls = []
