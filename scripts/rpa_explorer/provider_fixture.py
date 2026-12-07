@@ -41,6 +41,7 @@ def enroll():
     log = (ROOT / "minio.log").open("wb")
     service = subprocess.Popen([str(ROOT / "minio"), "server", "/pilot/minio-data", "--address", "127.0.0.1:19400",
                                 "--console-address", "127.0.0.1:19401", "--quiet"], env=environment, stdout=log, stderr=log)
+    recovery = ROOT / "keyring-runtime/recovery.identity"
     try:
         for _ in range(100):
             try:
@@ -57,20 +58,17 @@ def enroll():
             "pilot-synthetic-connection": {"provider": "minio", "endpoint": "http://127.0.0.1:19400", "credential_profile": "pilot-synthetic-profile", "region": "us-east-1", "path_style": True}},
             "dimensions": {DIMENSION: {"provider": "minio", "connection": "pilot-synthetic-connection", "bucket": DIMENSION, "display_name": "Synthetic Catalog Pilot"}}})
         cli("provider", "bucket", "create", "--connection", "pilot-synthetic-connection", "--bucket", DIMENSION)
-        recovery = ROOT / "keyring-runtime/recovery.identity"
         fd = os.open(recovery, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        try:
-            with os.fdopen(fd, "wb") as stream:
-                subprocess.run(["age-keygen"], stdout=stream, stderr=subprocess.DEVNULL, check=True)
-            status = cli("encryption", "initialize", "--dimension", DIMENSION, "--recovery-handoff", str(recovery))
-        finally:
-            recovery.unlink(missing_ok=True)
+        with os.fdopen(fd, "wb") as stream:
+            subprocess.run(["age-keygen"], stdout=stream, stderr=subprocess.DEVNULL, check=True)
+        status = cli("encryption", "initialize", "--dimension", DIMENSION, "--recovery-handoff", str(recovery))
         (ROOT / "source-before.json").write_text(json.dumps({"git": git_state(ROOT / "workspace/a"),
             "readme_sha256": hashlib.sha256((ROOT / "workspace/a/README.md").read_bytes()).hexdigest()}))
         (ROOT / "provider-ready.json").write_text(json.dumps({"ok": True, "provider": "loopback-minio", "keyring": "private-native-secret-service", "encryption_domain_id": status["encryption_domain_id"]}))
         while not (ROOT / "stop-provider").exists():
             time.sleep(0.5)
     finally:
+        recovery.unlink(missing_ok=True)
         service.terminate()
         service.wait(timeout=10)
         log.close()
@@ -118,7 +116,13 @@ def verify_child():
 
 if __name__ == "__main__":
     try:
-        {"enroll": enroll, "cold_restore": cold_restore, "verify_child": verify_child}[sys.argv[1]]()
+        mode = sys.argv[1]
+        operations = {"enroll": enroll, "cold_restore": cold_restore, "verify_child": verify_child}
+        if mode in operations:
+            operations[mode]()
+        else:
+            from draft_fixture import evidence
+            evidence(mode)
     except Exception as error:
         (ROOT / "fixture-failure.json").write_text(json.dumps({"ok": False, "stage": sys.argv[1], "type": type(error).__name__, "diagnostic": str(error)[:200]}))
         raise

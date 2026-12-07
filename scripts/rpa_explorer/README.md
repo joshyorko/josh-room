@@ -10,10 +10,10 @@ qualified by these runs.
 
 This is the existing installed-extension verification harness. For changes to
 user-facing behavior, follow the [product-surface skill](../../.agents/skills/verify-product-surface/SKILL.md)
-and select the affected visible workflow before running a mission. The current
-`mission.json` admits nine Catalog-oriented commands; native `joshRoom.enter`
-and `joshRoom.save` are not admitted. General editor editing is not qualified
-by these actions. Inspect the current allowlist, fixture and action contract.
+and select the affected visible workflow before running a mission. The mission
+admits native Enter, Save, Save Folder As, and selective draft commands. Editing
+is restricted to a single synthetic README path and fixed test markers.
+Inspect the current allowlist, fixture and action contract.
 If the required path is unsupported, record the exact coverage blocker; do not
 claim success from an unrelated Catalog run or replace the installed UI with
 a CLI demo. Extend the existing bounded action contract only within the task's
@@ -123,12 +123,15 @@ python3 scripts/rpa_explorer/send.py --log "$TASK_LOG" --inbox "$PILOT_INBOX" --
 
 Inspect the latest `PILOT_STATE` title/rows/notices before the next batch. Full
 DOM and screenshots are references, not automatically returned to the model.
-Actions include command, choose, folder, text, button, dismiss, assert_text,
+Actions include command, choose, toggle, folder, text, button, dismiss, assert_text,
 assert_selection, decision and the explicitly named fixture/receipt operations.
 No arbitrary shell, URL or JavaScript is admitted from batch input. The folder
 chooser may accept its current root while asynchronously handling a typed path;
 corroborate the observed paths before selection instead of trusting the requested
 path. This harness limitation is recorded, not treated as a product discovery.
+For a multi-select row, `{"kind":"toggle","label":"a","checked":true}` waits
+for the checkbox to change while the picker remains open. Use the actual
+confirmation button to advance.
 
 Submit `send.py ... --stop`; await actual task completion and target cleanup.
 Do not double-submit an existing request while awaiting its result.
@@ -162,6 +165,11 @@ cold-discovery UI proof. Current child paths are taken from the authenticated
 saved manifest, not assumed from a requested chooser path.
 
 ## Reproduction and checks
+
+The [selective-edit feature guide](../../.agents/skills/verify-rpa-explorer/features/selective-edit.md)
+describes the native editor controls and storage evidence for ordinary Rooms and
+both Catalog shapes. Keep draft acknowledgment and full-workspace Save evidence
+distinct.
 
 Set PILOT_REPLAY to the retained ledger, PILOT_REPLAY_SHA256 to its verified
 digest and PILOT_REPLAY_ATTEMPTS to the JSON attempt-set from its final binding.

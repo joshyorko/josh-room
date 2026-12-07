@@ -41,6 +41,7 @@ class Target:
             if self.provider:
                 # Save qualification uses a small valid source; discovery keeps its omission fixture.
                 workspace = self.root / "workspace"
+                (workspace / "README.md").write_text("Synthetic Catalog parent\n")
                 for child in ("a", "b"):
                     (workspace / "projects" / child).rename(workspace / child)
                 for directory in ("projects", "deep", "folders", "nonportable:name"):
@@ -50,6 +51,7 @@ class Target:
                 shutil.copyfile(binary, self.root / "minio")
                 (self.root / "minio").chmod(0o700)
                 shutil.copyfile(Path(__file__).with_name("provider_fixture.py"), self.root / "provider_fixture.py")
+                shutil.copyfile(Path(__file__).with_name("draft_fixture.py"), self.root / "draft_fixture.py")
             shutil.copyfile(self.vsix, self.root / "candidate.vsix")
             self.provenance["vsix_sha256"] = hashlib.sha256(self.vsix.read_bytes()).hexdigest()
             with zipfile.ZipFile(self.vsix) as archive:
@@ -125,7 +127,9 @@ class Target:
         (self.output / "target.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
 
     def fixture_operation(self, mode):
-        if not self.provider or mode not in {"enroll", "cold_restore", "verify_child"}:
+        if not self.provider or mode not in {"enroll", "cold_restore", "verify_child",
+                "ordinary_baseline", "ordinary_verify", "catalog_baseline", "catalog_verify",
+                "split_baseline", "split_verify", "runtime_source"}:
             raise ValueError("Synthetic provider operation unavailable")
         base = "/pilot/profile/User/globalStorage/joshyorko.josh-room"
         manifest = json.loads((self.root / f"extensions/joshyorko.josh-room-{self.package['version']}/runtime/manifest.json").read_text())
@@ -150,9 +154,12 @@ class Target:
             filename = "provider-ready.json"
         else:
             self.docker("exec", *flags, self.name, *command)
-            filename = "cold-receipt.json" if mode == "cold_restore" else "hydration-receipt.json"
+            filename = {"cold_restore": "cold-receipt.json", "verify_child": "hydration-receipt.json"}.get(mode, f"fixture-{mode}.json")
         receipt = json.loads((self.root / filename).read_text())
         (self.output / filename).write_text(json.dumps(receipt, indent=2) + "\n")
+        runtime_receipt = f"fixture-{mode}-rcc.json"
+        if (self.root / runtime_receipt).exists():
+            shutil.copyfile(self.root / runtime_receipt, self.output / runtime_receipt)
         return receipt
 
     def __exit__(self, *_):
