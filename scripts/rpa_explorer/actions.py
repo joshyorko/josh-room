@@ -212,9 +212,8 @@ class Workbench:
             if not self.target.performance:
                 raise ValueError("Action requires the matched performance fixture")
             if kind == "workspace_readme":
-                self.page.get_by_text("synthetic-draft-ordinary", exact=False).first.wait_for(timeout=60000)
-                self.call(self.page.keyboard.press, "Control+p")
-                self.choose("README.md")
+                self.page.wait_for_url(re.compile(r"folder=.*synthetic-draft-ordinary"), timeout=60000)
+                self.call(self.page.locator(".explorer-folders-view").get_by_text("README.md", exact=True).click)
             elif kind == "entry_ready":
                 surface = action["surface"]
                 editor = self.draft_editor() if surface == "selective" else self.workspace_editor()

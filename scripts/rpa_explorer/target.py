@@ -41,8 +41,8 @@ class Target:
                 "-e", f"PILOT_PERF_MODE={self.performance}", "-e", "JOSH_ROOM_WORKSPACE_ROOT=/pilot/materialized"]
         self.provenance["image"] = self.image
 
-    def docker(self, *args):
-        process = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=120)
+    def docker(self, *args, timeout=120):
+        process = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout)
         if process.returncode:
             raise RuntimeError(f"Docker {args[0]} failed: {process.stderr[:500]}")
         return process.stdout
@@ -141,6 +141,25 @@ class Target:
         (self.output / "target.json").write_text(json.dumps(self.provenance, indent=2) + "\n")
 
     def fixture_operation(self, mode):
+        if mode == "perf_acquire_jat" and self.performance == "clone":
+            started = time.monotonic()
+            extension = f"/pilot/extensions/joshyorko.josh-room-{self.package['version']}"
+            script = """
+                const extension = process.argv[1];
+                const runtime = require(extension + '/runtime.js');
+                const context = {extensionPath: extension, globalStorageUri:
+                    {fsPath: '/pilot/profile/User/globalStorage/joshyorko.josh-room'}};
+                (async () => {
+                    const rcc = await runtime.ensureManagedJatRcc(context);
+                    const jat = await runtime.ensureJatRuntime(context, undefined, rcc);
+                    process.stdout.write(JSON.stringify({rcc: rcc.version, artifact: jat.artifact, source: jat.sourceSha}));
+                })().catch(error => { process.stderr.write(error.name); process.exitCode = 1; });
+            """
+            receipt = json.loads(self.docker("exec", self.name, "/usr/lib/code-server/lib/node",
+                                            "-e", script, extension, timeout=240))
+            receipt["acquisition_seconds"] = round(time.monotonic() - started, 3)
+            (self.output / "fixture-perf_acquire_jat.json").write_text(json.dumps(receipt, indent=2) + "\n")
+            return receipt
         performance_operations = {"perf_seed", "perf_calibrate", "perf_open_start", "perf_open_end", "perf_save_start",
                                   "perf_save_end", "perf_hydrated", "perf_selective", "perf_published"}
         if not self.provider or mode not in ({"enroll", "cold_restore", "verify_child",
