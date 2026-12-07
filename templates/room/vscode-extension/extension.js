@@ -1421,7 +1421,13 @@ async function runJoshRoom(args, cwd, cancellationToken, progressReporter, stdin
   try {
     const execution = await executeJoshRoom(args, cwd, cancellationToken, progressReporter, stdinPayload, options);
     const { stdout, runtime } = execution;
-    const result = parseControllerOutput(stdout);
+    let result;
+    try {
+      result = parseControllerOutput(stdout);
+    } catch (error) {
+      if (args[0] !== "room-edit") throw error;
+      throw new Error("Room edit returned an invalid response.");
+    }
     // `status` and `workspace-check` return authoritative validation results, including failures.
     if (!result.ok && !["status", "workspace-check"].includes(args[0])) {
       throw controllerFailure(result, {
