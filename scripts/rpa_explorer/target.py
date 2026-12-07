@@ -60,7 +60,7 @@ class Target:
             settings.parent.mkdir(parents=True)
             settings.write_text(json.dumps({"security.workspace.trust.enabled": False,
                 "workbench.startupEditor": "none", "telemetry.telemetryLevel": "off", "update.mode": "none",
-                "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False}))
+                "extensions.autoUpdate": False, "extensions.autoCheckUpdates": False, "files.autoSave": "off"}))
             self.docker("run", "-d", "--name", self.name, "--user", f"{os.getuid()}:{os.getgid()}",
                 "--memory", "2g", "--cpus", "2", "--pids-limit", "512", "--cap-drop", "ALL",
                 "--security-opt", "no-new-privileges", "-p", "127.0.0.1::8080", "-v", f"{self.root}:/pilot:Z",

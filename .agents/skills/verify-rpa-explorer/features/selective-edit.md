@@ -19,7 +19,9 @@ visible path prompt. The split case selects the parent and the `a` child
 independently and checks distinct initial text.
 
 `draft_assert` checks the rendered fixture text and dirty state. `draft_edit`
-appends a fixed line with actual editor input. `draft_save` drives `keyboard`
+appends a fixed line with actual editor input. The disposable profile disables
+editor auto-save so the explicit commit and stale-write controls stay observable.
+`draft_save` drives `keyboard`
 (Ctrl+S) or `command` and waits for the corresponding visible notice and dirty
 state. Open the same pin twice before the first commit and select the older of
 exactly two tabs for the stale-writer control. Rejecting a stale draft must leave
