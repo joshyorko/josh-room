@@ -1,6 +1,6 @@
 {
   "format_version": 1,
-  "candidate_version": "1.0.6",
+  "candidate_version": "1.0.7",
   "optional_golden_host": {
     "repository": "https://github.com/joshyorko/room-of-requirement",
     "source_sha": "1dbf4739fc0a9577a874f91cd1a95556dd353de1",
@@ -72,30 +72,30 @@
   },
   "controller": {
     "repository": "https://github.com/joshyorko/josh-room",
-    "release_tag": "rcc-v18.20.0-controller-cce7e1ef235b16c5b02f73ae96fb23c74871fa01-106d95154f8f3e9c48a1c26b37a2ec603c18f79e9bd9b21f46e3f5fab138b2c2",
-    "source_sha": "cce7e1ef235b16c5b02f73ae96fb23c74871fa01",
+    "release_tag": "rcc-v18.20.0-controller-459c57096382ce02c64a0cebdaf34a443dce4f4c-063c686e39d536a4a959cbbcd04dbebc151cd3d677ccf734295e1de175f46533",
+    "source_sha": "459c57096382ce02c64a0cebdaf34a443dce4f4c",
     "rcc_version": "v18.20.0",
     "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
     "platforms": {
       "linux-x64": {
-        "artifact_digest": "sha256:af05ca49a7e66e8607bdcfe46a623d2ee87db377f4474ac863f990afbb4ce5ee",
-        "specification_digest": "sha256:5381c4b2a1cf2ffaef3abb78c1f0609d37907a2f6093a4260ba8ab5c91736839",
-        "archive_sha256": "6ac4d6c1b5297bf268a52fe1426f262b8bc9ead96078b50b94074c8071d2b516",
-        "archive_size": 101270527,
+        "artifact_digest": "sha256:b2f00267230028969d4d540ce754b77524109c1d22c161da7bfa8e19f22a37eb",
+        "specification_digest": "sha256:4ec6d14060e099abc6c9bea7c5f9ad61e28d3f162bfd1b18e37ed65bfac72779",
+        "archive_sha256": "e2e86985bb64cab5c13468e2fbc3f1aa7e1bb2e249b9215f754016274632b849",
+        "archive_size": 89806986,
         "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-        "input_digest": "sha256:81ca28820ad5eaa5298a41ed1ecaa208b2d770a77b5a40ac41f4937b96819900",
-        "freeze_sha256": "809d0a3a9691595f40439982029e5693391e966490ee6aafa0b99928e67358bd",
-        "freeze_size": 956
+        "input_digest": "sha256:77878b3eba58b401d8192ad929a4b06064ab27c1d5799aa2707690020fa6f6a6",
+        "freeze_sha256": "108b7053f2a7592ea725b4bfdd0bb3bc618d955cc2c4b35b6ce67a79b5b37863",
+        "freeze_size": 549
       },
       "win32-x64": {
-        "artifact_digest": "sha256:7924b8a6d5d4c76d7253a61e04316ba45f1a719b1f646533f40b5b74de23ea68",
-        "specification_digest": "sha256:3cecb543ccf9d3ab8ea0c9a944084a2c7b1ff9d37e0f71981bb2d12d6e95802b",
-        "archive_sha256": "142fc13033a653aac503af59949951ea6ce9a8ba95734fa599d2904d6627c079",
-        "archive_size": 78188875,
+        "artifact_digest": "sha256:0847ebd224c64b9ce323dd18307a7695e18ecdea8242e0c508c63d1e9113449e",
+        "specification_digest": "sha256:d1fd9a45753d7e3dbd7459b30ca6033ce0111ac4f07ebb4b919fdda4867cb08e",
+        "archive_sha256": "df63cb4b17dcbcab3fe8ae157ca38320e70dfb64aecd063e0ec58caf5a0671ae",
+        "archive_size": 64649430,
         "rcc_sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
-        "input_digest": "sha256:9db0bf42a1ab08d8da1bdc9b8e763c84a6d874159e060c6c2383a30a13590d86",
-        "freeze_sha256": "5829a327e8eed366b9c5242df624ba3ee5fa52b9f229cfed74bdbe9318a60304",
-        "freeze_size": 881
+        "input_digest": "sha256:476cd10aed5da306dcfd8357495ce55f63166070d9a9a93fcdc37a12591803c7",
+        "freeze_sha256": "108b7053f2a7592ea725b4bfdd0bb3bc618d955cc2c4b35b6ce67a79b5b37863",
+        "freeze_size": 549
       }
     }
   },
@@ -122,6 +122,6 @@
   },
   "template": {
     "oci": "ghcr.io/joshyorko/josh-room/templates/room",
-    "version": "0.1.29"
+    "version": "0.1.30"
   }
 }
