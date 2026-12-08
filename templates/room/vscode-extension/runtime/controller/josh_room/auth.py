@@ -897,12 +897,23 @@ def _write_encryption_identity(path: Path, value: str) -> Path:
     return path
 
 
+def _same_verified_keyset(current: EncryptionKeyset, previous: EncryptionKeyset) -> bool:
+    if current != previous or not compare_digest(current.operational_identity, previous.operational_identity):
+        return False
+    if (current.room_store is None) != (previous.room_store is None):
+        return False
+    if current.room_store is None:
+        return True
+    return compare_digest(current.room_store.secret, previous.room_store.secret)
+
+
 def _material_for_keyset(
     keyset: EncryptionKeyset,
     identity_path: Path | None = None,
     *,
     require_existing_identity: bool = False,
     identity_scope: ExitStack | None = None,
+    prior_material: EncryptionMaterial | None = None,
 ) -> EncryptionMaterial:
     if require_existing_identity and identity_path is None:
         raise ValueError("existing encryption identity handoff is required")
@@ -920,6 +931,12 @@ def _material_for_keyset(
         return EncryptionMaterial(keyset, path)
 
     if identity_scope is not None:
+        if (
+            prior_material is not None
+            and isinstance(prior_material.identity, AnonymousSecret)
+            and _same_verified_keyset(keyset, prior_material.keyset)
+        ):
+            return prior_material
         identity = identity_scope.enter_context(AnonymousSecret.open((keyset.operational_identity + "\n").encode()))
         return EncryptionMaterial(keyset, identity)
     try:
@@ -1221,6 +1238,7 @@ def resolve_encryption_material(
     allow_initialize: bool = True,
     occupied=(),
     identity_scope: ExitStack | None = None,
+    prior_material: EncryptionMaterial | None = None,
 ) -> EncryptionMaterial | None:
     """Resolve one selected Dimension's operational age material.
 
@@ -1237,7 +1255,11 @@ def resolve_encryption_material(
     if keyset is not None:
         _assert_keyset_matches_dimension(dimension, keyset)
         return _material_for_keyset(
-            keyset, identity_path, require_existing_identity=require_existing_identity, identity_scope=identity_scope,
+            keyset,
+            identity_path,
+            require_existing_identity=require_existing_identity,
+            identity_scope=identity_scope,
+            prior_material=prior_material,
         )
     handoff = recovery_handoff or os.environ.get("JOSH_ROOM_RECOVERY_HANDOFF")
     if identity_scope is not None or require_existing_identity or not allow_initialize or not recovery_recipients and not handoff:
