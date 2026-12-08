@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import base64
 import hashlib
 import hmac
@@ -11,26 +12,14 @@ import re
 import shutil
 import socket
 import subprocess
+import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from io import BytesIO
 from pathlib import Path
 from types import SimpleNamespace
-
-from botocore.exceptions import BotoCoreError, ClientError
-
-from .auth import resolve_encryption_material
-from .catalog import Catalog, corroborate_logical_snapshot
-from .crypto import _identity_input, _managed_executable
-from .logical_jat import LogicalJat
-from .r2 import _is_precondition, _not_found
-from .recovery import Recovery
-from .room_store_bridge import (
-    _create_backend,
-    _scope,
-    open_pinned_room_store_files,
-)
-from .room_store_lifecycle import _selected_logical_record
-from .room_store_operations import _relative_parts
+from typing import Any
 
 MAX_FILE_BYTES = 2 * 1024 * 1024
 MAX_MESSAGE_BYTES = 6 * MAX_FILE_BYTES + 16 * 1024
@@ -41,6 +30,56 @@ ROOM_CONTROL_FILES = {".josh-room.json", ".josh-room-composition.json", ".josh-r
 
 class EditError(ValueError):
     pass
+
+
+def _botocore_errors():
+    from botocore.exceptions import BotoCoreError, ClientError
+
+    return BotoCoreError, ClientError
+
+
+def resolve_encryption_material(*args, **kwargs):
+    from .auth import resolve_encryption_material as resolve
+
+    return resolve(*args, **kwargs)
+
+
+def _create_backend(dimension, instance):
+    from .room_store_bridge import _create_backend as create
+
+    return create(dimension, instance)
+
+
+def _scope(dimension, material):
+    from .room_store_bridge import _scope as scope
+
+    return scope(dimension, material)
+
+
+def open_pinned_room_store_files(*args, **kwargs):
+    from .room_store_bridge import open_pinned_room_store_files as open_files
+
+    return open_files(*args, **kwargs)
+
+
+@dataclass
+class _DimensionReads:
+    scope: ExitStack
+    backend: Any
+    material: Any
+    objects: EditObjects
+    catalog: Any = None
+    catalog_envelopes: dict[str, dict] = field(default_factory=dict)
+    descriptors: dict[tuple[str, str], Any] = field(default_factory=dict)
+    stores: dict[str, Any] = field(default_factory=dict)
+
+
+class _EditSession(ExitStack):
+    """Selection reads for one foreground picker. Commit never uses them as write authority."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.dimensions: dict[Any, _DimensionReads] = {}
 
 
 def _json(value) -> bytes:
@@ -57,6 +96,8 @@ def _text(data: bytes) -> str:
 
 
 def _edit_path(path: str) -> str:
+    from .room_store_operations import _relative_parts
+
     parts = _relative_parts(path)
     if len(path.encode("utf-8")) > 4096 or ROOM_CONTROL_FILES.intersection(parts):
         raise EditError("Invalid Room file path")
@@ -65,6 +106,8 @@ def _edit_path(path: str) -> str:
 
 class EditObjects:
     def __init__(self, backend, material):
+        from .crypto import _identity_input, _managed_executable
+
         self.backend = backend
         self.age = str(_managed_executable("age"))
         self.identity, self.identity_fds = _identity_input(material.identity)
@@ -81,9 +124,12 @@ class EditObjects:
         return f"{prefix}edit/v2/{kind}/{token}.age"
 
     def read(self, key: str, limit: int = MAX_EDIT_OBJECT_BYTES) -> tuple[bytes | None, str | None]:
+        _, client_error = _botocore_errors()
+        from .r2 import _not_found
+
         try:
             response = self.backend.client.get_object(Bucket=self.backend.config.bucket, Key=key)
-        except ClientError as error:
+        except client_error as error:
             if _not_found(error):
                 return None, None
             raise
@@ -98,6 +144,9 @@ class EditObjects:
         return data, etag
 
     def commit(self, key: str, data: bytes, expected: str | None) -> str:
+        boto_error, client_error = _botocore_errors()
+        from .r2 import _is_precondition
+
         if not data or len(data) > MAX_EDIT_OBJECT_BYTES:
             raise EditError("Encrypted Room edit object exceeds the size limit")
         precondition = {"IfNoneMatch": "*"} if expected is None else {"IfMatch": expected}
@@ -106,13 +155,13 @@ class EditObjects:
             self.backend.client.put_object(
                 Bucket=self.backend.config.bucket, Key=key, Body=data, ContentLength=len(data), **precondition,
             )
-        except ClientError as error:
+        except client_error as error:
             conflict = _is_precondition(error)
-        except (BotoCoreError, OSError):
+        except (boto_error, OSError):
             pass  # Read back the exact bytes even if the provider's reply was lost.
         try:
             observed, etag = self.read(key)
-        except (BotoCoreError, ClientError, OSError):
+        except (boto_error, client_error, OSError):
             raise EditError("Room storage could not confirm the encrypted write") from None
         if data == observed and etag is not None:
             return etag
@@ -151,17 +200,19 @@ class EditObjects:
         return text, original
 
 
-def room_file_hierarchy(instance, dimension):
+def room_file_hierarchy(instance, dimension, session=None):
     """Resolve navigation with the same bounded, in-memory catalog read as opening."""
     from .composition_discovery import discover_catalogs
 
-    backend = _create_backend(dimension, instance)
     with ExitStack() as scope:
-        material = resolve_encryption_material(dimension, backend, allow_initialize=False, identity_scope=scope)
-        objects = EditObjects(backend, material)
+        reads = _dimension_reads(session, instance, dimension, scope)
+        material = reads.material
         with ThreadPoolExecutor(max_workers=1) as worker:
-            discovery = worker.submit(discover_catalogs, backend, dimension, material, memory_only=True)
-            catalog = _read_edit_catalog(objects, dimension, material.encryption_domain_id)
+            discovery = worker.submit(
+                discover_catalogs, reads.backend, dimension, material, memory_only=True,
+                envelopes=reads.catalog_envelopes,
+            )
+            catalog = reads.catalog = _read_edit_catalog(reads.objects, dimension, material.encryption_domain_id)
             related = discovery.result()
         projects = catalog.body["projects"] if catalog else {}
         return {
@@ -174,6 +225,8 @@ def room_file_hierarchy(instance, dimension):
 
 
 def _read_edit_catalog(objects, dimension, domain):
+    from .catalog import Catalog
+
     cipher, _etag = objects.read(objects.backend.config.catalog_key, MAX_EDIT_CATALOG_BYTES)
     if cipher is None:
         return None
@@ -196,6 +249,8 @@ class InstantEdit:
         return {"version": 2, "kind": kind, **namespace, **{key: self.record[key] for key in fields}, "path": path}
 
     def _read_snapshot_file(self, path: str) -> str:
+        from .room_store_lifecycle import _selected_logical_record
+
         context = self.open_snapshot()
         record, _descriptor = _selected_logical_record(context)
         if record != self.record:
@@ -303,6 +358,8 @@ class InstantEdit:
             self.save(path, request["text"])
             return {}
         if action == "browse":
+            from .recovery import Recovery
+
             offset = request.get("offset", 0)
             listing = Recovery(self.open_snapshot()).tree(path, offset=offset)
             return {"entries": listing["entries"], "next_offset": listing["next_offset"]}
@@ -317,26 +374,53 @@ def editor_executable() -> str:
 
 
 def edit_from_snapshot(context) -> InstantEdit:
+    from .room_store_lifecycle import _selected_logical_record
+
     record, _descriptor = _selected_logical_record(context)
     return InstantEdit(EditObjects(context.backend, context.material), record, lambda: context)
 
 
+def _dimension_reads(session, instance, dimension, scope, *, commit_only=False, identity=None):
+    """Reuse a picker's selection reads; commit and one-shot requests read afresh."""
+    try:
+        reads = session.dimensions.get(dimension) if session is not None else None
+    except TypeError:  # An unhashable Dimension disables reuse.
+        session = reads = None
+    if reads is not None and not commit_only:
+        return reads
+    owner = session if session is not None and not commit_only else scope
+    backend = _create_backend(dimension, instance)
+    material = resolve_encryption_material(
+        dimension, backend, allow_initialize=False, identity_scope=owner,
+        identity_path=Path(identity) if identity else None, require_existing_identity=bool(identity),
+        prior_material=reads.material if reads is not None else None,
+    )
+    fresh = _DimensionReads(owner, backend, material, EditObjects(backend, material))
+    if owner is session:
+        session.dimensions[dimension] = fresh
+    return fresh
+
+
 @contextmanager
-def open_published_edit(instance: Path, dimension, project: str, snapshot: str, *, exact_read=False):
+def open_published_edit(
+    instance: Path, dimension, project: str, snapshot: str, *, exact_read=False, commit_only=False, session=None,
+):
+    from .catalog import corroborate_logical_snapshot
+    from .logical_jat import LogicalJat
+
     with ExitStack() as scope:
-        backend = _create_backend(dimension, instance)
         identity = os.environ.get("JOSH_ROOM_ENCRYPTION_MATERIAL")
-        material = resolve_encryption_material(
-            dimension, backend, allow_initialize=False,
-            identity_scope=scope, identity_path=Path(identity) if identity else None,
-            require_existing_identity=bool(identity),
+        reads = _dimension_reads(
+            None if identity else session, instance, dimension, scope, commit_only=commit_only, identity=identity,
         )
+        material, objects = reads.material, reads.objects
         domain = _scope(dimension, material)
         room_store = material.keyset.room_store
         if room_store is None or room_store.repository_id is None:
             raise EditError("Bound Room Store keyset is unavailable")
-        objects = EditObjects(backend, material)
-        catalog = _read_edit_catalog(objects, dimension, domain)
+        if reads.catalog is None:
+            reads.catalog = _read_edit_catalog(objects, dimension, domain)
+        catalog = reads.catalog
         if catalog is None:
             raise EditError("Published Room catalog is unavailable")
         try:
@@ -353,17 +437,27 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str, 
         def open_snapshot():
             nonlocal context
             if context is None:
-                encrypted, _ = objects.read(record["object_key"])
-                if (
-                    encrypted is None or len(encrypted) != record["ciphertext_size"]
-                    or hashlib.sha256(encrypted).hexdigest() != record["ciphertext_sha256"]
-                ):
-                    raise EditError("Published recovery point descriptor is unavailable")
-                descriptor = LogicalJat.from_json(objects.decrypt(encrypted))
-                corroborate_logical_snapshot(project, record, descriptor)
-                store = scope.enter_context(open_pinned_room_store_files(
-                    instance, dimension, material, **({"exact_read": True} if exact_read else {}),
-                ))
+                desc_key = (record["object_key"], record["ciphertext_sha256"])
+                descriptor = reads.descriptors.get(desc_key)
+                if descriptor is None:
+                    encrypted, _ = objects.read(record["object_key"])
+                    if (
+                        encrypted is None or len(encrypted) != record["ciphertext_size"]
+                        or hashlib.sha256(encrypted).hexdigest() != record["ciphertext_sha256"]
+                    ):
+                        raise EditError("Published recovery point descriptor is unavailable")
+                    descriptor = LogicalJat.from_json(objects.decrypt(encrypted))
+                    corroborate_logical_snapshot(project, record, descriptor)
+                    reads.descriptors[desc_key] = descriptor
+                if exact_read:
+                    store = scope.enter_context(open_pinned_room_store_files(
+                        instance, dimension, material, exact_read=True,
+                    ))
+                else:
+                    store = reads.stores.get(room_store.repository_id)
+                    if store is None:
+                        store = reads.scope.enter_context(open_pinned_room_store_files(instance, dimension, material))
+                        reads.stores[room_store.repository_id] = store
                 context = SimpleNamespace(
                     catalog=catalog, dimension=dimension, material=material, project_id=project,
                     repository_info=store.repository_info, selected_record=record,
@@ -375,42 +469,45 @@ def open_published_edit(instance: Path, dimension, project: str, snapshot: str, 
 
 
 @contextmanager
-def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *, commit_only=False, exact_read=False):
+def open_managed_edit(instance, dimension, project, snapshot, namespace=None, *, commit_only=False, exact_read=False,
+                      session=None):
     if namespace is None:
-        with open_published_edit(instance, dimension, project, snapshot, **({"exact_read": True} if exact_read else {})) as edit:
+        with open_published_edit(
+            instance, dimension, project, snapshot, exact_read=exact_read, commit_only=commit_only, session=session,
+        ) as edit:
             yield edit
         return
 
     from .composition_authority import namespace_prefix
     from .composition_lifecycle import provider_runtime
     from .composition_updates import open_catalog_snapshot, resolve_catalog_snapshot
+    from .room_store_lifecycle import _selected_logical_record
 
     namespace_prefix(namespace)
     if snapshot == "latest":
         raise EditError("Choose an exact Catalog recovery point")
     with ExitStack() as scope:
-        backend = _create_backend(dimension, instance)
-        material = resolve_encryption_material(
-            dimension, backend, allow_initialize=False, identity_scope=scope,
-        )
+        reads = _dimension_reads(session, instance, dimension, scope, commit_only=commit_only)
         authority, factory, private = scope.enter_context(provider_runtime(
-            instance, dimension, material, namespace, memory_only=True, authority_only=commit_only,
-            **({"exact_read": True} if exact_read else {}),
+            instance, dimension, reads.material, namespace, memory_only=True, authority_only=commit_only,
+            **({"exact_read": True} if exact_read else {}), backend=reads.backend,
         ))
         if commit_only:
             _, _, record, _ = resolve_catalog_snapshot(namespace, project, snapshot, authority)
-            yield InstantEdit(EditObjects(authority.backend, material), record, None, namespace=namespace)
+            yield InstantEdit(EditObjects(authority.backend, reads.material), record, None, namespace=namespace)
             return
 
+        envelopes = reads.catalog_envelopes
         context = scope.enter_context(open_catalog_snapshot(
             dimension, namespace, project, snapshot, authority, factory, private, read_only=True,
-            **({"exact_read": True} if exact_read else {}),
+            **({"exact_read": True} if exact_read else {}), authority_envelope=envelopes.get(namespace),
         ))
+        envelopes[namespace] = context.authority_envelope
         record, _descriptor = _selected_logical_record(context)
         yield InstantEdit(EditObjects(authority.backend, context.material), record, lambda: context, namespace=namespace)
 
 
-def managed_edit(instance, dimension, project, snapshot, action, stream, *, namespace=None):
+def managed_edit(instance, dimension, project, snapshot, action, stream, *, namespace=None, session=None):
     """One bounded controller operation. Its input and response travel over pipes."""
     if dimension is None or dimension.provider not in {"minio", "s3"}:
         raise EditError("Native Room editing requires a MinIO or S3 Dimension")
@@ -435,7 +532,7 @@ def managed_edit(instance, dimension, project, snapshot, action, stream, *, name
         raise EditError("Invalid Room edit request") from None
     exact_read = action == "open" and os.environ.get("JOSH_ROOM_EXTENSION_MODE") == "1"
     with open_managed_edit(instance, dimension, project, snapshot, namespace, commit_only=action == "commit",
-                           **({"exact_read": True} if exact_read else {})) as edit:
+                           **({"exact_read": True} if exact_read else {}), session=session) as edit:
         result = {"ok": True, "snapshot_id": edit.record["snapshot_id"]}
         if action == "list":
             if path != ".":
@@ -477,7 +574,7 @@ def run_instant_edit(edit: InstantEdit, executable: str, path: str | None) -> di
                         response = {"ok": True, **edit.request(request)}
                     except EditError as error:
                         response = {"ok": False, "error": str(error)}
-                    except (BotoCoreError, ClientError, OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+                    except (*_botocore_errors(), OSError, ValueError, RuntimeError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
                         response = {"ok": False, "error": "Room file unavailable or draft could not be saved"}
                     stream.write(_json(response) + b"\n")
                     stream.flush()
@@ -492,3 +589,155 @@ def run_instant_edit(edit: InstantEdit, executable: str, path: str | None) -> di
                     process.kill()
                     process.wait()
     return {"ok": True, "mode": "on-demand edit", "draft_object": edit.last_draft}
+
+
+def room_file_choices(instance, session=None):
+    from .config import DimensionRegistry, private_config
+
+    dimensions = []
+    unavailable = False
+    for _, dimension in DimensionRegistry(private_config() or {}):
+        if dimension.provider not in {"minio", "s3"}:
+            continue
+        try:
+            hierarchy = room_file_hierarchy(instance, dimension, session)
+        except (*_botocore_errors(), OSError, RuntimeError, ValueError):
+            unavailable = True
+            continue
+        for room in hierarchy["rooms"]:
+            room["jats"] = [row for row in room["jats"] if row.get("snapshot_id") == room["latest"]]
+        dimensions.append(hierarchy)
+    if unavailable and not dimensions:
+        raise EditError("Room file choices are unavailable")
+    return {"ok": True, "dimensions": dimensions, "offer_synthetic_r2": False, "partial": unavailable}
+
+
+def room_file_session(instance, stream, *, foreground=False):
+    """Bounded picker and optional one-shot commit. Selection reads are reused; commit revalidates."""
+    from .config import DimensionRegistry, private_config
+
+    binding = None
+    opened_file = None
+    commit_attempted = False
+    sent_choices = False
+    opened = False
+    with _EditSession() as session:
+        for _ in range(131 if foreground else 129):
+            limit = 3 * 1024 * 1024 if opened_file and not commit_attempted else 8192
+            line = stream.readline(limit + 1)
+            if not line:
+                return 2
+            if len(line) > limit or not line.endswith(b"\n"):
+                return 2
+            try:
+                req = json.loads(line)
+                if req == {"action": "close"}:
+                    return 0
+                action = req["action"]
+                if req == {"action": "choices"} and not sent_choices and binding is None:
+                    result = room_file_choices(instance, session)
+                    sent_choices = True
+                elif (
+                    action in {"list", "open"} and (sent_choices or foreground) and not opened
+                    or action == "commit" and opened_file and not commit_attempted
+                ):
+                    if action == "commit":
+                        commit_attempted = True
+                    if set(req) != {"action", "project", "dimension", "snapshot", "namespace", "body"}:
+                        raise ValueError("Invalid picker request")
+                    project, dim, snapshot, namespace = (
+                        req[k] for k in ("project", "dimension", "snapshot", "namespace")
+                    )
+                    if not all(isinstance(v, str) and 0 < len(v) <= 128 for v in (project, dim, snapshot)):
+                        raise ValueError("Invalid picker binding")
+                    if namespace is not None and (not isinstance(namespace, str) or len(namespace) != 32):
+                        raise ValueError("Invalid picker namespace")
+                    if binding is not None and binding != (project, dim, snapshot, namespace):
+                        raise EditError("Room file selection changed its recovery point")
+                    dimension = DimensionRegistry(private_config() or {}).select(dim)
+                    body = req["body"]
+                    if action == "commit" and (body["path"], body["version"], dimension) != opened_file:
+                        raise EditError("Room draft differs from the opened file or Dimension")
+                    result = managed_edit(
+                        instance, dimension, project, snapshot, action,
+                        BytesIO(json.dumps(body).encode()), namespace=namespace, session=session,
+                    )
+                    binding = (project, dim, result["snapshot_id"], namespace)
+                    if action == "open":
+                        opened = True
+                        if foreground:
+                            opened_file = (body["path"], result["version"], dimension)
+                else:
+                    raise EditError("This picker only opens one Room file")
+            except EditError as error:
+                result = {"ok": False, "error": str(error)}
+            except (*_botocore_errors(), IndexError, KeyError, OSError, RuntimeError, ValueError, TypeError,
+                    subprocess.SubprocessError):
+                result = {"ok": False, "error": "Room edit could not be verified"}
+            response = json.dumps(result)
+            if len(response) >= 3 * 1024 * 1024:
+                response = '{"ok":false,"error":"Room edit response exceeded the size limit"}'
+            print(response, flush=True)
+            if commit_attempted:
+                return 0
+    return 2
+
+
+def _instance_root() -> Path:
+    explicit = os.environ.get("JOSH_ROOM_INSTANCE")
+    if explicit:
+        return Path(explicit)
+    state_home = Path(os.environ.get("XDG_STATE_HOME", Path.home() / ".local/state"))
+    return state_home / "josh-room"
+
+
+def room_edit_arguments(parser):
+    parser.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session", "foreground"))
+    parser.add_argument("project", nargs="?")
+    parser.add_argument("--dimension")
+    parser.add_argument("--snapshot", default="latest")
+    parser.add_argument("--namespace")
+    parser.add_argument("--json", action="store_true")
+    return parser
+
+
+def run_room_edit_cli(argv: list[str]) -> int:
+    """`josh-room room-edit ...` without importing the full CLI."""
+    from .cancellation import CLICancelled, sigterm_cancellation
+    from .tls import initialize_system_trust
+
+    initialize_system_trust()
+    args = room_edit_arguments(argparse.ArgumentParser(prog="josh-room room-edit")).parse_args(argv)
+    try:
+        with sigterm_cancellation():
+            if sys.platform != "linux" or not args.json:
+                raise EditError("Native Room editing requires Linux and the managed JSON transport")
+            if args.edit_action in {"choices", "session", "foreground"}:
+                if args.project or args.dimension or args.namespace or args.snapshot != "latest":
+                    raise EditError("Room file choices do not accept a recovery point")
+                if args.edit_action != "choices":
+                    return room_file_session(_instance_root(), sys.stdin.buffer,
+                                             foreground=args.edit_action == "foreground")
+                result = room_file_choices(_instance_root())
+            else:
+                if not args.project or not args.dimension:
+                    raise EditError("Room editing requires a Room and a Dimension")
+                from .config import DimensionRegistry, private_config
+
+                result = managed_edit(
+                    _instance_root(), DimensionRegistry(private_config() or {}).select(args.dimension),
+                    args.project, args.snapshot, args.edit_action, sys.stdin.buffer, namespace=args.namespace,
+                )
+    except CLICancelled:
+        print(json.dumps({"ok": False, "error": "Room edit cancelled"}))
+        return 130
+    except EditError as error:
+        result = {"ok": False, "error": str(error)}
+    except (*_botocore_errors(), OSError, RuntimeError, ValueError, TypeError, subprocess.SubprocessError):
+        result = {"ok": False, "error": "Room edit could not be verified"}
+    response = json.dumps(result)
+    if len(response) >= 3 * 1024 * 1024:
+        result = {"ok": False, "error": "Room edit response exceeded the size limit"}
+        response = json.dumps(result)
+    print(response)
+    return 0 if result.get("ok") else 2

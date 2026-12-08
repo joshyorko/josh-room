@@ -80,25 +80,29 @@ from .workspace_policy import _read_ignore, load_capture_policy
 from .workspace_state import context_status, write_stat_workspace_marker
 
 
-def _open(authority, namespace):
+def _open(authority, namespace, *, envelope=None):
     from .composition_retirement import require_active
     if not sys.platform.startswith('linux') or namespace != authority.namespace:
         raise ValueError('namespace updates require the selected Linux authority')
-    envelope, etag = authority.read()
+    if envelope is None:
+        envelope, etag = authority.read()
+    else:
+        etag = None
     if envelope is None or envelope['state'] is None:
         raise ValueError('namespace is unavailable')
     require_active(envelope)
     return envelope, etag, CompositionSafetyState.from_envelope(envelope)
 
 
-def _descriptor(authority, state, room, snapshot):
+def _descriptor(authority, state, room, snapshot, *, envelope=None):
     from .composition_retirement import require_active
-    envelope, _ = authority.read()
+    if envelope is None:
+        envelope, _ = authority.read()
     require_active(envelope, room, snapshot)
     _identifier(room)
     _identifier(snapshot)
     record = Catalog.from_body(state.to_dict()['dimension_catalog']).resolve_snapshot(room, snapshot)
-    descriptor = authority.descriptor(record)
+    descriptor = authority.descriptor(record, envelope=envelope)
     corroborate_logical_snapshot(room, record, descriptor)
     value = descriptor.to_dict()
     if value['workspace']['repository_id'] != state.to_dict()['scope']['repository_id']:
@@ -107,15 +111,15 @@ def _descriptor(authority, state, room, snapshot):
     return record, descriptor
 
 
-def resolve_catalog_snapshot(namespace, room, snapshot, authority):
+def resolve_catalog_snapshot(namespace, room, snapshot, authority, *, envelope=None):
     """Authenticate the exact committed Catalog recovery point."""
     _identifier(snapshot)
-    envelope, _, state = _open(authority, namespace)
+    envelope, _, state = _open(authority, namespace, envelope=envelope)
     body = state.to_dict()
     pins = [pin for op in body['operations'].values() if op['phase'] == 'committed'
             for pin in (op['parent_pin'], *op['child_pins'].values())]
     pins.extend(op['pin'] for op in body.get('child_updates', {}).values() if op['phase'] == 'committed')
-    record, descriptor = _descriptor(authority, state, room, snapshot)
+    record, descriptor = _descriptor(authority, state, room, snapshot, envelope=envelope)
     if not any((pin['room_id'], pin['logical_jat_id'], pin['descriptor_sha256'])
                == (room, snapshot, record['ciphertext_sha256']) for pin in pins):
         raise ValueError('selected Catalog recovery point is not committed')
@@ -126,9 +130,11 @@ def resolve_catalog_snapshot(namespace, room, snapshot, authority):
 
 @contextmanager
 def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store_factory, private, *,
-                          read_only=False, exact_read=False):
+                          read_only=False, exact_read=False, authority_envelope=None):
     """Resolve a committed Catalog recovery point in its own encrypted repository."""
-    envelope, catalog, record, descriptor = resolve_catalog_snapshot(namespace, room, snapshot, authority)
+    envelope, catalog, record, descriptor = resolve_catalog_snapshot(
+        namespace, room, snapshot, authority, envelope=authority_envelope,
+    )
     with store_factory(envelope['secret']) as store:
         if exact_read:
             from .restic_store import RepositoryInfo
@@ -140,7 +146,8 @@ def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store
             raise ValueError('Catalog snapshot repository differs')
         yield SimpleNamespace(project_id=room, catalog=catalog,
             store=store, private_dir=private, material=authority.material, dimension=dimension,
-            repository_info=repository, selected_record=record, selected_descriptor=descriptor)
+            repository_info=repository, selected_record=record, selected_descriptor=descriptor,
+            authority_envelope=envelope)
 
 
 def catalog_workspace_status(workspace):

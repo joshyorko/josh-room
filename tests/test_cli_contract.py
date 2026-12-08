@@ -831,8 +831,10 @@ def test_room_edit_large_response_is_pipe_only(tmp_path, monkeypatch, capsys):
     content = "A" * 150_000
     receipt = tmp_path / "result.json"
     monkeypatch.setenv("JOSH_ROOM_RESULT_FILE", str(receipt))
-    monkeypatch.setattr(cli, "initialize_system_trust", lambda: None)
-    monkeypatch.setattr(cli, "_effective_dimension", lambda _args: SimpleNamespace(provider="minio"))
+    monkeypatch.setattr("josh_room.tls.initialize_system_trust", lambda: None)
+    monkeypatch.setattr("josh_room.config.private_config", dict)
+    monkeypatch.setattr("josh_room.config.DimensionRegistry",
+                        lambda _config: SimpleNamespace(select=lambda _: SimpleNamespace(provider="minio")))
     monkeypatch.setattr("josh_room.instant_edit.managed_edit",
                         lambda *_args, **_kwargs: {"ok": True, "text_b64": content})
     assert main(["room-edit", "open", "demo", "--dimension", "backup", "--json"]) == 0
@@ -842,14 +844,14 @@ def test_room_edit_large_response_is_pipe_only(tmp_path, monkeypatch, capsys):
 
 @pytest.mark.skipif(sys.platform != "linux", reason="native Room editing requires Linux")
 def test_room_file_choices_reads_only_eligible_dimensions(monkeypatch, capsys):
-    monkeypatch.setattr(cli, "initialize_system_trust", lambda: None)
-    monkeypatch.setattr(cli, "private_config", dict)
+    monkeypatch.setattr("josh_room.tls.initialize_system_trust", lambda: None)
+    monkeypatch.setattr("josh_room.config.private_config", dict)
     dimensions = [SimpleNamespace(dimension_id=name, provider=provider)
                   for name, provider in (("r2", "r2"), ("good", "minio"), ("unavailable", "s3"))]
-    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: [(d.dimension_id, d) for d in dimensions])
+    monkeypatch.setattr("josh_room.config.DimensionRegistry", lambda _config: [(d.dimension_id, d) for d in dimensions])
     calls = []
 
-    def hierarchy(_instance, dimension):
+    def hierarchy(_instance, dimension, _session=None):
         calls.append(dimension.dimension_id)
         if dimension.dimension_id == "unavailable":
             raise ValueError("synthetic unavailable")
@@ -870,12 +872,12 @@ def test_room_file_session_pins_one_selection_and_disallows_writes(monkeypatch, 
 
     from josh_room import instant_edit
 
-    monkeypatch.setattr(cli, "_room_file_choices", lambda _instance: {"ok": True, "dimensions": []})
-    monkeypatch.setattr(cli, "private_config", dict)
-    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: SimpleNamespace(select=lambda ident: ident))
+    monkeypatch.setattr(instant_edit, "room_file_choices", lambda *_args: {"ok": True, "dimensions": []})
+    monkeypatch.setattr("josh_room.config.private_config", dict)
+    monkeypatch.setattr("josh_room.config.DimensionRegistry", lambda _config: SimpleNamespace(select=lambda ident: ident))
     calls = []
 
-    def edit(_instance, dimension, room, snapshot, action, stream, *, namespace):
+    def edit(_instance, dimension, room, snapshot, action, stream, *, namespace, session):
         calls.append((dimension, room, snapshot, action, json.load(stream), namespace))
         return {"ok": True, "snapshot_id": "synthetic-pin"}
 
@@ -892,11 +894,11 @@ def test_room_file_session_pins_one_selection_and_disallows_writes(monkeypatch, 
         {"action": "close"},
     ]
     stream = BytesIO("".join(json.dumps(frame) + "\n" for frame in frames).encode())
-    assert cli._room_file_session(tmp_path, stream) == 0
+    assert instant_edit.room_file_session(tmp_path, stream) == 0
     results = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
     assert [row["ok"] for row in results] == [True, True, False, False, True, False]
     assert [call[2:4] for call in calls] == [("latest", "list"), ("synthetic-pin", "open")]
-    assert cli._room_file_session(tmp_path, BytesIO(b"")) == 2
+    assert instant_edit.room_file_session(tmp_path, BytesIO(b"")) == 2
 
 
 @pytest.mark.parametrize("override", [None, "snapshot", "namespace", "path", "version", "dimension-config"])
@@ -909,10 +911,11 @@ def test_foreground_session_admits_only_the_opened_draft(monkeypatch, capsys, tm
     namespace = "1" * 32
     binding = {"project": "synthetic", "dimension": "synthetic-minio", "snapshot": "pin", "namespace": namespace}
     configurations = iter(["verified", "changed" if override == "dimension-config" else "verified"])
-    monkeypatch.setattr(cli, "private_config", dict)
-    monkeypatch.setattr(cli, "DimensionRegistry", lambda _config: SimpleNamespace(select=lambda _: next(configurations)))
+    monkeypatch.setattr("josh_room.config.private_config", dict)
+    monkeypatch.setattr("josh_room.config.DimensionRegistry",
+                        lambda _config: SimpleNamespace(select=lambda _: next(configurations)))
 
-    def edit(_instance, dimension, room, pin, action, stream, *, namespace):
+    def edit(_instance, dimension, room, pin, action, stream, *, namespace, session):
         calls.append((dimension, room, pin, action, json.load(stream), namespace))
         return {"ok": True, "snapshot_id": "pin", "version": "opened"}
 
@@ -924,7 +927,7 @@ def test_foreground_session_admits_only_the_opened_draft(monkeypatch, capsys, tm
     if override in {"path", "version"}:
         commit["body"][override] = "changed"
     stream = BytesIO("".join(json.dumps(frame) + "\n" for frame in [opened, commit, commit]).encode())
-    assert cli._room_file_session(tmp_path, stream, foreground=True) == 0
+    assert instant_edit.room_file_session(tmp_path, stream, foreground=True) == 0
     assert [json.loads(line)["ok"] for line in capsys.readouterr().out.splitlines()] == [True, override is None]
     assert [call[3] for call in calls] == (["open", "commit"] if override is None else ["open"])
 

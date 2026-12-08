@@ -308,7 +308,11 @@ choose a MinIO or S3 Room, and browse to a UTF-8 text file up to 2 MiB.
 The same picker offers exact Catalog parent and child recovery points.
 If the Rooms view already has a list, the picker can show those entries
 immediately. Choose **Refresh Room list** to query storage again. The controller
-verifies the selected recovery point against storage when opening a file.
+verifies the selected recovery point against storage before opening a file.
+Within one Open Room File session it reuses the keyset, catalog and Catalog
+authority it authenticated for that session's first choice or listing. Save
+re-reads and re-authenticates them before its conditional write, so a recovery
+point removed or retired during browsing is refused at Save.
 You can also enter a relative path. To reopen a draft against an older
 snapshot, use **Open Room File…** on that recovery point in the Rooms view.
 The editor reads the pinned file and any existing draft without hydrating

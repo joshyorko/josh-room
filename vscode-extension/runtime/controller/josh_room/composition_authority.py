@@ -347,11 +347,12 @@ class CompositionAuthority:
         finally:
             path.unlink(missing_ok=True)
 
-    def descriptor(self, record):
+    def descriptor(self, record, *, envelope=None):
         from .composition_retirement import require_active
         from .logical_jat import LogicalJat
 
-        envelope, _ = self.read()
+        if envelope is None:
+            envelope, _ = self.read()
         if envelope is None:
             raise ValueError('composition authority is unavailable')
         require_active(envelope, record['room_id'], record['snapshot_id'])

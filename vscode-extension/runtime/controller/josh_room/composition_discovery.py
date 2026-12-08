@@ -46,7 +46,7 @@ def _child_history(parent, operations, active_rooms, projects):
     return rooms, points
 
 
-def discover_catalogs(backend, dimension, material, *, memory_only=False):
+def discover_catalogs(backend, dimension, material, *, memory_only=False, envelopes=None):
     """Treat listed prefixes as hints and expose only authenticated committed pins."""
     result = {"catalogs": [], "catalog_discovery_partial": False}
     catalogs = result["catalogs"]
@@ -83,6 +83,8 @@ def discover_catalogs(backend, dimension, material, *, memory_only=False):
                     state = (envelope or {}).get("state")
                     if state is None:
                         continue
+                    if envelopes is not None:
+                        envelopes[namespace] = envelope
                     inventory = active_inventory(envelope)
                     if not inventory["catalog_active"]:
                         continue

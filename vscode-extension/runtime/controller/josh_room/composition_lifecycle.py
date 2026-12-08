@@ -833,7 +833,7 @@ def _composition_cache_directory(
 
 @contextmanager
 def provider_runtime(instance, dimension, material, namespace, *, authority_session=None, authority_only=False,
-                     capture_workspace=None, staging_bytes=0, memory_only=False, exact_read=False):
+                     capture_workspace=None, staging_bytes=0, memory_only=False, exact_read=False, backend=None):
     from .private_paths import AnonymousSecret
     from .room_store_bridge import (
         _create_backend,
@@ -858,7 +858,7 @@ def provider_runtime(instance, dimension, material, namespace, *, authority_sess
     receipt_dir = Path(instance) / "composition-receipts"
     with _private_operation_directory() as private, ExitStack() as staging:
         authority = CompositionAuthority(
-            _create_backend(dimension, instance),
+            backend if backend is not None else _create_backend(dimension, instance),
             dimension,
             namespace,
             material,
