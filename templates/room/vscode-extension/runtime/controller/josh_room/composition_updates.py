@@ -133,8 +133,7 @@ def open_catalog_snapshot(dimension, namespace, room, snapshot, authority, store
                           read_only=False, exact_read=False, authority_envelope=None):
     """Resolve a committed Catalog recovery point in its own encrypted repository."""
     envelope, catalog, record, descriptor = resolve_catalog_snapshot(
-        namespace, room, snapshot, authority,
-        **({"envelope": authority_envelope} if authority_envelope is not None else {}),
+        namespace, room, snapshot, authority, envelope=authority_envelope,
     )
     with store_factory(envelope['secret']) as store:
         if exact_read:

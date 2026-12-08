@@ -87,7 +87,7 @@ def test_managed_controller_commits_a_pinned_version_across_requests(edit_sessio
     record = edit().record
 
     @contextmanager
-    def open_edit(_instance, _dimension, _project, snapshot):
+    def open_edit(_instance, _dimension, _project, snapshot, **_kwargs):
         assert snapshot in {"latest", record["snapshot_id"]}
         yield edit()
 
@@ -130,7 +130,7 @@ def test_catalog_commit_checks_pin_without_preparing_the_payload_store(edit_sess
     admitted = True
 
     @contextmanager
-    def runtime(_instance, _dimension, _material, actual_namespace, *, authority_only, memory_only):
+    def runtime(_instance, _dimension, _material, actual_namespace, *, authority_only, memory_only, backend):
         assert (actual_namespace, authority_only, memory_only) == (namespace, True, True)
         yield authority, None, None
 
@@ -480,12 +480,15 @@ def _drive_foreground(instance, frames, registry, on_after_open=None):
     thread.start()
     saved = sys.stdout
     try:
-        with os.fdopen(r_in, "rb", buffering=0) as in_s, os.fdopen(w_out, "w", encoding="utf-8", buffering=1) as out_s:
+        with (
+            pytest.MonkeyPatch.context() as patch,
+            os.fdopen(r_in, "rb", buffering=0) as in_s,
+            os.fdopen(w_out, "w", encoding="utf-8", buffering=1) as out_s,
+        ):
+            patch.setattr("josh_room.config.private_config", dict)
+            patch.setattr("josh_room.config.DimensionRegistry", lambda _c: registry)
             sys.stdout = out_s
-            rc = room_file_session(
-                instance, in_s, foreground=True,
-                private_config_fn=dict, registry_factory=lambda _c: registry,
-            )
+            rc = room_file_session(instance, in_s, foreground=True)
     finally:
         sys.stdout = saved
     thread.join(timeout=10)

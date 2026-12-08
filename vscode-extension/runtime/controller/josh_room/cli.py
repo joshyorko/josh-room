@@ -710,13 +710,9 @@ def build_parser() -> argparse.ArgumentParser:
     enter.add_argument("--backend", choices=("local", "r2", "minio", "s3"), default="r2")
     enter.add_argument("--dimension")
     _json_option(enter)
-    room_edit = commands.add_parser("room-edit")
-    room_edit.add_argument("edit_action", choices=("choices", "list", "open", "commit", "session", "foreground"))
-    room_edit.add_argument("project", nargs="?")
-    room_edit.add_argument("--dimension")
-    room_edit.add_argument("--snapshot", default="latest")
-    room_edit.add_argument("--namespace")
-    _json_option(room_edit)
+    from .instant_edit import room_edit_arguments
+
+    room_edit_arguments(commands.add_parser("room-edit"))
     serve = commands.add_parser("serve")
     serve.add_argument("project")
     serve.add_argument("--snapshot", default="latest")
@@ -901,19 +897,12 @@ def main(argv=None):
         result = context_status(args.workspace)
         emit(result, True)
         return _exit_code(result)
+    if argv[:1] == ["room-edit"]:
+        from .instant_edit import run_room_edit_cli
+
+        return run_room_edit_cli(argv[1:])
     initialize_system_trust()
     args = build_parser().parse_args(argv)
-    if args.command == "room-edit":
-        from .instant_edit import dispatch_room_edit, managed_edit
-
-        return dispatch_room_edit(
-            args,
-            instance_fn=_instance_root,
-            dimension_fn=_effective_dimension,
-            choices_fn=_room_file_choices,
-            session_fn=_room_file_session,
-            managed_edit_fn=managed_edit,
-        )
     if args.command == "homebrew":
         import tarfile
 
@@ -3258,32 +3247,6 @@ def _dimension_metadata(dimension_id, dimension):
     if dimension.encryption_domain_id is not None:
         result["encryption_domain_id"] = dimension.encryption_domain_id
     return result
-
-
-def _room_file_choices(instance):
-    from .instant_edit import room_file_choices, room_file_hierarchy
-
-    return room_file_choices(
-        instance,
-        private_config_fn=private_config,
-        registry_factory=DimensionRegistry,
-        hierarchy_fn=room_file_hierarchy,
-    )
-
-
-def _room_file_session(instance, stream, *, foreground=False):
-    """Bounded picker and optional one-shot commit. Recheck authority on every operation."""
-    from .instant_edit import managed_edit, room_file_session
-
-    return room_file_session(
-        instance,
-        stream,
-        foreground=foreground,
-        private_config_fn=private_config,
-        registry_factory=DimensionRegistry,
-        choices_fn=_room_file_choices,
-        managed_edit_fn=managed_edit,
-    )
 
 
 def _dimension_hierarchy(instance, dimension, backend):
