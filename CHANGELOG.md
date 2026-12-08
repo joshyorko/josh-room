@@ -1,5 +1,10 @@
 # Changelog
 
+## [1.0.8]
+
+- Simplify foreground Room edit session reuse
+- Eliminate redundant room-edit startup imports and session I/O
+
 ## [1.0.6]
 
 - Address interrupted Catalog Save review findings
