@@ -1379,6 +1379,7 @@ class RoomStoreOperations:
         restic_store: Any | None = None,
         repository_info: Any | None = None,
         destination_parent_fd: int | None = None,
+        on_restore_progress: Callable[[Any], None] | None = None,
     ) -> RestoreResult:
         body = descriptor.to_dict()
         if write_restore_marker is None:
@@ -1465,7 +1466,10 @@ class RoomStoreOperations:
                                 "private restore staging permissions are unsafe"
                             )
                     stage = staging_root / "workspace"
-                    opened.restore(snapshot.snapshot_id, stage)
+                    if on_restore_progress is None:
+                        opened.restore(snapshot.snapshot_id, stage)
+                    else:
+                        opened.restore(snapshot.snapshot_id, stage, on_progress=on_restore_progress)
                     _scan_workspace(stage, None, capture_mode=body.get("capture_mode", "full-repository"))
                     if prepare_restored_workspace is not None:
                         prepare_restored_workspace(stage, descriptor, opened)

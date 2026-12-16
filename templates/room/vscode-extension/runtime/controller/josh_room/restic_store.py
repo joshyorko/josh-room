@@ -34,6 +34,9 @@ RESTIC_VERSION = "0.19.1"
 SUPPORTED_REPOSITORY_FORMAT = 2
 MAX_JSON_EVENT_BYTES = 1024 * 1024
 MAX_CAPTURE_BYTES = 4 * 1024 * 1024
+# Maximum time a restic command may go without writing output. Long transfers
+# stay alive as long as restic keeps reporting; only a silent process times out.
+DEFAULT_IDLE_TIMEOUT_SECONDS = 300.0
 MAX_ENTRIES = 1_000_000
 MAX_SNAPSHOT_INVENTORY = 10_000
 MAX_FORGET_SNAPSHOTS = 256
@@ -46,6 +49,7 @@ _SNAPSHOT_ID = re.compile(r"^[0-9a-f]{64}$")
 _ENTRY_TYPE = re.compile(r"^[A-Za-z0-9_-]{1,32}$")
 _SUBSET_FRACTION = re.compile(r"^([1-9][0-9]{0,8})/([1-9][0-9]{0,8})$")
 _BACKUP_MESSAGE_TYPES = frozenset({"status", "verbose_status", "error", "summary"})
+_RESTORE_MESSAGE_TYPES = frozenset({"status", "verbose_status", "error", "summary"})
 _BASE_ENVIRONMENT = frozenset(
     {
         "PATH",
@@ -138,6 +142,14 @@ class BackupProgress:
     files_done: int | None
     total_files: int | None
     bytes_done: int | None
+    total_bytes: int | None
+
+
+@dataclass(frozen=True, slots=True)
+class RestoreProgress:
+    files_restored: int | None
+    total_files: int | None
+    bytes_restored: int | None
     total_bytes: int | None
 
 
@@ -291,6 +303,44 @@ def _progress(value: dict[str, Any]) -> BackupProgress:
         bytes_done=_nonnegative_integer(value.get("bytes_done"), optional=True),
         total_bytes=_nonnegative_integer(value.get("total_bytes"), optional=True),
     )
+
+
+def _restore_progress(value: dict[str, Any]) -> RestoreProgress:
+    return RestoreProgress(
+        files_restored=_nonnegative_integer(value.get("files_restored"), optional=True),
+        total_files=_nonnegative_integer(value.get("total_files"), optional=True),
+        bytes_restored=_nonnegative_integer(value.get("bytes_restored"), optional=True),
+        total_bytes=_nonnegative_integer(value.get("total_bytes"), optional=True),
+    )
+
+
+def parse_restore_events(
+    events: Iterable[bytes | str],
+    *,
+    on_progress: Callable[[RestoreProgress], None] | None = None,
+    max_event_bytes: int = MAX_JSON_EVENT_BYTES,
+) -> RestoreProgress:
+    """Consume ``restic restore --json`` output and return its final summary."""
+    summary: RestoreProgress | None = None
+    error_events = 0
+    for raw in events:
+        event = _event(raw, max_event_bytes=max_event_bytes)
+        message_type = event["message_type"]
+        if message_type not in _RESTORE_MESSAGE_TYPES or summary is not None:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        if message_type in {"status", "verbose_status"}:
+            if on_progress is not None:
+                try:
+                    on_progress(_restore_progress(event))
+                except Exception:  # noqa: BLE001 - callback diagnostics may contain paths/secrets.
+                    raise ResticStoreError(ResticStoreErrorCode.PROGRESS_CALLBACK_FAILED) from None
+        elif message_type == "error":
+            error_events += 1
+        else:
+            summary = _restore_progress(event)
+    if summary is None or error_events:
+        raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+    return summary
 
 
 def parse_backup_events(
@@ -599,7 +649,7 @@ class ResticStore:
         executable: str = "restic",
         process_factory: Callable[..., Any] = subprocess.Popen,
         terminate_process: Callable[[Any], None] = terminate_owned_process,
-        command_timeout: float = 300.0,
+        command_timeout: float = DEFAULT_IDLE_TIMEOUT_SECONDS,
         max_json_event_bytes: int = MAX_JSON_EVENT_BYTES,
         max_capture_bytes: int = MAX_CAPTURE_BYTES,
         max_entries: int = MAX_ENTRIES,
@@ -840,6 +890,7 @@ class ResticStore:
                 line = stdout.readline(self._max_json_event_bytes + 1)
                 if not line:
                     return
+                deadline = time.monotonic() + self._command_timeout
                 if len(line) > self._max_json_event_bytes:
                     raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
                 yield line
@@ -860,6 +911,7 @@ class ResticStore:
                 if buffered:
                     yield bytes(buffered)
                 return
+            deadline = time.monotonic() + self._command_timeout
             buffered.extend(chunk)
             while True:
                 newline = buffered.find(b"\n")
@@ -899,6 +951,7 @@ class ResticStore:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
             if not chunk:
                 return bytes(output)
+            deadline = time.monotonic() + self._command_timeout
             output.extend(chunk)
             if len(output) > limit:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
@@ -1362,6 +1415,7 @@ class ResticStore:
                             chunk = stdout.read(65536)
                             if not chunk:
                                 break
+                            deadline = time.monotonic() + self._command_timeout
                             chunk_hash.update(chunk)
                             file_hash.update(chunk)
                             total_bytes += len(chunk)
@@ -1383,6 +1437,7 @@ class ResticStore:
                             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT) from None
                         if not chunk:
                             break
+                        deadline = time.monotonic() + self._command_timeout
                         chunk_hash.update(chunk)
                         file_hash.update(chunk)
                         total_bytes += len(chunk)
@@ -1391,16 +1446,40 @@ class ResticStore:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
         return total_bytes, file_hash.hexdigest()
 
-    def restore(self, snapshot_id: str, destination: Path) -> None:
+    def restore(
+        self,
+        snapshot_id: str,
+        destination: Path,
+        *,
+        on_progress: Callable[[RestoreProgress], None] | None = None,
+    ) -> RestoreProgress:
         self._require_initialized()
         snapshot_id = _validate_snapshot_id(snapshot_id)
+        if on_progress is not None and not callable(on_progress):
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         target = Path(destination)
         if target.exists() or target.is_symlink():
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         parent = target.parent.resolve(strict=True)
         if not parent.is_dir():
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
-        self._capture(["restore", snapshot_id, "--target", str(target)])
+        # Stream JSON status so large restores report progress and only an
+        # idle restic process, not a long transfer, can hit the timeout.
+        with self._process(["restore", "--json", snapshot_id, "--target", str(target)]) as process:
+            try:
+                summary = parse_restore_events(
+                    self._read_lines(process),
+                    on_progress=on_progress,
+                    max_event_bytes=self._max_json_event_bytes,
+                )
+            except ResticStoreError:
+                code = process.poll()
+                if code is not None and code != 0:
+                    self._raise_exit(code)
+                self._terminate(process)
+                raise
+            self._raise_exit(self._wait(process))
+            return summary
 
     def check(
         self,

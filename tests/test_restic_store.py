@@ -1090,6 +1090,114 @@ def test_silent_pipe_timeout_uses_shared_terminator(tmp_path):
     assert process.stdout.closed
 
 
+def restore_status(done, total):
+    return json.dumps(
+        {"message_type": "status", "percent_done": done / total, "total_files": 2,
+         "files_restored": 1, "total_bytes": total, "bytes_restored": done}
+    ).encode() + b"\n"
+
+
+def restore_summary(total=7):
+    return json.dumps(
+        {"message_type": "summary", "total_files": 2, "files_restored": 2,
+         "total_bytes": total, "bytes_restored": total}
+    ).encode() + b"\n"
+
+
+def test_restore_streams_json_progress_and_returns_summary(tmp_path):
+    module = api()
+    snapshot_id = "1" * 64
+    process = FakeProcess(restore_status(3, 7) + restore_status(6, 7) + restore_summary())
+    store, factory = initialized_store(tmp_path, [process])
+    seen = []
+    with store:
+        summary = store.restore(snapshot_id, tmp_path / "stage", on_progress=seen.append)
+
+    assert factory.calls[-1].args[1:4] == ["restore", "--json", snapshot_id]
+    assert [item.bytes_restored for item in seen] == [3, 6]
+    assert summary == module.RestoreProgress(
+        files_restored=2, total_files=2, bytes_restored=7, total_bytes=7
+    )
+
+
+@pytest.mark.parametrize(
+    "stdout",
+    [
+        b"",
+        restore_status(3, 7),
+        restore_summary() + restore_status(3, 7),
+        json.dumps({"message_type": "error", "item": "/x"}).encode() + b"\n" + restore_summary(),
+        json.dumps({"message_type": "unexpected"}).encode() + b"\n",
+    ],
+)
+def test_restore_rejects_incomplete_or_erroneous_json(tmp_path, stdout):
+    module = api()
+    store, _ = initialized_store(tmp_path, [FakeProcess(stdout)])
+    with store, pytest.raises(module.ResticStoreError) as failure:
+        store.restore("1" * 64, tmp_path / "stage")
+    assert failure.value.code == module.ResticStoreErrorCode.INVALID_OUTPUT
+
+
+def test_restore_surfaces_restic_exit_failure(tmp_path):
+    module = api()
+    store, _ = initialized_store(tmp_path, [FakeProcess(b"", returncode=1)])
+    with store, pytest.raises(module.ResticStoreError) as failure:
+        store.restore("1" * 64, tmp_path / "stage")
+    assert failure.value.code == module.ResticStoreErrorCode.COMMAND_FAILED
+
+
+def test_long_restore_with_steady_progress_outlives_idle_timeout(tmp_path):
+    """The timeout bounds silence, not total transfer time."""
+    import threading
+    import time
+
+    module = api()
+    read_fd, write_fd = os.pipe()
+    process = FakeProcess(returncode=0)
+    process.stdout.close()
+    process.stdout = os.fdopen(read_fd, "rb", buffering=0)
+
+    def writer():
+        with os.fdopen(write_fd, "wb", buffering=0) as stream:
+            for done in range(1, 13):
+                stream.write(restore_status(done, 12))
+                time.sleep(0.02)
+            stream.write(restore_summary(12))
+
+    store, _ = initialized_store(tmp_path, [process], command_timeout=0.1)
+    thread = threading.Thread(target=writer)
+    started = time.monotonic()
+    thread.start()
+    try:
+        with store:
+            summary = store.restore("1" * 64, tmp_path / "stage")
+    finally:
+        thread.join()
+    assert time.monotonic() - started > 0.2
+    assert summary.bytes_restored == 12
+    assert isinstance(summary, module.RestoreProgress)
+
+
+def test_silent_restore_times_out_and_terminates(tmp_path):
+    module = api()
+    read_fd, write_fd = os.pipe()
+    process = FakeProcess(returncode=None)
+    process.stdout.close()
+    process.stdout = os.fdopen(read_fd, "rb", buffering=0)
+    terminated = []
+
+    def terminate(child):
+        terminated.append(child)
+        os.close(write_fd)
+        child.returncode = -15
+
+    store, _ = initialized_store(tmp_path, [process], terminate=terminate, command_timeout=0.02)
+    with store, pytest.raises(module.ResticStoreError) as failure:
+        store.restore("1" * 64, tmp_path / "stage")
+    assert failure.value.code == module.ResticStoreErrorCode.TIMED_OUT
+    assert terminated == [process]
+
+
 def test_closing_entries_early_terminates_the_owned_process(tmp_path):
     snapshot_id = "a" * 64
     snapshot_metadata = json.dumps(
@@ -1150,7 +1258,7 @@ def test_snapshot_entries_restore_and_check_use_only_non_destructive_commands(tm
             FakeProcess(config()),
             FakeProcess(snapshot_json),
             FakeProcess(entries_json),
-            FakeProcess(),
+            FakeProcess(restore_summary()),
             FakeProcess(),
             FakeProcess(),
         ],
@@ -1167,7 +1275,7 @@ def test_snapshot_entries_restore_and_check_use_only_non_destructive_commands(tm
     commands = [call.args[1:] for call in factory.calls]
     assert commands[-5] == ["snapshots", "--json", snapshot_id]
     assert commands[-4] == ["ls", "--json", snapshot_id]
-    assert commands[-3] == ["restore", snapshot_id, "--target", str(destination)]
+    assert commands[-3] == ["restore", "--json", snapshot_id, "--target", str(destination)]
     assert commands[-2] == ["check"]
     assert commands[-1] == ["check", "--read-data"]
     assert all("prune" not in command and "forget" not in command for command in commands)
