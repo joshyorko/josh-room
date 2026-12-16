@@ -43,8 +43,9 @@ from .private_paths import (
     validate_private_directory,
     verify_private_path,
 )
+from .progress import report_progress
 from .r2 import R2Backend, R2Config
-from .restic_store import ResticStore, SnapshotEntry
+from .restic_store import ResticStore, ResticStoreError, RestoreProgress, SnapshotEntry
 from .room_store_components import (
     RccComponentPreparation,
     RoomStoreComponentError,
@@ -2341,6 +2342,28 @@ def _save_room_store_workspace(
         ) from None
 
 
+def _restore_progress_reporter() -> Callable[[RestoreProgress], None]:
+    """Publish whole-percent workspace restore progress without flooding the log."""
+    last_percent: list[int | None] = [None]
+
+    def report(progress: RestoreProgress) -> None:
+        done, total = progress.bytes_restored, progress.total_bytes
+        if done is None or not total:
+            return
+        percent = min(100, done * 100 // total)
+        if percent == last_percent[0]:
+            return
+        last_percent[0] = percent
+        report_progress(
+            "restore",
+            f"Restoring Room workspace • {percent}%",
+            current=done,
+            total=total,
+        )
+
+    return report
+
+
 def hydrate_room_store(
     instance: Path,
     dimension: DimensionConfig,
@@ -2448,6 +2471,7 @@ def hydrate_room_store(
                 write_restore_marker=write_restore_marker,
                 restic_store=context.store,
                 repository_info=context.repository_info,
+                on_restore_progress=_restore_progress_reporter(),
             )
             scan = scan_workspace_for_status(Path(destination))
             output = {
@@ -2476,6 +2500,12 @@ def hydrate_room_store(
         raise
     except RoomStoreOperationsError as error:
         raise RoomStoreBridgeError(str(error), code="restore-failed") from None
+    except ResticStoreError as error:
+        raise RoomStoreBridgeError(
+            f"logical JAT restore failed: {error}",
+            code="restore-failed",
+            result={"error_type": type(error).__name__, "restic_error_code": error.code.value},
+        ) from None
     except Exception as error:  # noqa: BLE001 - suppress provider, identity, and filesystem diagnostics.
         frame = error.__traceback__
         while frame is not None and frame.tb_next is not None:
