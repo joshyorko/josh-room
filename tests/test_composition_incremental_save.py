@@ -514,9 +514,11 @@ def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_chil
     assert r.transport.writes == writes_before
 
     envelope, etag = r.authority.read()
-    with patch.object(r.authority, "read", side_effect=[(envelope, etag), (envelope, "changed")]):
-        with pytest.raises(composition_lifecycle.CompositionAdmissionError, match="changed during review"):
-            save_catalog_workspace(*args)
+    with (
+        patch.object(r.authority, "read", side_effect=[(envelope, etag), (envelope, "changed")]),
+        pytest.raises(composition_lifecycle.CompositionAdmissionError, match="changed during review"),
+    ):
+        save_catalog_workspace(*args)
     assert r.transport.writes == writes_before
 
     probe.reset()
