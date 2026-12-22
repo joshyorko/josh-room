@@ -1,5 +1,9 @@
 # Changelog
 
+## [1.0.9]
+
+- Recover interrupted Catalog saves and reduce repeated child verification work
+
 ## [1.0.8]
 
 - Simplify foreground Room edit session reuse

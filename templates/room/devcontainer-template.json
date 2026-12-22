@@ -1,6 +1,6 @@
 {
   "id": "room",
-  "version": "0.1.31",
+  "version": "0.1.32",
   "name": "Josh Room",
   "description": "Josh's encrypted workspace entry environment",
   "documentationURL": "https://github.com/joshyorko/josh-room"
