@@ -500,13 +500,23 @@ def test_unchanged_multi_child_catalog_save_zero_staging_zero_restore(multi_chil
         for room, entry in env_before["state"]["dimension_catalog"]["projects"].items()
     }
 
-    plan = save_catalog_workspace(*args)
+    from unittest.mock import patch
+
+    with patch.object(r.authority, "read", wraps=r.authority.read) as reads:
+        plan = save_catalog_workspace(*args)
+        assert reads.call_count == 2  # initial revision and final drift check
     assert plan["ok"] and not plan["changed"]
     assert plan["children_to_update"] == []
     assert plan["retained_missing_children"] == ["d"]
     assert probe.restore_calls == 0 and probe.restore_bytes == 0
     assert probe.staging_copy_calls == 0 and probe.staging_bytes_copied == 0
     assert probe.backup_calls == 0
+    assert r.transport.writes == writes_before
+
+    envelope, etag = r.authority.read()
+    with patch.object(r.authority, "read", side_effect=[(envelope, etag), (envelope, "changed")]):
+        with pytest.raises(composition_lifecycle.CompositionAdmissionError, match="changed during review"):
+            save_catalog_workspace(*args)
     assert r.transport.writes == writes_before
 
     probe.reset()
@@ -1069,6 +1079,50 @@ def test_special_posix_mode_bits_unchanged_edit_and_fallback(multi_child_runtime
         assert fe_plan["changed"] is True
         fe_saved = save_child(*fb_edit, approval=fe_plan["approval_sha256"])
         assert fe_saved["ok"] and fe_saved["status"] == "saved"
+
+
+@pytest.mark.parametrize("kind", ["directories", "chunks"])
+def test_large_diff_requires_matching_full_child_proof(tmp_path, monkeypatch, kind):
+    old = SimpleNamespace(to_dict=lambda: {"workspace": {"tree_id": "old"}})
+    new = SimpleNamespace(to_dict=lambda: {"workspace": {"tree_id": "new"}})
+    count = composition_updates._MAX_INCREMENTAL_READS
+    nodes = ({str(i): {"type": "dir", "subtree": str(i)} for i in range(count)}
+             if kind == "directories" else {"large": {"type": "file", "content": ["a"] * count}})
+    trees = {"old": {}, "new": nodes}
+    store = SimpleNamespace(tree_nodes=trees.__getitem__, verify_file_blobs=lambda _: pytest.fail("unexpected read"))
+    (tmp_path / "payload").write_bytes(b"good")
+    plan = {"content_sha256": composition_updates._content_digest(tmp_path)}
+    (tmp_path / "payload").write_bytes(b"evil")
+
+    def proof(actual_store, descriptor, private):
+        assert actual_store is store and descriptor is new
+        return tmp_path
+
+    monkeypatch.setattr(composition_updates, "_proof", proof)
+    with pytest.raises(ValueError, match="saved child bytes differ"):
+        composition_updates._verify_captured_child_bytes(
+            store, old, new, None, {}, plan, tmp_path, baseline_content="baseline",
+        )
+
+
+@pytest.mark.integration
+def test_wide_child_save_bounds_restic_reads(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    child = r.root / "c"
+    for i in range(80):
+        (child / f"added-{i}").write_text(f"payload {i}")
+    pin = r.children["c"]
+    args = (child, r.dimension, NAMESPACE, pin["room_id"], pin["snapshot_id"],
+            "wide-edit", r.authority, r.factory, r.private)
+    plan = save_child(*args)
+    probe = CounterProbe(monkeypatch)
+    result = save_child(*args, approval=plan["approval_sha256"])
+    assert result["status"] == "saved" and not result["parent_refreshed"]
+    assert probe.restic_cmds["cat"] <= 32
+    assert probe.restic_cmds["ls"] == 1
+    assert probe.restore_calls == 1
+    assert context_status(r.root)["snapshot_id"] == r.baseline
+    assert not (r.root / "d").exists()
 
 
 @pytest.mark.integration

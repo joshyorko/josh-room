@@ -870,6 +870,18 @@ def test_interrupted_save_after_child_claim_can_be_aborted_to_save_or_retire(run
         updates.save_catalog_workspace(*fresh_args)
     assert blocked_save.value.result["error_code"] == "composition-save-pending"
 
+    # The original ticket remains resumable until its source changes.
+    assert updates.save_catalog_workspace(*args)["approval_sha256"] == approval
+    payload = root / "a/new.txt"
+    stamp = payload.stat()
+    os.utime(payload, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 1_000_000_000))
+    writes = r.transport.writes
+    with pytest.raises(CompositionAdmissionError, match="no longer matches") as stale:
+        updates.save_catalog_workspace(*args)
+    assert stale.value.result["error_code"] == "composition-save-pending"
+    assert r.transport.writes == writes
+    assert payload.read_text() == "interrupted payload"
+
     # Abort the interrupted save atomically.
     abort_preview = updates.preview_abort_pending_save(r.authority, NAMESPACE)
     assert abort_preview["can_apply"] is True

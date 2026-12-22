@@ -86,7 +86,10 @@ preserves every already-committed child or parent recovery point, fences the
 aborted operation ID and its capture claims from reuse, and unblocks subsequent
 Saves and Catalog deletion. VS Code offers recovery when Catalog deletion is
 blocked or a Catalog Save encounters a pending operation during planning or
-apply. A fresh Save gets its own approval after recovery.
+apply. A change to child metadata alone can invalidate an interrupted Save.
+In that case, **Discard & Save** releases the unfinished reservation and
+keeps local files and committed recovery points. Cancel to leave the
+reservation in place. A fresh Save gets its own approval after recovery.
 A child point can already be saved when the parent fails. A completed remote
 publication retains the exact operation binding for local marker repair and is
 finalized rather than aborted. An unbound capture claim that does not belong to

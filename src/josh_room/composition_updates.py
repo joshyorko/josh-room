@@ -433,6 +433,11 @@ def _mismatched_stat_ancestors(records, new_entries):
     return ancestors
 
 
+# Allow both sides of a small Git tree plus changed blobs. Each read
+# starts another Restic process, even for tiny directory listings.
+_MAX_INCREMENTAL_READS = 64
+
+
 def _verify_captured_child_bytes(
     store, previous, descriptor, fd, records, plan, private, *, baseline_content=None, post_match=True, new_entries=None
 ):
@@ -447,11 +452,14 @@ def _verify_captured_child_bytes(
     """
     tree_nodes = getattr(store, 'tree_nodes', None)
     verify_blobs = getattr(store, 'verify_file_blobs', None)
-    if post_match is None or baseline_content is None or not (callable(tree_nodes) and callable(verify_blobs)):
+
+    def verify_full_child():
         verified = _proof(store, descriptor, private)
         if _content_digest(verified) != plan['content_sha256']:
             raise ValueError('saved child bytes differ from approved inventory')
-        return
+
+    if post_match is None or baseline_content is None or not (callable(tree_nodes) and callable(verify_blobs)):
+        return verify_full_child()
     prev_tree_id = previous.to_dict()['workspace']['tree_id']
     new_tree_id = descriptor.to_dict()['workspace']['tree_id']
     if new_tree_id == prev_tree_id:
@@ -459,6 +467,10 @@ def _verify_captured_child_bytes(
             raise ValueError('saved child bytes differ from approved inventory')
         return
     dirty_ancestors = _mismatched_stat_ancestors(records, new_entries)
+    # Defer blob reads until the entire diff fits the budget. A wide edit
+    # can then go straight to a single restore without downloading data twice.
+    pending = []
+    remaining = _MAX_INCREMENTAL_READS - 2  # both roots
     stack = [('', prev_tree_id, new_tree_id)]
     while stack:
         prefix, prev_tid, new_tid = stack.pop()
@@ -476,6 +488,9 @@ def _verify_captured_child_bytes(
                     else None
                 )
                 if sub_new != sub_prev or rel in dirty_ancestors:
+                    remaining -= 2 if sub_prev else 1
+                    if remaining < 0:
+                        return verify_full_child()
                     stack.append((rel, sub_prev, sub_new))
             elif ntype == 'file':
                 new_content = node.get('content') or []
@@ -484,16 +499,12 @@ def _verify_captured_child_bytes(
                     if isinstance(prev_node, dict) and prev_node.get('type') == 'file'
                     else None
                 )
-                if new_content != prev_content:
-                    stored_size, stored_sha = verify_blobs(new_content)
-                    live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
-                    if (stored_size, stored_sha) != (live_size, live_sha):
-                        raise ValueError('saved child bytes differ from approved inventory')
-                elif len(new_content) == 1:
+                needs_read = new_content != prev_content
+                if not needs_read and len(new_content) == 1:
                     live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
                     if live_sha != new_content[0] or live_size != node.get('size'):
                         raise ValueError('saved child bytes differ from approved inventory')
-                elif len(new_content) > 1:
+                elif not needs_read and len(new_content) > 1:
                     rec = records.get(rel)
                     prev_mtime = _rfc3339_ns(prev_node.get('mtime')) if isinstance(prev_node, dict) else None
                     prev_ctime = _rfc3339_ns(prev_node.get('ctime')) if isinstance(prev_node, dict) else None
@@ -505,11 +516,16 @@ def _verify_captured_child_bytes(
                         and prev_mtime == rec[4]
                         and prev_ctime == rec[5]
                     )
-                    if not stat_unchanged:
-                        stored_size, stored_sha = verify_blobs(new_content)
-                        live_size, live_sha = _live_file_size_and_sha256(fd, rel, records)
-                        if (stored_size, stored_sha) != (live_size, live_sha):
-                            raise ValueError('saved child bytes differ from approved inventory')
+                    needs_read = not stat_unchanged
+                if needs_read:
+                    remaining -= len(new_content)
+                    if remaining < 0:
+                        return verify_full_child()
+                    pending.append((rel, new_content))
+
+    for rel, content in pending:
+        if verify_blobs(content) != _live_file_size_and_sha256(fd, rel, records):
+            raise ValueError('saved child bytes differ from approved inventory')
 
 
 def _live_content_digest(fd, paths, records, *, overrides=None):
@@ -681,7 +697,10 @@ def _recheck_source(workspace, fd, plan):
     if (policy.capture_mode != plan['capture_mode'] or now.signature != plan['source_signature']
             or now.capture_policy_sha256 != policy.sha256
             or plan_digest({**records, '.': records['.'][:3]}) != plan['source_records_sha256']):
-        raise ValueError('child source changed after approval')
+        raise CompositionAdmissionError(
+            'composition-child-source-changed',
+            'The child source changed after approval. Pause edits and background Git activity before saving again.',
+        )
     return now
 
 
@@ -796,10 +815,13 @@ def _binding_failure(namespace, room, snapshot, operation_id, new_snapshot):
 
 def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                authority, store_factory, private, *, approval=None, component_options=None, before_publish=None,
-               _shared_store=None, _snapshot_inventory=None, _preflight=None, _preflight_meta=None):
+               _shared_store=None, _snapshot_inventory=None, _preflight=None, _preflight_meta=None,
+               _review_envelope=None):
     """Plan or apply an independent child Save; never refresh a parent implicitly."""
     _identifier(operation_id)
-    envelope, etag, state = _open(authority, namespace)
+    if approval is not None and _review_envelope is not None:
+        raise ValueError('child publication requires a fresh authority read')
+    envelope, etag, state = _open(authority, namespace, envelope=_review_envelope)
     from .composition_retirement import require_active
     require_active(envelope, room, baseline)
     if approval is not None:
@@ -822,7 +844,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
     latest = active_inventory(envelope)['rooms'].get(room, {}).get('latest')
     if latest not in accepted:
         raise ValueError('child latest advanced; select its exact baseline')
-    record, previous = _descriptor(authority, state, room, baseline)
+    record, previous = _descriptor(authority, state, room, baseline, envelope=_review_envelope)
     if previous.to_dict()['source'].get('composition_policy') != INHERITED_POLICY:
         raise ValueError('legacy child baseline lacks verified inherited-rule provenance; safe policy reconciliation is required before any update')
     if Path(workspace).resolve() == private.resolve() or Path(workspace).resolve() in private.resolve().parents:
@@ -964,7 +986,10 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                        'operation_id': operation_id, 'plan': plan}
             digest = plan_digest(request)
             if old and canonical(old['plan']) != canonical(plan):
-                raise ValueError('child update request changed; preserve reserved history')
+                raise CompositionAdmissionError(
+                    'composition-save-pending',
+                    'The child update no longer matches the interrupted Save. Review recovery before starting a fresh Save.',
+                )
             if approval is None:
                 return {'ok': True, 'status': 'approval-required', 'approval_sha256': digest,
                         'request': request, 'changed': changed, 'snapshot_id': output if changed else baseline}
@@ -1020,9 +1045,12 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                         envelope, etag = _claim(authority, envelope, etag, slot)
                     _baseline_policy(abs_workspace, expected_policy)
                     _recheck_source(abs_workspace, fd, plan)
+                    fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
+                    new_entries = {} if fresh_stats else None
                     descriptor, saved_scan = _capture(
                         abs_workspace, store, private, plan, dimension,
                         authority.binding['encryption_domain_id'], claim=claim, parent=previous, inherited_policy=INHERITED_POLICY,
+                        fresh_entries=new_entries,
                         **({'component_options': component_options, 'component_workspace': abs_workspace, 'component_claim': claim}
                            if selected is not None else {}),
                     )
@@ -1033,16 +1061,9 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     if value['parent_logical_jat_id'] != baseline or value['workspace']['parent_snapshot_id'] != record['workspace_snapshot_id']:
                         raise ValueError('child update lineage differs')
                     new_ws = value['workspace']
-                    # Subtree pruning needs the captured inode and nanosecond times.
-                    # The persistent inventory only retains paths, types, sizes, modes and links.
-                    fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
-                    if fresh_stats:
-                        rows = store.entries(
-                            new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'], use_cached_inventory=False,
-                        )
-                    else:
+                    if new_entries is None:
                         rows = _store_entries(store, new_ws['snapshot_id'], expected_tree_id=new_ws['tree_id'])
-                    new_entries = _validate_snapshot_entries(rows)
+                        new_entries = _validate_snapshot_entries(rows)
                     if '.josh-room.json' in new_entries or '.josh-room-split.json' in new_entries:
                         raise ValueError('saved child contains reserved metadata')
                     _baseline_policy(abs_workspace, expected_policy)
@@ -1475,10 +1496,12 @@ def _parent_plan(request, policy_sha256, mode, output, children):
 def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
                    authority, store_factory, private, *, approval=None, workspace=None, save_root=False,
                    expected_content=None, before_publish=None,
-                   _shared_store=None, _snapshot_inventory=None, _preflight_root=None):
+                   _shared_store=None, _snapshot_inventory=None, _preflight_root=None, _review_envelope=None):
     """Publish a new immutable parent from saved bytes and explicitly selected pins."""
     _identifier(operation_id)
-    envelope, etag, state = _open(authority, namespace)
+    if approval is not None and _review_envelope is not None:
+        raise ValueError('parent publication requires a fresh authority read')
+    envelope, etag, state = _open(authority, namespace, envelope=_review_envelope)
     from .composition_retirement import require_active
     require_active(envelope, room, baseline)
     if approval is not None:
@@ -1510,7 +1533,7 @@ def refresh_parent(dimension, namespace, room, baseline, operation_id, pins,
     latest = active_inventory(envelope)['rooms'].get(room, {}).get('latest')
     if latest != baseline and not (old and old['phase'] == 'committed' and latest == output):
         raise ValueError('parent latest advanced; select its exact baseline')
-    prev_record, previous = _descriptor(authority, state, room, baseline)
+    prev_record, previous = _descriptor(authority, state, room, baseline, envelope=_review_envelope)
     if not isinstance(pins, dict) or (save_root and workspace is None) or (not save_root and not pins):
         raise ValueError('select at least one exact child pin')
     original_manifest = manifest_for(state, previous_op_key, previous_op['plan_sha256'])
@@ -1974,7 +1997,10 @@ def _start_save(authority, envelope, etag, intent, child_plans, parent_plan):
     previous = envelope.get("save_intent")
     if previous is not None:
         if previous != intent:
-            raise ValueError("Catalog Save retry differs from its pending intent")
+            raise CompositionAdmissionError(
+                "composition-save-pending",
+                "The Catalog no longer matches the interrupted Save. Review recovery before starting a fresh Save.",
+            )
         return IntentWriter(authority, intent["operation_id"])
     state = envelope["state"]
     if (any(op["phase"] not in ("committed", "aborted") for op in state["operations"].values())
@@ -2107,7 +2133,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
         _repository(shared_store, envelope)
         snapshot_inventory = {item.snapshot_id: item for item in shared_store.snapshots()}
         shared_kwargs = {'_shared_store': shared_store, '_snapshot_inventory': snapshot_inventory}
-        root_preview = refresh_parent(*parent_args, {}, *runtime, **root_options, **shared_kwargs)
+        root_preview = refresh_parent(*parent_args, {}, *runtime, _review_envelope=envelope, **root_options, **shared_kwargs)
         content = root_preview['request']['content_sha256']
         workspace_digest = root_preview['request']['workspace_sha256']
         root_approval = plan_digest({'content_sha256': content, 'workspace_sha256': workspace_digest, 'baseline': baseline})
@@ -2115,7 +2141,7 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
         for row, child_operation, child_baseline in candidates:
             args = workspace / row['path'], dimension, namespace, row['room_id'], child_baseline, child_operation
             meta = {}
-            preview = save_child(*args, *runtime, _preflight_meta=meta, **shared_kwargs)
+            preview = save_child(*args, *runtime, _preflight_meta=meta, _review_envelope=envelope, **shared_kwargs)
             reviews.append((row, args, preview, meta))
         pins = {row['path']: preview['snapshot_id'] for row, _, preview, _ in reviews
                 if preview['snapshot_id'] != previous[row['path']]}
@@ -2127,6 +2153,13 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
         digest = plan_digest(request)
         changed = root_preview['changed'] or bool(pins)
         output = 'jat-' + _slot(namespace, 'parent-save:' + operation_id) if changed else baseline
+        # All descriptors were checked against one authenticated revision. Reject
+        # drift before returning a review or using it to start a write.
+        current, current_etag = authority.read()
+        if current_etag != etag or current != envelope:
+            raise CompositionAdmissionError(
+                'composition-review-stale', 'The Catalog changed during review. Review the Catalog again.',
+            )
         if approval is None:
             return {'ok': True, 'status': 'approval-required', 'approval_sha256': digest,
                     'changed': changed, 'snapshot_id': output, 'children_to_update': list(pins),
@@ -2224,8 +2257,10 @@ def save_catalog_workspace(workspace, dimension, namespace, room, baseline, oper
                 if terminal.get("save_intent") == pending["intent"]:
                     _finish_saved_intent(authority, terminal, terminal_etag, operation_id, approval)
                 pending["status"] = "saved-local-binding-unverified"
-            reported = CompositionAdmissionError("composition-save-pending",
-                "Catalog Save stopped. Inspect the operation and resume the same operation ID.")
+            reason = "Catalog Save stopped. Inspect the operation and resume the same operation ID."
+            if isinstance(error, CompositionAdmissionError) and error.result["error_code"] == "composition-child-source-changed":
+                reason = str(error)
+            reported = CompositionAdmissionError("composition-save-pending", reason)
             reported.result.update(pending)
             reported.result.pop("ok", None)
             raise reported from error

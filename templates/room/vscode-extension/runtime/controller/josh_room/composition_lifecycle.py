@@ -989,7 +989,7 @@ def _store_entries(store, snapshot_id, *, expected_tree_id=None):
 
 
 def _capture(root, store, private, slot, dimension, domain, *, claim, parent=None, inherited_policy=None,
-             component_options=None, component_workspace=None, component_claim=None):
+             component_options=None, component_workspace=None, component_claim=None, fresh_entries=None):
     from .room_store_bridge import _room_version, _source_platform
     producer_version, producer_platform = _room_version(), _source_platform()
     policy = load_capture_policy(root)
@@ -1047,9 +1047,16 @@ def _capture(root, store, private, slot, dimension, domain, *, claim, parent=Non
     expected_parent = parent.to_dict()['workspace']['snapshot_id'] if parent else None
     if not reused_parent_snapshot and snapshot.parent_snapshot_id != expected_parent:
         raise ValueError("captured snapshot ancestry differs from selected baseline")
-    entries = _validate_snapshot_entries(
-        _store_entries(store, snapshot.snapshot_id, expected_tree_id=snapshot.tree_id)
-    )
+    if fresh_entries is not None:
+        # Persistent inventories omit inode and nanosecond times needed for subtree verification.
+        entries = _validate_snapshot_entries(store.entries(
+            snapshot.snapshot_id, expected_tree_id=snapshot.tree_id, use_cached_inventory=False,
+        ))
+        fresh_entries.update(entries)
+    else:
+        entries = _validate_snapshot_entries(
+            _store_entries(store, snapshot.snapshot_id, expected_tree_id=snapshot.tree_id)
+        )
     after = scan_workspace_for_status(root)
     if (
         before.signature != after.signature

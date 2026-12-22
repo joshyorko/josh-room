@@ -166,9 +166,12 @@ prove remote payload-blob recoverability; explicit **Refresh Catalog Child
 Pins** and Catalog parent publication still perform full restore proof of the
 selected child pin(s) and newly published parent snapshot. Modified children are backed up directly from their live workspace against their
 exact previous Restic snapshot parent (`--parent`) and verified post-capture by
-checking changed/added Restic tree blobs against the approved live source
-(falling back to full restore proof when baseline evidence or mode metadata is
-indeterminate), so unchanged siblings are never copied, restored, or rewritten. Legacy workspaces without private receipts fall back to full
+checking changed or added content against the approved live source. If this
+comparison would require more than 64 individual Restic tree and data reads,
+or if baseline evidence or mode metadata is indeterminate, Josh Room restores
+the changed child into private temporary storage and checks its full content
+digest before publication. This can require temporary space for one complete
+child. Unchanged siblings are never copied, restored, or rewritten. Legacy workspaces without private receipts fall back to full
 verified baseline restore on first inspection (with zero side effects during
 plan) and bootstrap missing receipts on apply so subsequent Saves take the fast
 path. If private receipts are missing, unsafe, or stale, if the workspace inode,
