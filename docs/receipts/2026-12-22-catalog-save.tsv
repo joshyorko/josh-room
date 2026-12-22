@@ -1,0 +1,11 @@
+variant	trial	preview_seconds	apply_seconds	preview_authority_reads	apply_authority_reads	apply_restic_ls	backups	restores	cold_restore
+baseline	1	1.823	12.337	9	45	3	2	2	passed
+candidate	1	1.824	11.738	2	38	2	2	2	passed
+baseline	2	1.69	11.688	9	45	3	2	2	passed
+candidate	2	1.584	10.073	2	38	2	2	2	passed
+baseline	3	1.736	11.016	9	45	3	2	2	passed
+candidate	3	1.504	9.654	2	38	2	2	2	passed
+baseline	4	1.277	8.302	9	45	3	2	2	passed
+candidate	4	1.533	9.537	2	38	2	2	2	passed
+baseline	5	1.878	10.114	9	45	3	2	2	passed
+candidate	5	1.51	9.527	2	38	2	2	2	passed
