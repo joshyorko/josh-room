@@ -1,7 +1,33 @@
 "use strict";
 
 const crypto = require("crypto");
+const childProcess = require("child_process");
+const fs = require("fs");
 const path = require("path");
+
+function startManagedServe(executable, args, options) {
+  if (process.platform !== "linux") return { child: childProcess.spawn(executable, args, options) };
+  // Hauler starts a separate session. Use the installed subreaper so owner
+  // death also closes Serve. Node's 'pipe' uses a socket, not the required FIFO.
+  const guard = path.join(options.env.JOSH_ROOM_CONTROLLER_ROOT, "josh_room", "serve_process_guard.py");
+  const fifo = path.join(options.cwd, "serve-lifetime");
+  childProcess.execFileSync("mkfifo", ["-m", "600", "--", fifo]);
+  let reader, writer;
+  try {
+    reader = fs.openSync(fifo, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK);
+    writer = fs.openSync(fifo, fs.constants.O_WRONLY | fs.constants.O_NONBLOCK);
+    fs.unlinkSync(fifo);
+    const child = childProcess.spawn("python", ["-I", guard, "3", "--", executable, ...args], {
+      ...options, stdio: ["ignore", "pipe", "pipe", reader],
+    });
+    return { child, closeLifetime: () => fs.closeSync(writer) };
+  } catch (error) {
+    if (writer !== undefined) fs.closeSync(writer);
+    throw error;
+  } finally {
+    if (reader !== undefined) fs.closeSync(reader);
+  }
+}
 
 function jatRestoredWorkspace(result, requestedDestination, sourceName, platform = process.platform) {
   if (!result || result.operation !== "restore" || result.success !== true || result.exit_status !== 0
@@ -54,4 +80,4 @@ function executionEvidence(receipt, artifact, exitCode) {
   return { artifactDigest: artifact, exitCode, verification: { artifactDigest: artifact, valid: true } };
 }
 
-module.exports = { compareRestoredFile, executionEvidence, jatRestoredWorkspace };
+module.exports = { compareRestoredFile, executionEvidence, jatRestoredWorkspace, startManagedServe };
