@@ -303,7 +303,7 @@ def verify_release(
 
         _validate_receipt_gates(receipt, platform)
         tools = _shared_tools(receipt.get("verified_shared_runtime"), platform)
-        if receipt.get("hauler_version") != "v2.2.0-dev.5" or provenance.get("hauler_version") != receipt["hauler_version"]:
+        if receipt.get("hauler_version") != "v2.2.0" or provenance.get("hauler_version") != receipt["hauler_version"]:
             raise ValueError(f"{platform} Hauler version does not match the shared runtime")
         artifact_digest = _validate_digest(receipt.get("artifact_digest"), f"{platform} artifact digest", prefixed=True)
         specification_digest = _validate_digest(receipt.get("specification_digest"), f"{platform} specification digest", prefixed=True)

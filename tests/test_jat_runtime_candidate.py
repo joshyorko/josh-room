@@ -102,17 +102,27 @@ def test_jat_release_requires_matching_rcc_and_two_verified_platform_receipts():
     assert candidate["environment_artifacts"]["win32-x64"]["archive"]["sha256"] == release["assets"][2]["digest"].removeprefix("sha256:")
 
 
-def test_jat_receipt_from_controller_incompatible_rcc_is_rejected():
+@pytest.mark.parametrize(
+    ("field", "value", "assets", "message"),
+    [
+        ("rcc_version", "v18.19.5", ["linux-amd64"], "RCC version differs"),
+        ("hauler_version", "v2.2.0-dev.5", ["windows-amd64"], "Hauler version does not match"),
+        ("hauler_version", "v2.2.0-dev.5", ["linux-amd64", "windows-amd64", "provenance"], "Hauler version does not match"),
+    ],
+)
+def test_jat_receipt_with_incompatible_runtime_is_rejected(field, value, assets, message):
     release, expected_rcc, payloads, source_archive = _fixture()
-    receipt = json.loads(payloads["jat-runtime-linux-amd64.json"])
-    receipt["rcc_version"] = "v18.19.5"
-    payload = json.dumps(receipt).encode()
-    payloads["jat-runtime-linux-amd64.json"] = payload
-    asset = next(asset for asset in release["assets"] if asset["name"] == "jat-runtime-linux-amd64.json")
-    asset["digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
-    asset["size"] = len(payload)
+    for name in assets:
+        filename = f"jat-runtime-{name}.json"
+        receipt = json.loads(payloads[filename])
+        receipt[field] = value
+        payload = json.dumps(receipt).encode()
+        payloads[filename] = payload
+        asset = next(asset for asset in release["assets"] if asset["name"] == filename)
+        asset["digest"] = "sha256:" + hashlib.sha256(payload).hexdigest()
+        asset["size"] = len(payload)
 
-    with pytest.raises(ValueError, match="RCC version differs"):
+    with pytest.raises(ValueError, match=message):
         verify_release(release, release_commit_sha=JAT_SHA, expected_rcc=expected_rcc, asset_payloads=payloads, source_archive_payload=source_archive)
 
 

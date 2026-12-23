@@ -40,7 +40,7 @@ def release_fixture():
         archive_body = f"synthetic immutable {platform} JAT archive".encode()
         receipt = {
             "format_version": 3,
-            "hauler_version": "v2.2.0-dev.5",
+            "hauler_version": "v2.2.0",
             "verified_shared_runtime": {
                 "protocol": 1, "age": "1.3.1", "restic": "0.19.1",
                 "python": "3.13.11", "boto3": "1.43.82", "zstandard": "0.25.0",
@@ -96,7 +96,7 @@ def release_fixture():
             },
         },
     }
-    provenance["hauler_version"] = "v2.2.0-dev.5"
+    provenance["hauler_version"] = "v2.2.0"
     for name, item in provenance["platforms"].items():
         receipt = receipts[item["receipt"]]
         item.update(rcc_source=receipt["rcc_source"], verified_shared_runtime=receipt["verified_shared_runtime"],
