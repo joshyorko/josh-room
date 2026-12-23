@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 
 from playwright.sync_api import expect
 from robocorp import browser
-from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, validate_product_action
+from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, child_editor_uri, validate_product_action
 from ownership import SessionFence
 
 
@@ -97,6 +97,19 @@ class Workbench:
 
     def workspace_editor(self):
         return self.page.locator('.editor-instance .monaco-editor[data-uri$="/materialized/synthetic-draft-ordinary/README.md"]:visible')
+
+    def verified_child_path(self):
+        if not self.target.provider:
+            raise ValueError("Child Save requires the synthetic provider")
+        receipt = json.loads((self.target.root / "hydration-receipt.json").read_bytes())
+        if (receipt.get("child_path") not in {"a", "projects/a"} or receipt.get("child_pin_verified") is not True
+                or receipt.get("git_identity_verified") is not True):
+            raise ValueError("Synthetic child hydration must be verified before editing")
+        child = self.target.root / "cold/parent" / receipt["child_path"]
+        file = child / "README.md"
+        if file.resolve(strict=True) != file or not file.is_file() or file.stat().st_nlink != 1:
+            raise ValueError("Unsafe synthetic child editor target")
+        return "/pilot/cold/parent/" + receipt["child_path"]
 
     def editor_line(self, editor, marker):
         line = re.compile(r"^" + r"\s+".join(map(re.escape, DRAFT_MARKERS[marker].split())) + r"$")
@@ -275,6 +288,30 @@ class Workbench:
             self.ledger.write("ui-recovery-receipt.json", payload)
             (self.target.root / "ui-recovery-receipt.json").write_bytes(payload)
             self.fixture_receipts.append({"ui_recovery_receipt": point})
+        elif kind == "open_verified_child":
+            path = self.verified_child_path()
+            self.call(self.page.goto, self.target.url.replace("/pilot/workspace", path))
+            self.page.locator(".monaco-workbench").wait_for(timeout=60000)
+        elif kind == "edit_verified_child":
+            path = self.verified_child_path()
+            self.call(self.page.locator(".explorer-folders-view").get_by_text("README.md", exact=True).click)
+            editor = self.page.locator(f'.editor-instance .monaco-editor[data-uri$="{path}/README.md"]:visible')
+            self.call(expect(editor).to_have_attribute, "data-uri", child_editor_uri(path, self.target.port))
+            self.editor_line(editor, "original")
+            self.draft_tab(":not(.dirty)").wait_for()
+            self.edit(editor, "durable")
+            self.draft_tab(".dirty").wait_for()
+            self.call(self.page.keyboard.press, "Control+s")
+            self.draft_tab(":not(.dirty)").wait_for()
+            self.editor_line(editor, "durable")
+        elif kind == "child_save_ack":
+            self.verified_child_path()
+            if not getattr(self, "workspace_save_started", None):
+                raise ValueError("A Save dispatch is required")
+            self.page.locator(".statusbar-item").filter(has=self.page.locator(".codicon-pass")).filter(
+                has_text=re.compile(r"Room|Saved|\ba\b", re.I)).first.wait_for(timeout=60000)
+            self.fixture_receipts.append({"child_save_to_notice_seconds":
+                round(time.monotonic() - self.workspace_save_started, 3)})
         elif kind == "open_cold_parent":
             if not (self.target.root / "cold-receipt.json").exists():
                 raise ValueError("Cold parent restore receipt required before navigation")

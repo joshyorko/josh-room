@@ -1,10 +1,7 @@
 from __future__ import annotations
 
-import copy
-import json
-from pathlib import Path
-
 import pytest
+from shared_runtime_fixtures import consumers as _coherent_release_fixture
 
 from scripts.verify_release_readiness import (
     CI_REQUIRED_CHECKS,
@@ -15,7 +12,6 @@ from scripts.verify_release_readiness import (
     validate_runtime_compatibility,
 )
 
-ROOT = Path(__file__).resolve().parents[1]
 SOURCE_SHA = "a" * 40
 
 
@@ -109,9 +105,9 @@ def test_ci_job_names_from_another_run_cannot_be_reused():
 
 def test_release_readiness_rejects_controller_jat_rcc_split():
     runtime, lock = _coherent_release_fixture()
-    runtime["jat"]["rcc"]["version"] = "v18.19.999"
+    runtime["jat"]["rcc"] = {"version": "v18.19.999"}
 
-    with pytest.raises(ValueError, match="controller and JAT RCC pins are not paired"):
+    with pytest.raises(ValueError, match="one shared RCC"):
         validate_runtime_compatibility(runtime, lock)
 
 
@@ -124,53 +120,7 @@ def test_release_readiness_accepts_coherent_current_runtime_receipts():
     assert report["platforms"] == ["linux-x64", "win32-x64"]
 
 
-def _coherent_release_fixture():
-    runtime = json.loads((ROOT / "vscode-extension/runtime/manifest.json").read_text())
-    lock = json.loads((ROOT / "release-lock.json").read_text())
-    runtime = copy.deepcopy(runtime)
-    lock = copy.deepcopy(lock)
-    runtime["jat"]["rcc"] = copy.deepcopy(runtime["rcc"])
-    runtime["jat"]["rcc"]["source_sha"] = lock["rcc"]["source_sha"]
-    runtime["jat"]["release_tag"] = "v0.1.12-jat-runtime"
-    lock["jat"]["rcc"] = copy.deepcopy(lock["rcc"])
-    lock["jat"]["rcc"]["source_sha"] = lock["rcc"]["source_sha"]
-    lock["jat"]["release_tag"] = runtime["jat"]["release_tag"]
-    lock["jat"]["environment_artifact"]["release_tag"] = runtime["jat"]["release_tag"]
-    source_sha = lock["rcc"]["source_sha"]
-    for index, platform in enumerate(("linux-x64", "win32-x64"), start=1):
-        artifact = runtime["jat"]["environment_artifacts"][platform]
-        lock_platform = "linux_amd64" if platform == "linux-x64" else "windows_amd64"
-        lock_artifact = lock["jat"]["environment_artifacts"][lock_platform]
-        artifact["digest"] = "sha256:" + str(index + 1) * 64
-        artifact["specification_digest"] = "sha256:" + str(index + 3) * 64
-        artifact["rcc_version"] = runtime["rcc"]["version"]
-        artifact["rcc_source_sha"] = source_sha
-        archive = artifact["archive"]
-        archive["sha256"] = str(index + 5) * 64
-        archive["url"] = archive["url"].replace("v0.1.11-jat-runtime", runtime["jat"]["release_tag"])
-        lock_artifact.update({
-            "rcc_artifact_digest": artifact["digest"],
-            "rcc_specification_digest": artifact["specification_digest"],
-            "archive_sha256": archive["sha256"],
-            "rcc_version": artifact["rcc_version"],
-            "rcc_source_sha": source_sha,
-        })
-        lock_artifact["archive_size"] = archive["size"]
-    runtime["jat"]["environment_artifact"] = runtime["jat"]["environment_artifacts"]["linux-x64"]
-    linux = runtime["jat"]["environment_artifact"]
-    lock["jat"]["environment_artifact"].update({
-        "archive_url": linux["archive"]["url"],
-        "archive_sha256": linux["archive"]["sha256"],
-        "archive_size": linux["archive"]["size"],
-        "rcc_artifact_digest": linux["digest"],
-        "rcc_specification_digest": linux["specification_digest"],
-        "rcc_version": linux["rcc_version"],
-        "rcc_source_sha": source_sha,
-    })
-    return runtime, lock
-
-
-def test_published_controller_and_jat_tags_are_bound_to_locked_source_commits():
+def test_shared_publication_is_bound_to_the_locked_producer_commit():
     runtime, lock = _coherent_release_fixture()
 
     def release(tag, artifacts):
@@ -189,35 +139,46 @@ def test_published_controller_and_jat_tags_are_bound_to_locked_source_commits():
             ],
         }
 
-    controller = release(lock["controller"]["release_tag"], runtime["controller"]["environment_artifacts"])
-    jat = release(lock["jat"]["environment_artifact"]["release_tag"], runtime["jat"]["environment_artifacts"])
-    report = validate_release_assets(
-        runtime,
-        lock,
-        controller_release=controller,
-        jat_release=jat,
-        controller_tag_sha=lock["controller"]["source_sha"],
-        jat_tag_sha=lock["jat"]["git_sha"],
-    )
-
-    assert report["controller_release"] == lock["controller"]["release_tag"]
-    assert report["jat_release"] == lock["jat"]["environment_artifact"]["release_tag"]
+    tag = lock["jat"]["release_tag"]
+    source = lock["jat"]["git_sha"]
+    jat = release(tag, runtime["jat"]["environment_artifacts"])
+    report = validate_release_assets(runtime, lock, jat_release=jat, jat_tag_sha=source)
+    assert report == {"jat_release": tag}
     with pytest.raises(ValueError, match="tag target"):
-        validate_release_assets(
-            runtime,
-            lock,
-            controller_release=controller,
-            jat_release=jat,
-            controller_tag_sha="d" * 40,
-            jat_tag_sha=lock["jat"]["git_sha"],
-        )
+        validate_release_assets(runtime, lock, jat_release=jat, jat_tag_sha="d" * 40)
+    jat["assets"][1]["digest"] = "sha256:" + "0" * 64
+    with pytest.raises(ValueError, match="archive differs"):
+        validate_release_assets(runtime, lock, jat_release=jat, jat_tag_sha=source)
 
 
-def test_controller_artifact_receipt_cannot_claim_an_unpinned_rcc_binary():
+@pytest.mark.parametrize("damage", ["rcc", "age", "reader", "writer", "archive", "source", "controller",
+                                     "extra", "legacy", "second-artifact", "platform", "imports", "stale"])
+def test_shared_receipts_cannot_be_substituted(damage):
     runtime, lock = _coherent_release_fixture()
-    runtime["controller"]["environment_artifacts"]["linux-x64"]["rcc_sha256"] = "0" * 64
-
-    with pytest.raises(ValueError, match="RCC checksum"):
+    artifact = runtime["jat"]["environment_artifacts"]["linux-x64"]
+    if damage == "rcc":
+        runtime["rcc"]["platforms"]["linux-x64"]["sha256"] = "0" * 64
+    elif damage in {"age", "reader", "imports"}:
+        artifact["verified_shared_runtime"][damage + "_sha256"] = "0" * 64
+    elif damage == "writer":
+        artifact["verified_shared_runtime"]["verified_writer"] = "restic-backup"
+    elif damage == "archive":
+        artifact["archive"]["url"] = "https://example.invalid/wrong.rcca"
+    elif damage == "source":
+        runtime["jat"]["source_archive"]["tree_sha256"] = "0" * 64
+    elif damage == "controller":
+        runtime["controller"]["source_sha256"] = "1" * 64
+    elif damage == "extra":
+        runtime["controller"]["environment_artifacts"] = {}
+    elif damage == "legacy":
+        runtime["jat"]["environment_artifact"] = artifact
+    elif damage == "second-artifact":
+        runtime["jat"]["environment_artifacts"]["other"] = artifact
+    elif damage == "platform":
+        del runtime["jat"]["environment_artifacts"]["win32-x64"]
+    elif damage == "stale":
+        artifact["rcc_version"] = "v18.20.0"
+    with pytest.raises(ValueError):
         validate_runtime_compatibility(runtime, lock)
 
 

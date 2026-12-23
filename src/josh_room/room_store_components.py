@@ -24,7 +24,7 @@ from .jat import _diagnostic
 from .progress import report_progress
 
 RCC_VERSION = "v18.19.12"
-_SUPPORTED_RCC_VERSIONS = {RCC_VERSION, "v18.20.0"}
+_SUPPORTED_RCC_VERSIONS = {RCC_VERSION, "v18.20.0", "v18.20.2"}
 MAX_SOURCE_FILE = 2 * 1024 * 1024
 MAX_SOURCE_FILES = 64
 MAX_JSON = 1024 * 1024

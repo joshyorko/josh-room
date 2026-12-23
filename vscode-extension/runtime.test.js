@@ -8,15 +8,12 @@ const zlib = require("node:zlib");
 const packageVersion = require("./package.json").version;
 
 const {
-  ensureControllerRuntime,
   ensureJatRuntime,
-  ensureManagedJatRcc,
   ensureManagedRcc,
   localFallbackReason,
   readManifest,
   resolvePlatform,
   runtimeEnvironment,
-  selectControllerArtifact,
   selectJatArtifact,
 } = require("./runtime");
 
@@ -88,7 +85,7 @@ function cancellationSource() {
   };
 }
 
-function controllerFixture() {
+function sharedFixture() {
   const archive = Buffer.from("synthetic-controller-archive");
   const artifact = "sha256:" + "f".repeat(64);
   const pin = {
@@ -97,8 +94,12 @@ function controllerFixture() {
     sha256: digest(archive), size: archive.length,
   };
   return { archive, artifact, manifest: manifestFor(Buffer.from("rcc"), {
-    controller: { environment_artifact: { digest: artifact, archive: pin } },
+    jat: { git_sha: "b".repeat(40), environment_artifact: { digest: artifact, archive: pin } },
   }) };
+}
+
+function ensureShared(context, manifest, rcc, options) {
+  return ensureJatRuntime(context, manifest, rcc, { ...options, ensureSource: async () => undefined });
 }
 
 const cancelledError = { name: "AbortError", code: "ABORT_ERR" };
@@ -110,17 +111,15 @@ test("pre-cancelled runtime preparation does not create storage or invoke seams"
   source.cancel();
   const runtime = require("./runtime");
   const target = context(path.join(root, "absent"));
-  const { manifest } = controllerFixture();
+  const { manifest } = sharedFixture();
   const rcc = { executable: process.execPath, version: "v18.19.2" };
   const options = { cancellationToken: source.token, runJson: async () => ({}), download: async () => {} };
   for (const prepare of [
     () => runtime.ensureManagedRcc(target, manifest, options),
-    () => runtime.ensureControllerRuntime(target, manifest, rcc, options),
     () => runtime.ensureJatRuntime(target, manifest, rcc, options),
     () => runtime.ensureJatSource(target, {}, options),
-    () => runtime.prepareLocalController(target, rcc, "robot.yaml", options),
     () => runtime.buildLocalJatArtifact(target, rcc, "robot.yaml", options),
-    () => runtime.verifyLocalFallback(target, rcc, "robot.yaml", {}, options),
+    () => runtime.verifyLocalJatArtifact(target, rcc, "sha256:" + "1".repeat(64), "robot.yaml", options),
   ]) await assert.rejects(prepare(), cancelledError);
   assert.equal(fs.existsSync(target.globalStorageUri.fsPath), false);
   assert.equal(source.listeners.size, 0);
@@ -130,11 +129,11 @@ test("controller download cancellation cleans staging and a retry verifies befor
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-controller-cancel-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = cancellationSource();
-  const { manifest, archive, artifact } = controllerFixture();
+  const { manifest, archive, artifact } = sharedFixture();
   const rcc = { executable: process.execPath, version: "v18.19.2" };
   let imports = 0;
-  const runJson = async () => { imports += 1; return { artifactDigest: artifact, verification: { valid: true } }; };
-  await assert.rejects(ensureControllerRuntime(context(root), manifest, rcc, {
+  const runJson = async () => { imports += 1; return { artifactDigest: artifact, verification: { valid: true }, exitCode: 0 }; };
+  await assert.rejects(ensureShared(context(root), manifest, rcc, {
     cancellationToken: source.token,
     download: async (_url, destination, options) => {
       assert.equal(options?.cancellationToken, source.token);
@@ -143,22 +142,22 @@ test("controller download cancellation cleans staging and a retry verifies befor
     },
     runJson,
   }), cancelledError);
-  const archiveRoot = path.join(root, "runtime", "controller-artifact");
+  const archiveRoot = path.join(root, "runtime", "jat-artifact");
   assert.deepEqual(fs.readdirSync(archiveRoot), []);
   assert.equal(imports, 0);
   const events = [];
   const options = {
     download: async (_url, destination) => {
-      assert.match(events.at(-1).message, /Downloading.*controller/i);
+      assert.match(events.at(-1).message, /Downloading.*JAT/i);
       fs.writeFileSync(destination, archive);
     },
     onProgress: (event) => events.push(event), runJson,
   };
-  await ensureControllerRuntime(context(root), manifest, rcc, options);
-  assert.ok(events.some((event) => /Verifying.*controller/i.test(event.message)));
+  await ensureShared(context(root), manifest, rcc, options);
+  assert.ok(events.some((event) => /Verifying.*JAT/i.test(event.message)));
   events.length = 0;
-  await ensureControllerRuntime(context(root), manifest, rcc, options);
-  assert.ok(events.some((event) => /Verifying.*cached.*controller/i.test(event.message)));
+  await ensureShared(context(root), manifest, rcc, options);
+  assert.ok(events.some((event) => /Verifying.*cached.*JAT/i.test(event.message)));
   assert.ok(events.some((event) => event.phase === "reuse"));
   assert.equal(events.some((event) => /Downloading/i.test(event.message)), false);
 });
@@ -235,7 +234,7 @@ child.on('close', () => { console.log('{"vars":[]}'); process.exit(0); });
   const source = cancellationSource();
   let pids;
   const start = Date.now();
-  await assert.rejects(require("./runtime").prepareLocalController(context(root), { executable }, path.join(root, "robot.yaml"), {
+  await assert.rejects(require("./runtime").buildLocalJatArtifact(context(root), { executable }, path.join(root, "robot.yaml"), {
     cancellationToken: source.token,
     onOutput: (stream, chunk) => {
       const match = /ready (\d+) (\d+)/.exec(chunk);
@@ -252,12 +251,15 @@ test("RCC stdout JSON remains private while stderr progress is forwarded", { ski
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-output-private-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const executable = path.join(root, "rcc");
-  fs.writeFileSync(executable, `#!${process.execPath}\nconsole.error('Preparing environment'); console.log(JSON.stringify([{key:'SYNTHETIC_PRIVATE_VALUE', value:'fixture-only'}]));\n`, { mode: 0o700 });
+  fs.writeFileSync(executable, `#!${process.execPath}\nconsole.error('Preparing environment');
+if(process.argv.includes('--receipt-file'))require('fs').writeFileSync(process.argv[process.argv.indexOf('--receipt-file')+1],
+  JSON.stringify({artifactDigest:'sha256:'+'b'.repeat(64),verification:{valid:true},exitCode:0}));
+console.log(JSON.stringify({artifactDigest:'sha256:'+'b'.repeat(64),verification:{valid:true},exitCode:0,private:'SYNTHETIC_PRIVATE_VALUE'}));\n`, { mode: 0o700 });
   const output = [];
-  const result = await require("./runtime").prepareLocalController(context(root), { executable }, path.join(root, "robot.yaml"), {
+  const result = await require("./runtime").buildLocalJatArtifact(context(root), { executable }, path.join(root, "robot.yaml"), {
     onOutput: (stream, chunk) => output.push({ stream, chunk }),
   });
-  assert.equal(result[0].value, "fixture-only");
+  assert.equal(result.artifact, "sha256:" + "b".repeat(64));
   assert.ok(output.some(({ chunk }) => chunk.includes("Preparing environment")));
   assert.equal(output.some(({ stream }) => stream === "stdout"), false);
 });
@@ -269,7 +271,7 @@ test("warm fallback cancellation propagates instead of authorizing a rebuild", a
   const runtime = require("./runtime");
   const expected = { schema_version: 1, mode: "local-build-fallback" };
   await runtime.writeLocalFallbackRecord(context(root), expected);
-  await assert.rejects(runtime.verifyLocalFallback(context(root), { executable: process.execPath }, "robot.yaml", expected, {
+  await assert.rejects(runtime.verifyLocalJatArtifact(context(root), { executable: process.execPath }, "sha256:" + "1".repeat(64), "robot.yaml", {
     cancellationToken: source.token,
     runJson: async (_executable, _args, options) => {
       assert.equal(options?.cancellationToken, source.token);
@@ -283,12 +285,12 @@ test("cancelling a cached artifact probe cannot fall through to archive import",
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-probe-cancel-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const source = cancellationSource();
-  const { manifest, archive } = controllerFixture();
-  const archiveRoot = path.join(root, "runtime", "controller-artifact");
+  const { manifest, archive } = sharedFixture();
+  const archiveRoot = path.join(root, "runtime", "jat-artifact");
   fs.mkdirSync(archiveRoot, { recursive: true });
   fs.writeFileSync(path.join(archiveRoot, `${digest(archive)}-controller.rcca`), archive);
   const calls = [];
-  await assert.rejects(ensureControllerRuntime(context(root), manifest, { executable: process.execPath, version: "v18.19.2" }, {
+  await assert.rejects(ensureShared(context(root), manifest, { executable: process.execPath, version: "v18.19.2" }, {
     cancellationToken: source.token,
     runJson: async (_executable, args) => {
       calls.push(args);
@@ -303,16 +305,16 @@ test("cancelling a cached artifact probe cannot fall through to archive import",
 test("controller does not claim cached materialization reuse when RCC must import it", async (t) => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-reuse-progress-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { manifest, archive, artifact } = controllerFixture();
-  const archiveRoot = path.join(root, "runtime", "controller-artifact");
+  const { manifest, archive, artifact } = sharedFixture();
+  const archiveRoot = path.join(root, "runtime", "jat-artifact");
   fs.mkdirSync(archiveRoot, { recursive: true });
   fs.writeFileSync(path.join(archiveRoot, `${digest(archive)}-controller.rcca`), archive);
   const events = [];
-  await ensureControllerRuntime(context(root), manifest, { executable: process.execPath, version: "v18.19.2" }, {
+  await ensureShared(context(root), manifest, { executable: process.execPath, version: "v18.19.2" }, {
     onProgress: (event) => events.push(event),
     runJson: async (_executable, args) => {
-      if (args.includes("--artifact")) throw new Error("artifact is not local and no provider was supplied");
-      return { artifactDigest: artifact, verification: { valid: true } };
+      if (args[1] === "acquire" && args.includes("--artifact")) throw new Error("artifact is not local and no provider was supplied");
+      return { artifactDigest: artifact, verification: { valid: true }, exitCode: 0 };
     },
   });
   assert.equal(events.some((event) => event.phase === "reuse"), false);
@@ -338,7 +340,7 @@ test("local JAT publish cancellation releases its lock and skips verification on
   assert.equal(calls.length, 1);
   assert.equal(fs.existsSync(path.join(root, "runtime", "local-jat-build.lock")), false);
   const result = await runtime.buildLocalJatArtifact(context(root), { executable: process.execPath }, "robot.yaml", {
-    runJson: async () => ({ artifactDigest: artifact, exitCode: 0 }),
+    runJson: async () => ({ artifactDigest: artifact, exitCode: 0, verification: { valid: true } }),
   });
   assert.equal(result.artifact, artifact);
 });
@@ -373,7 +375,7 @@ test("stale JAT locks are reclaimed and old owners cannot remove replacements", 
       fs.mkdirSync(lock, { recursive: true });
       replacement = { pid: process.pid, token: "replacement" };
       fs.writeFileSync(ownerFile, JSON.stringify(replacement));
-      return { artifactDigest: artifact, exitCode: 0 };
+      return { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
   assert.equal(result.artifact, artifact);
@@ -427,7 +429,7 @@ test("invalid RCC stdout never appears in surfaced JSON errors", { skip: process
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const executable = path.join(root, "rcc");
   fs.writeFileSync(executable, `#!${process.execPath}\nconsole.log('SYNTHETIC_PRIVATE_VALUE invalid JSON');\n`, { mode: 0o700 });
-  await assert.rejects(require("./runtime").prepareLocalController(context(root), { executable }, path.join(root, "robot.yaml")), (error) => {
+  await assert.rejects(require("./runtime").buildLocalJatArtifact(context(root), { executable }, path.join(root, "robot.yaml")), (error) => {
     assert.match(error.message, /invalid JSON/);
     assert.equal(error.message.includes("SYNTHETI"), false);
     return true;
@@ -483,24 +485,24 @@ test("resolvePlatform accepts only the first supported Linux mapping", () => {
   assert.throws(() => resolvePlatform("darwin", "x64"), /does not support macOS yet/);
 });
 
-test("controller artifacts are selected by runtime platform", () => {
+test("shared artifacts are selected by runtime platform", () => {
   const linux = { digest: "sha256:" + "a".repeat(64) };
   const windows = { digest: "sha256:" + "b".repeat(64) };
   const controller = {
     environment_artifact: linux,
     environment_artifacts: { "linux-x64": linux, "win32-x64": windows },
   };
-  assert.equal(selectControllerArtifact(controller, "linux-x64"), linux);
-  assert.equal(selectControllerArtifact(controller, "win32-x64"), windows);
+  assert.equal(selectJatArtifact(controller, "linux-x64"), linux);
+  assert.equal(selectJatArtifact(controller, "win32-x64"), windows);
   assert.throws(
-    () => selectControllerArtifact({ environment_artifact: linux }, "win32-x64"),
-    /controller environment artifact pin for win32-x64/,
+    () => selectJatArtifact({ environment_artifact: linux }, "win32-x64"),
+    /JAT environment artifact pin for win32-x64/,
   );
 });
 
-test("local fallback eligibility is limited to compatibility and unpublished controller artifacts", () => {
+test("only host incompatibility permits local fallback", () => {
   assert.equal(localFallbackReason({ fallbackReason: "environment-compatibility" }), "environment-compatibility");
-  assert.equal(localFallbackReason({ fallbackReason: "controller-artifact-unpublished" }), "controller-artifact-unpublished");
+  assert.equal(localFallbackReason({ fallbackReason: "controller-artifact-unpublished" }), undefined);
   assert.equal(localFallbackReason({ fallbackReason: "checksum-mismatch" }), undefined);
   assert.equal(localFallbackReason(new Error("credentials unavailable")), undefined);
 });
@@ -549,29 +551,16 @@ test("locked fallback marker writes preserve matching JAT artifact identities", 
   assert.equal(saved.local_jat_artifact_digest, "sha256:" + "e".repeat(64));
 });
 
-test("local fallback controller preparation runs managed RCC before readiness resolves", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-prewarm-test-"));
-  const calls = [];
-  const phases = [];
+test("local builds reject successful exits without a verified execution receipt", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "local-unverified-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  let persisted = false;
   const runtime = require("./runtime");
-  await assert.rejects(
-    runtime.prepareLocalController(
-      context(root),
-      { executable: "/private/managed/rcc", version: "v18.19.2" },
-      "/private/controller/robot.yaml",
-      {
-        runJson: async (_executable, args) => {
-          calls.push(args);
-          throw new Error("local controller preparation failed");
-        },
-        onProgress: (event) => phases.push(event.message),
-      },
-    ),
-    /local controller preparation failed/,
-  );
-  assert.deepEqual(calls, [["ht", "vars", "-r", "/private/controller/robot.yaml", "--json"]]);
-  assert.deepEqual(phases, ["Building controller environment locally"]);
-  assert.equal(fs.existsSync(runtime.localFallbackRecordPath(context(root))), false);
+  await assert.rejects(runtime.buildLocalJatArtifact(context(root), { executable: "rcc" }, "robot.yaml", {
+    runJson: async () => ({ artifactDigest: "sha256:" + "c".repeat(64), exitCode: 0, verification: { valid: false } }),
+    onArtifact: () => { persisted = true; },
+  }), /verification/);
+  assert.equal(persisted, false);
 });
 
 test("RCC JSON framing accepts ht vars arrays with streamed output around them", () => {
@@ -584,20 +573,21 @@ test("RCC JSON framing accepts ht vars arrays with streamed output around them",
   );
 });
 
-test("warm local fallback proof uses no-build ht vars and the exact private RCC home", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-warm-test-"));
+test("warm local fallback proof uses no-build exec and the private RCC home", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "warm-verified-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const runtime = require("./runtime");
-  const expected = { schema_version: 1, mode: "local-build-fallback", extension_version: "0.1.10", platform: "linux-x64" };
-  await runtime.writeLocalFallbackRecord(context(root), expected);
-  const calls = [];
-  assert.equal(await runtime.verifyLocalFallback(context(root), { executable: "/private/managed/rcc", version: "v18.19.2" }, "/private/controller/robot.yaml", expected, {
-    runJson: async (_executable, args, options) => {
-      calls.push({ args, options });
-      return { vars: [] };
+  const artifact = "sha256:" + "e".repeat(64);
+  let command;
+  const valid = await runtime.verifyLocalJatArtifact(context(root), { executable: "/private/rcc" }, artifact, "robot.yaml", {
+    runJson: async (file, args, options) => {
+      command = { file, args, options };
+      return { artifactDigest: artifact, verification: { valid: true }, exitCode: 0 };
     },
-  }), true);
-  assert.deepEqual(calls[0].args, ["--no-build", "ht", "vars", "--robot", "/private/controller/robot.yaml", "--json"]);
-  assert.equal(calls[0].options.env.ROBOCORP_HOME, path.join(root, "robocorp"));
+  });
+  assert.equal(valid, true);
+  assert.deepEqual(command.args.slice(0,5), ["--no-build", "env", "exec", "--artifact", artifact]);
+  assert.equal(command.options.env.ROBOCORP_HOME, path.join(root, "robocorp"));
 });
 
 test("local JAT fallback publishes through private RCC and verifies Hauler in the artifact", async (t) => {
@@ -615,7 +605,7 @@ test("local JAT fallback publishes through private RCC and verifies Hauler in th
         if (args[1] === "publish") {
           return { artifactDigest: artifact, specificationDigest: "sha256:" + "e".repeat(64), legacyBlueprintKey: "blueprint" };
         }
-        return { artifactDigest: artifact, exitCode: 0 };
+        return { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
       },
     },
   );
@@ -628,7 +618,7 @@ test("local JAT fallback publishes through private RCC and verifies Hauler in th
   assert.equal(calls[1].args.includes(artifact), true);
   assert.equal(calls[1].args.includes("--provider"), true);
   assert.equal(calls[1].args.includes("local"), true);
-  assert.equal(calls[1].args.includes("hauler"), true);
+  assert.deepEqual(calls[1].args.slice(-3), ["python", "-c", HAULER_VERSION_CHECK]);
   assert.equal(calls[0].options.env.RCC_HOLOTREE_MODE, "private");
   assert.equal(calls[0].options.env.ROBOCORP_HOME, path.join(root, "robocorp"));
 });
@@ -671,29 +661,15 @@ test("ensureManagedRcc verifies the downloaded binary before atomic promotion", 
   assert.equal(fs.readdirSync(path.dirname(result.executable)).some((name) => name.includes("tmp")), false);
 });
 
-test("ensureManagedJatRcc resolves the legacy JAT pin independently", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-jat-rcc-test-"));
-  const binary = Buffer.from("legacy-jat-rcc");
-  const manifest = manifestFor(Buffer.from("controller-rcc"), {
-    jat: { rcc: {
-      version: "v18.19.5",
-      platforms: { "linux-x64": {
-        asset: "rcc-linux64",
-        url: "https://github.com/joshyorko/rcc/releases/download/v18.19.5/rcc-linux64",
-        sha256: digest(binary),
-      } },
-    } },
+test("a release with two RCC selections or a second archive cannot be installed", () => {
+  const pin = manifestFor(Buffer.from("rcc"), {
+    controller: { source_sha256: "1".repeat(64) },
+    jat: { rcc: { version: "v18.19.5" }, source_archive: { tree_sha256: "2".repeat(64) }, release_tag: "v0.1.25-jat-runtime" },
   });
-  const result = await ensureManagedJatRcc(context(root), manifest, {
-    platform: "linux-x64",
-    download: async (url, destination) => {
-      assert.match(url, /v18\.19\.5/);
-      fs.writeFileSync(destination, binary);
-    },
-    verifyVersion: async (_executable, version) => assert.equal(version, "v18.19.5"),
-  });
-  assert.equal(result.version, "v18.19.5");
-  assert.match(result.executable, /rcc\/v18\.19\.5\/linux-x64\/rcc$/);
+  assert.throws(() => readManifest(pin), /one verified/);
+  delete pin.jat.rcc;
+  pin.controller.environment_artifacts = {};
+  assert.throws(() => readManifest(pin), /one verified/);
 });
 
 test("ensureManagedRcc reports ordered acquisition, verification, and cached reuse phases", async () => {
@@ -889,9 +865,9 @@ test("ensureJatRuntime validates and acquires the selected Windows artifact", as
         calls.push({ executable, args, options });
         if (args[1] === "acquire") return { artifactDigest: windowsArtifact, verification: { valid: true } };
         if (args.at(-2) === "hauler" && args.at(-1) === "version") {
-          return { artifactDigest: windowsArtifact, exitCode: 0 };
+          return { artifactDigest: windowsArtifact, exitCode: 0, verification: { valid: true } };
         }
-        return { artifactDigest: windowsArtifact, exitCode: 0 };
+        return { artifactDigest: windowsArtifact, exitCode: 0, verification: { valid: true } };
       },
     },
   );
@@ -941,11 +917,11 @@ test("ensureJatRuntime acquires the pinned archive and proves Hauler through the
       ensureSource: async () => path.join(root, "jat-source"),
       runJson: async (executable, args, options) => {
         calls.push({ executable, args, options });
-        if (args[1] === "acquire") return { artifactDigest: artifact, verification: { valid: true } };
+        if (args[1] === "acquire") return { artifactDigest: artifact, verification: { valid: true }, exitCode: 0 };
         if (args.at(-2) === "hauler" && args.at(-1) === "version") {
           return { artifactDigest: artifact, exitCode: 127 };
         }
-        return { artifactDigest: artifact, exitCode: 0 };
+        return { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
       },
     },
   );
@@ -993,7 +969,7 @@ test("cached JAT archive reuses local artifact digest without reimporting 6596 a
       calls.push(args);
       return args[1] === "acquire"
         ? { artifactDigest: artifact, verification: { valid: true }, cacheHit: "local-materialization" }
-        : { artifactDigest: artifact, exitCode: 0 };
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
   assert.equal(calls[0].includes("--artifact"), true);
@@ -1027,7 +1003,7 @@ test("forced JAT recovery imports the pinned archive instead of reusing cached m
       calls.push(args);
       return args[1] === "acquire"
         ? { artifactDigest: artifact, verification: { valid: true } }
-        : { artifactDigest: artifact, exitCode: 0 };
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
   assert.equal(calls[0].includes("--archive"), true);
@@ -1060,7 +1036,7 @@ test("invalid cached JAT verification imports the pinned archive", async () => {
       if (calls.length === 1) return { artifactDigest: artifact, verification: { valid: false } };
       return args[1] === "acquire"
         ? { artifactDigest: artifact, verification: { valid: true } }
-        : { artifactDigest: artifact, exitCode: 0 };
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
   assert.equal(calls[0].includes("--artifact"), true);
@@ -1093,7 +1069,7 @@ test("cached JAT archive imports only when the local RCC artifact is genuinely a
       if (calls.length === 1) throw new Error("artifact is not local and no provider was supplied");
       return args[1] === "acquire"
         ? { artifactDigest: artifact, verification: { valid: true } }
-        : { artifactDigest: artifact, exitCode: 0 };
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
   assert.equal(calls[0].includes("--artifact"), true);
@@ -1133,76 +1109,21 @@ test("ensureJatRuntime surfaces RCC artifact incompatibility without fallback bu
   assert.match(calls[0][0], /^env$/);
 });
 
-test("ensureControllerRuntime acquires a separate controller artifact and rejects missing metadata", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-controller-artifact-test-"));
-  const rccBinary = Buffer.from("managed-rcc-binary");
-  const archive = Buffer.from("controller-rcca");
-  const digestValue = "sha256:" + "f".repeat(64);
-  const manifest = manifestFor(rccBinary, {
-    controller: {
-      environment_artifact: {
-        digest: digestValue,
-        archive: {
-          asset: "josh-room-controller.rcca",
-          url: "https://github.com/joshyorko/josh-room/releases/download/v0.1.6/josh-room-controller.rcca",
-          sha256: digest(archive),
-          size: archive.length,
-        },
-      },
-    },
-  });
-  const calls = [];
-  const result = await require("./runtime").ensureControllerRuntime(
-    context(root), manifest, { executable: `${root}/runtime/rcc`, version: "v18.19.2" }, {
-      platform: "linux-x64",
-      download: async (_url, destination) => fs.writeFileSync(destination, archive),
-      runJson: async (_executable, args) => {
-        calls.push(args);
-        return { artifactDigest: digestValue, verification: { valid: true } };
-      },
-    },
-  );
-  assert.equal(result.artifact, digestValue);
-  assert.equal(calls[0][0], "env");
-  assert.equal(calls[0][1], "acquire");
-  assert.equal(calls[0].includes("--archive"), true);
-  await assert.rejects(
-    require("./runtime").ensureControllerRuntime(
-      context(fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-controller-no-pin-"))),
-      manifestFor(rccBinary),
-      { executable: `${root}/runtime/rcc`, version: "v18.19.2" },
-      { platform: "linux-x64", runJson: async () => ({}) },
-    ),
-    /separate Josh Room controller environment artifact pin/,
-  );
-});
-
-test("cached controller archive reuses local artifact digest without archive import", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-cached-controller-runtime-"));
-  const archive = Buffer.from("cached-controller-rcca");
-  const artifact = "sha256:" + "d".repeat(64);
-  const asset = "josh-room-controller-linux-amd64.rcca";
-  const artifactRoot = path.join(root, "runtime", "controller-artifact");
-  fs.mkdirSync(artifactRoot, { recursive: true });
-  fs.writeFileSync(path.join(artifactRoot, `${digest(archive)}-${asset}`), archive);
-  const manifest = manifestFor(Buffer.from("rcc"), {
-    controller: {
-      environment_artifact: {
-        digest: artifact,
-        archive: { asset, url: "https://github.com/joshyorko/josh-room/releases/download/test/" + asset, sha256: digest(archive), size: archive.length },
-      },
-    },
-  });
-  const calls = [];
-  await ensureControllerRuntime(context(root), manifest, { executable: "/managed/rcc", version: "v18.19.5" }, {
-    runJson: async (_executable, args) => {
-      calls.push(args);
-      return { artifactDigest: artifact, verification: { valid: true }, cacheHit: "local-materialization" };
-    },
-  });
-  assert.equal(calls[0].includes("--artifact"), true);
-  assert.equal(calls[0].includes("--archive"), false);
-  assert.equal(calls[0].includes(artifact), true);
+test("shared runtime rejects a missing pin and invalid exec proof after a real archive check", async t => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "room-shared-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { manifest, archive, artifact } = sharedFixture();
+  const rcc = { executable: "/managed/rcc", version: manifest.rcc.version };
+  for (const invalid of [{}, { verification: { valid: false } }, { verification: { valid: true }, artifactDigest: "sha256:" + "0".repeat(64) }]) {
+    await assert.rejects(ensureShared(context(root), manifest, rcc, {
+      download: async (_url, target) => fs.writeFileSync(target, archive),
+      runJson: async (_command, args) => args[1] === "acquire"
+        ? { artifactDigest: artifact, verification: { valid: true } }
+        : { artifactDigest: artifact, exitCode: 0, ...invalid },
+    }), /verification/);
+  }
+  delete manifest.jat.environment_artifact;
+  await assert.rejects(ensureShared(context(root), manifest, rcc, {}), /missing a JAT/);
 });
 
 test("ensureJatSource rejects a non-official JAT source URL before download", async () => {
@@ -1289,9 +1210,10 @@ test("ensureJatSource extracts a verified GitHub source archive without host tar
   assert.equal(fs.readFileSync(path.join(sourceRoot, ".josh-room-source"), "utf8").trim(), sha);
 });
 
-for (const kind of ["controller", "jat"]) {
+{
+  const kind = "jat";
   const asset = `${kind}-runtime.rcca`;
-  const ensure = kind === "controller" ? ensureControllerRuntime : ensureJatRuntime;
+  const ensure = ensureJatRuntime;
   function fixture(archive) {
     const artifact = `sha256:${digest(Buffer.concat([Buffer.from("artifact:"), archive]))}`;
     const component = {
@@ -1314,7 +1236,7 @@ for (const kind of ["controller", "jat"]) {
       download: async (_url, destination) => { downloads.push(destination); fs.writeFileSync(destination, archive); },
       runJson: async (_executable, args) => args[1] === "acquire"
         ? { artifactDigest: artifact, verification: { valid: true } }
-        : { artifactDigest: artifact, exitCode: 0 },
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } },
     };
   }
 
@@ -1392,20 +1314,20 @@ test("Linux RCC launches append real system library tools without changing calle
   t.after(() => { if (previous === undefined) delete process.env.PATH; else process.env.PATH = previous; });
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-system-tools-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const { archive, manifest, artifact } = controllerFixture();
+  const { archive, manifest, artifact } = sharedFixture();
   const rcc = { executable: "/managed/rcc", version: "v18.19.7" };
   const expected = "/synthetic/tools:/usr/bin:/bin:/usr/sbin:/sbin";
   const launches = [];
-  await ensureControllerRuntime(context(root), manifest, rcc, {
+  await ensureShared(context(root), manifest, rcc, {
     platform: "linux-x64",
     download: async (_url, destination) => fs.writeFileSync(destination, archive),
     runJson: async (_executable, _args, opts) => {
       launches.push(opts.env.PATH);
-      return { artifactDigest: artifact, verification: { valid: true } };
+      return { artifactDigest: artifact, verification: { valid: true }, exitCode: 0 };
     },
   });
   const jatManifest = manifestFor(Buffer.from("rcc"), {
-    jat: { git_sha: "b".repeat(40), environment_artifact: manifest.controller.environment_artifact },
+    jat: { git_sha: "b".repeat(40), environment_artifact: manifest.jat.environment_artifact },
   });
   await ensureJatRuntime(context(root), jatManifest, rcc, {
     platform: "linux-x64",
@@ -1414,10 +1336,10 @@ test("Linux RCC launches append real system library tools without changing calle
     runJson: async (_executable, args, opts) => {
       launches.push(opts.env.PATH);
       return args[1] === "acquire" ? { artifactDigest: artifact, verification: { valid: true } }
-        : { artifactDigest: artifact, exitCode: 0 };
+        : { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
     },
   });
-  assert.deepEqual(launches, [expected, expected, expected]);
+  assert.deepEqual(launches, [expected, expected, expected, expected]);
   assert.equal(runtimeEnvironment(context(root), { rccExecutable: rcc.executable }).PATH, `/managed:${expected}`);
   assert.equal(process.env.PATH, "/synthetic/tools:/usr/bin:/bin:/usr/sbin");
 });

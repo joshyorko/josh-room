@@ -9,6 +9,7 @@ import json
 import os
 import re
 import stat
+import sys
 import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
@@ -511,13 +512,41 @@ def _runtime_platform() -> str:
     )
 
 
+def _shared_restic_executable(platform: str) -> Path:
+    prefix = Path(sys.prefix).resolve()
+    executable = prefix / ("Scripts/restic.exe" if platform == "win32-x64" else "bin/restic")
+    receipt = prefix / "jat-restic.json"
+    try:
+        if (executable.is_symlink() or not executable.resolve().is_relative_to(prefix)
+                or receipt.is_symlink() or receipt.stat().st_size > 4096
+                or not executable.is_file() or not os.access(executable, os.X_OK)):
+            raise ValueError
+        metadata = json.loads(receipt.read_bytes())
+        if metadata["version"] != "0.19.1" or metadata["binary_sha256"] != os.environ["JOSH_ROOM_RESTIC_SHA256"]:
+            raise ValueError
+        with executable.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != metadata["binary_sha256"]:
+                raise ValueError
+    except (OSError, KeyError, TypeError, ValueError):
+        raise RoomStoreBridgeError(
+            "Shared Restic does not match the verified JAT release", code="restic-runtime-invalid",
+        ) from None
+    return executable
+
+
 def _verified_restic_executable(*, runtime_root: Path, install: bool) -> Path:
     """Return only a version/checksum-verified binary beneath its private runtime root."""
-    manifest, installer_path = _managed_runtime_assets()
     platform = _runtime_platform()
     hinted = os.environ.get("JOSH_ROOM_RESTIC_EXE")
     runtime_root = Path(runtime_root).expanduser()
     runtime_value = os.environ.get("JOSH_ROOM_RESTIC_RUNTIME")
+    if os.environ.get("JOSH_ROOM_RESTIC_SHA256") and os.environ.get("JOSH_ROOM_CONTROLLER_ARTIFACT"):
+        if hinted or runtime_value:
+            raise RoomStoreBridgeError(
+                "Shared Restic cannot be overridden", code="restic-runtime-invalid",
+            )
+        return _shared_restic_executable(platform)
+    manifest, installer_path = _managed_runtime_assets()
     if (
         runtime_value
         and Path(runtime_value).expanduser().resolve() != runtime_root.resolve()

@@ -116,11 +116,12 @@ def test_release_verification_rejects_metadata_checksum_mismatch(monkeypatch):
 
 
 def test_candidate_manifest_is_written_separately_from_consumer_pins(tmp_path: Path):
-    source = tmp_path / "vscode-extension/runtime/controller-artifact-manifest.json"
+    source = tmp_path / "vscode-extension/runtime/manifest.json"
     source.parent.mkdir(parents=True)
-    source.write_text(json.dumps({"schema_version": 1, "rcc": {"version": "v18.19.5"}, "controller": {"robot": "controller/robot.yaml"}}))
+    source.write_text(json.dumps({"schema_version": 1, "rcc": {"version": "v18.19.5"}, "controller": {"source_sha256": "3" * 64}}))
     candidate = {
         "version": "v18.19.6",
+        "source_sha": "b" * 40,
         "platforms": {
             "linux-x64": {"asset": "rcc-linux64", "url": "https://example.test/linux", "sha256": "1" * 64, "size": 11},
             "win32-x64": {"asset": "rcc-windows64.exe", "url": "https://example.test/windows", "sha256": "2" * 64, "size": 12},

@@ -127,7 +127,7 @@ def test_completed_preparation_never_runs_rcc_after_source_changes(
 
 
 @pytest.mark.parametrize("publish_platform", ["linux-x64", None])
-@pytest.mark.parametrize("runtime_version", ["v18.19.12", "v18.20.0"])
+@pytest.mark.parametrize("runtime_version", ["v18.19.12", "v18.20.0", "v18.20.2"])
 def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, monkeypatch, publish_platform, runtime_version):
     root = _workspace(tmp_path)
     previous_digest = components.source_input_sha256(root, "v18.19.12")
@@ -161,7 +161,7 @@ def test_changed_inputs_publish_export_and_backup_only_fixed_stage(tmp_path, mon
     monkeypatch.setattr(components, "report_progress", lambda stage, message: progress.append(stage), raising=False)
     result = components.capture_rcc_component(
         workspace=root,
-        prior_component=_prior(previous_digest if runtime_version == "v18.20.0" else "f" * 64),
+        prior_component=_prior(previous_digest if runtime_version != "v18.19.12" else "f" * 64),
         repository_id=REPOSITORY_ID,
         repository_format=2,
         restic=restic,

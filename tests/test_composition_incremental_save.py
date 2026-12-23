@@ -28,7 +28,12 @@ from josh_room.composition_lifecycle import (
 from josh_room.composition_updates import save_catalog_workspace, save_child
 from josh_room.config import DimensionConfig
 from josh_room.crypto import derive_recipient, generate_identity
-from josh_room.restic_store import BackupSummary, ResticStore, SnapshotInfo
+from josh_room.restic_store import (
+    BackupSummary,
+    ResticStore,
+    ResticStoreError,
+    SnapshotInfo,
+)
 from josh_room.workspace_state import context_status, local_status
 
 pytest_plugins = ("test_composition_live_tools",)
@@ -44,10 +49,10 @@ class CounterProbe:
         orig_backup = ResticStore.backup
         orig_copy = composition_lifecycle._copy_paths
 
-        def wrapped_spawn(store_self, args, *, cwd=None):
+        def wrapped_spawn(store_self, args, *, cwd=None, **kwargs):
             cmd = args[2] if args and args[0] == "-o" and len(args) >= 3 else (args[0] if args else "unknown")
             self.restic_cmds[cmd] += 1
-            return orig_spawn(store_self, args, cwd=cwd)
+            return orig_spawn(store_self, args, cwd=cwd, **kwargs)
 
         def wrapped_restore(store_self, snapshot_id, destination):
             self.restore_calls += 1
@@ -1121,10 +1126,69 @@ def test_wide_child_save_bounds_restic_reads(multi_child_runtime, monkeypatch):
     result = save_child(*args, approval=plan["approval_sha256"])
     assert result["status"] == "saved" and not result["parent_refreshed"]
     assert probe.restic_cmds["cat"] <= 32
-    assert probe.restic_cmds["ls"] == 1
+    assert sum(probe.restic_cmds[cmd] for cmd in ("ls", "room-inspect", "room-append")) == 1
+    assert probe.restic_cmds["backup"] + probe.restic_cmds["room-append"] == 1
     assert probe.restore_calls == 1
     assert context_status(r.root)["snapshot_id"] == r.baseline
     assert not (r.root / "d").exists()
+
+
+@pytest.mark.integration
+def test_child_writer_exit_failure_blocks_descriptor_and_resumes_exact_snapshot(multi_child_runtime, monkeypatch):
+    r = multi_child_runtime
+    child = r.root / "a"
+    (child / "file.txt").write_text("edited in the approved source\n")
+    pin = r.children["a"]
+    operation = "child-writer-exit"
+    args = (child, r.dimension, NAMESPACE, pin["room_id"], pin["snapshot_id"], operation,
+            r.authority, r.factory, r.private)
+    approval = save_child(*args)["approval_sha256"]
+    finish = ResticStore.finish_child_capture
+
+    def fail_exit(store):
+        session = store._save_session
+        if session is not None and session.capture is not None:
+            # Lose the real writer after verification, before its final exit.
+            assert session.snapshot_id
+            session.process.kill()
+            with pytest.raises(ResticStoreError) as failure:
+                finish(store)
+            assert failure.value.exit_code < 0
+            assert failure.value.orphan_snapshot_id == session.snapshot_id
+        else:
+            finish(store)
+        raise RuntimeError("synthetic writer exit failure")
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ResticStore, "finish_child_capture", fail_exit)
+        mp.setattr(r.authority, "put_descriptor", lambda *_: pytest.fail("premature descriptor"))
+        with pytest.raises(RuntimeError, match="synthetic writer exit failure"):
+            save_child(*args, approval=approval)
+    envelope, _ = r.authority.read()
+    assert envelope["state"]["child_updates"][operation]["phase"] != "committed"
+    assert context_status(child)["snapshot_id"] == pin["snapshot_id"]
+    probe = CounterProbe(monkeypatch)
+    restore = ResticStore.restore
+
+    def damage_recovery(store, snapshot_id, destination):
+        restore(store, snapshot_id, destination)
+        recovered = destination / "file.txt"
+        if recovered.is_file() and recovered.read_bytes() == (child / "file.txt").read_bytes():
+            recovered.write_bytes(b"x" * recovered.stat().st_size)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ResticStore, "restore", damage_recovery)
+        mp.setattr(r.authority, "put_descriptor", lambda *_: pytest.fail("unverified recovery"))
+        with pytest.raises(ValueError, match="interrupted capture differs"):
+            save_child(*args, approval=approval)
+    assert probe.backup_calls == 0 and probe.restore_calls >= 1
+    assert context_status(child)["snapshot_id"] == pin["snapshot_id"]
+    probe.reset()
+    result = save_child(*args, approval=approval)
+    assert probe.backup_calls == 0 and probe.restore_calls >= 1
+    assert result["status"] == "saved" and result["marker_verified"]
+    assert context_status(child)["snapshot_id"] == result["snapshot_id"]
+    assert context_status(r.root)["snapshot_id"] == r.baseline
 
 
 @pytest.mark.integration

@@ -968,7 +968,10 @@ def _worker_acquire_rcc(request: Mapping[str, Any]) -> dict[str, str]:
                 "acquired": False,
             }
         )
-        legacy_producer = expected.rcc_version == "v18.19.12" and EXPECTED_RCC_VERSION == "v18.20.0"
+        legacy_producer = expected.rcc_version in {
+            "v18.20.0": {"v18.19.12"},
+            "v18.20.2": {"v18.19.12", "v18.20.0"},
+        }.get(EXPECTED_RCC_VERSION, ())
         if expected.rcc_version != EXPECTED_RCC_VERSION and not legacy_producer:
             raise ManagedHaulerError("RCC component version is unsupported")
         executable = os.environ.get("JOSH_ROOM_RCC_EXE")

@@ -86,6 +86,7 @@ function createSpawnHarness(respond) {
     const artifactIndex = args.indexOf("--artifact");
     if (!response?.skipReceipt && receiptIndex >= 0 && artifactIndex >= 0 && !fs.existsSync(args[receiptIndex + 1])) {
       fs.writeFileSync(args[receiptIndex + 1], JSON.stringify({
+        verification: { valid: true },
         artifactDigest: args[artifactIndex + 1],
         exitCode: 0,
       }));
@@ -98,14 +99,14 @@ function createSpawnHarness(respond) {
   return { calls, spawn };
 }
 
-async function createLocalFallbackFixture(t) {
+async function createLocalFallbackFixture(t, { fail = false } = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-fallback-regression-"));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
   const controllerRoot = path.join(root, "controller");
   const jatRoot = path.join(root, "runtime", "jat", "a".repeat(40));
   fs.mkdirSync(controllerRoot, { recursive: true });
   fs.mkdirSync(jatRoot, { recursive: true });
-  fs.writeFileSync(path.join(controllerRoot, "robot.yaml"), "tasks: {}\n");
+  fs.writeFileSync(path.join(controllerRoot, "controller.py"), "# synthetic\n");
   fs.writeFileSync(path.join(jatRoot, "robot.yaml"), "tasks: {}\n");
   fs.writeFileSync(path.join(jatRoot, ".josh-room-source"), `${"a".repeat(40)}\n`);
   const artifact = "sha256:" + "c".repeat(64);
@@ -113,6 +114,7 @@ async function createLocalFallbackFixture(t) {
     if (args[0] === "env" && args[1] === "publish") {
       return {
         stdout: JSON.stringify({
+          verification: { valid: true },
           artifactDigest: artifact,
           specificationDigest: "sha256:" + "d".repeat(64),
           legacyBlueprintKey: "local",
@@ -120,20 +122,11 @@ async function createLocalFallbackFixture(t) {
       };
     }
     if (args[0] === "--no-build" && args[1] === "env") {
-      const receiptIndex = args.indexOf("--receipt-file");
-      if (receiptIndex >= 0) {
-        fs.writeFileSync(args[receiptIndex + 1], JSON.stringify({ artifactDigest: artifact, exitCode: 0 }));
+      if (fail) return { stderr: "unavailable", code: 1, skipReceipt: true };
+      if (args.includes("josh_room")) {
+        return { stdout: JSON.stringify({ ok: true, operation: args[args.indexOf("josh_room") + 1] }) };
       }
-      return { stdout: JSON.stringify({ artifactDigest: artifact, exitCode: 0 }) };
-    }
-    if ((args[0] === "--no-build" && args[1] === "ht") || args[0] === "ht") {
-      return { stdout: JSON.stringify([]) };
-    }
-    if (args[0] === "run") {
-      if (args.includes("jat") && !options.env.JOSH_ROOM_JAT_ARTIFACT) {
-        return { stderr: "managed Josh Room runtime is incomplete", code: 1 };
-      }
-      return { stdout: JSON.stringify({ ok: true, operation: args[args.indexOf("--") + 1] }) };
+      return { stdout: "" };
     }
     throw new Error(`unexpected fallback command: ${command} ${args.join(" ")}`);
   });
@@ -157,15 +150,21 @@ async function createLocalFallbackFixture(t) {
       },
       environment_artifact: { digest: "sha256:" + "b".repeat(64) },
     },
-    controller: {},
+    controller: { source_sha256: managedRuntime.sourceDigest(controllerRoot) },
   };
-  const rcc = { executable: "/private/managed/rcc", version: "v18.19.5" };
+  const rcc = { executable: "/private/managed/rcc", version: "v18.19.5", platform: "linux-x64" };
   const jat = { jatRoot, sourceSha: manifest.jat.git_sha };
-  const error = new Error("controller artifact is unpublished");
-  error.fallbackReason = "controller-artifact-unpublished";
-  const state = await extension.__test__.localRuntimeState(
-    context, manifest, rcc, jat, error, { event() {} }, controllerRoot,
+  const error = new Error("environment is incompatible");
+  error.fallbackReason = "environment-compatibility";
+  const ready = extension.__test__.localRuntimeState(
+    context, manifest, rcc, error, { event() {} }, controllerRoot,
   );
+  if (fail) {
+    await assert.rejects(ready);
+    assert.equal(managedRuntime.readLocalFallbackRecord(context), undefined);
+    return;
+  }
+  const state = await ready;
   extension.__test__.setRuntimeForTests(undefined);
   extension.__test__.setExtensionContextForTests(context);
   extension.__test__.setRuntimeReadinessForTests(state);
@@ -447,10 +446,107 @@ function loadExtensionWithRealProcesses(vscodeMock) {
   }
 }
 
+function preparedCatalogFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "catalog-preparation-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { vscode } = createVscodeMock(root);
+  const extension = loadExtensionWithRealProcesses(vscode);
+  const hook = extension.__test__;
+  t.after(() => extension.deactivate());
+  writeStatMarker(root);
+  const marker = path.join(root, ".josh-room.json");
+  fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker)), format_version: 4,
+    composition_namespace: "1".repeat(32) }));
+  fs.writeFileSync(path.join(root, ".josh-room-composition.json"), "{}");
+  const controllerRoot = path.join(root, "controller");
+  fs.mkdirSync(controllerRoot);
+  const source = path.join(controllerRoot, "module.py");
+  fs.writeFileSync(source, "# initial");
+  const executable = path.join(root, "owned-rcc");
+  fs.writeFileSync(executable, `#!${process.execPath}
+    if (!process.argv.includes("--save-session") || process.env.JOSH_ROOM_PROVIDER_CREDENTIALS
+        || process.env.JOSH_ROOM_ENCRYPTION_MATERIAL) process.exit(2);
+    console.log(JSON.stringify({ save: 1, stage: "ready" }));
+    process.stdin.resume();
+  `, { mode: 0o700 });
+  const state = {
+    mode: "artifact", controllerRoot, sessionSource: hook.controllerSourceVersion(controllerRoot),
+    rcc: { executable, version: "v18.20.2", platform: "linux-x64" },
+    controller: { artifact: "sha256:" + "a".repeat(64) },
+  };
+  hook.setExtensionContextForTests({ extensionPath: __dirname, globalStorageUri: { fsPath: path.join(root, "storage") },
+    extension: { packageJSON: extensionPackageJson }, secrets: { get: () => assert.fail("idle credential read") } });
+  hook.setRuntimeReadinessForTests(state);
+  return { root, vscode, extension, hook, source, state };
+}
+
+test("a prepared controller closes on unreadable or replaced source and on runtime invalidation",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, source, state } = preparedCatalogFixture(t);
+    for (const damage of ["symlink", "replace", "invalidate"]) {
+      hook.setRuntimeReadinessForTests(state);
+      await hook.runtimeFor(root);
+      const session = hook.preparedSave();
+      assert.ok(session && await session.started);
+      if (damage === "invalidate") {
+        hook.setRuntimeReadinessForTests(undefined);
+      } else {
+        if (damage === "replace") fs.writeFileSync(source, "# changed");
+        else {
+          fs.unlinkSync(source);
+          fs.symlinkSync(path.join(root, "absent"), source);
+        }
+        await assert.rejects(hook.runtimeFor(root), /installed controller changed/);
+        fs.unlinkSync(source);
+        fs.writeFileSync(source, "# initial");
+      }
+      assert.equal(hook.preparedSave(), undefined);
+      await session.finished;
+      assert.equal(session.stage, "closed");
+    }
+  });
+
+test("an untrusted or mismatched workspace cannot prewarm the Save controller",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, state, vscode } = preparedCatalogFixture(t);
+    vscode.workspace.isTrusted = false;
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+    vscode.workspace.isTrusted = true;
+    const marker = path.join(root, ".josh-room.json");
+    fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker)),
+      workspace_path_sha256: "0".repeat(64) }));
+    hook.setRuntimeReadinessForTests(state);
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+    hook.setRuntimeReadinessForTests(state);
+    writeStatMarker(root, { project_id: "ordinary" });
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+  });
+
+test("late readiness after deactivation never starts a Save process",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, extension, state } = preparedCatalogFixture(t);
+    let ready;
+    hook.setRuntimeReadinessForTests(new Promise(resolve => { ready = resolve; }));
+    const acquiring = hook.runtimeFor(root);
+    await extension.deactivate();
+    ready(state);
+    await assert.rejects(acquiring, /cancel/i);
+    assert.equal(hook.preparedSave(), undefined);
+  });
+
 function stubRuntimeAcquisition(t, extension, acquire) {
   extension.__test__.setRuntimeForTests(undefined);
   const runtime = require("./runtime");
-  const originals = { ensureManagedRcc: runtime.ensureManagedRcc, ensureManagedJatRcc: runtime.ensureManagedJatRcc, ensureControllerRuntime: runtime.ensureControllerRuntime };
+  const originals = { ensureManagedRcc: runtime.ensureManagedRcc, readManifest: runtime.readManifest,
+    sourceDigest: runtime.sourceDigest, ensureJatRuntime: runtime.ensureJatRuntime,
+    verifyJatArtifact: runtime.verifyJatArtifact, ensureJatSource: runtime.ensureJatSource };
+  runtime.sourceDigest = () => "e".repeat(64);
+  runtime.readManifest = () => ({ controller: { source_sha256: runtime.sourceDigest() }, jat: { git_sha: "a".repeat(40) } });
+  runtime.verifyJatArtifact = async () => "sha256:" + "b".repeat(64);
+  runtime.ensureJatSource = async () => "/synthetic/jat";
   t.after(() => Object.assign(runtime, originals));
   let starts = 0;
   runtime.ensureManagedRcc = async (_context, _manifest, options) => {
@@ -458,8 +554,7 @@ function stubRuntimeAcquisition(t, extension, acquire) {
     options.onProgress?.({ message: "Downloading RCC" });
     return { executable: "/synthetic/managed-rcc", version: "v18.19.5" };
   };
-  runtime.ensureManagedJatRcc = async () => ({ executable: "/synthetic/jat-rcc", version: "v18.19.5" });
-  runtime.ensureControllerRuntime = async (_context, _manifest, _rcc, options) => {
+  runtime.ensureJatRuntime = async (_context, _manifest, _rcc, options) => {
     options.onProgress?.({ message: "Importing controller Environment Artifact" });
     options.onOutput?.("stdout", '{"private":"synthetic-private-result"}\n');
     options.onOutput?.("stderr", "RCC importing environment\nBearer synthetic-");
@@ -509,6 +604,7 @@ test("managed extension controller invocation keeps receipt handling and stream 
   const spawnHarness = createSpawnHarness(({ args, options }) => {
     const receiptIndex = args.indexOf("--receipt-file");
     fs.writeFileSync(args[receiptIndex + 1], JSON.stringify({
+      verification: { valid: true },
       artifactDigest: "sha256:" + "b".repeat(64),
       exitCode: 0,
     }));
@@ -540,7 +636,7 @@ test("managed extension controller invocation keeps receipt handling and stream 
   assert.deepEqual(args.slice(args.indexOf("--") + 1, args.indexOf("--") + 4), ["python", "-m", "josh_room"]);
 });
 test("managed extension controller execution requires a matching RCC receipt", async () => {
-  for (const receipt of [undefined, { artifactDigest: "sha256:" + "c".repeat(64), exitCode: 0 }]) {
+  for (const receipt of [undefined, { artifactDigest: "sha256:" + "c".repeat(64), exitCode: 0, verification: { valid: true } }, { artifactDigest: "sha256:" + "b".repeat(64), exitCode: 0, verification: { valid: false } }]) {
     const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-managed-receipt-required-"));
     const { vscode, statusItem } = createVscodeMock(root);
     const spawnHarness = createSpawnHarness(({ args }) => {
@@ -621,7 +717,7 @@ test("Windows child cancellation terminates the child directly", () => {
   assert.equal(killed, "SIGTERM");
 });
 
-test("JAT runtime acquisition is lazy and limited to JAT-backed operations", () => {
+test("JAT source acquisition is lazy and limited to JAT-backed operations", () => {
   const { vscode } = createVscodeMock(os.tmpdir());
   const extension = loadExtension(vscode, () => { throw new Error("spawn must not run"); });
   const needsJat = extension.__test__.operationNeedsJat;
@@ -640,7 +736,7 @@ test("JAT runtime acquisition is lazy and limited to JAT-backed operations", () 
   assert.equal(needsJat(["enter"]), true);
 });
 
-test("initial runtime readiness acquires controller and defers JAT", async () => {
+test("initial readiness acquires one shared JAT artifact and defers its source", async () => {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-lazy-jat-startup-"));
   const { vscode } = createVscodeMock(root);
   const extension = loadExtension(vscode, () => { throw new Error("spawn must not run"); });
@@ -648,35 +744,34 @@ test("initial runtime readiness acquires controller and defers JAT", async () =>
   const originals = {
     readManifest: liveRuntime.readManifest,
     ensureManagedRcc: liveRuntime.ensureManagedRcc,
-    ensureControllerRuntime: liveRuntime.ensureControllerRuntime,
+    ensureJatSource: liveRuntime.ensureJatSource,
     ensureJatRuntime: liveRuntime.ensureJatRuntime,
   };
-  let controllerCalls = 0;
+  let sourceCalls = 0;
   let jatCalls = 0;
   liveRuntime.readManifest = () => ({
     schema_version: 1,
     extension_version: "test",
     rcc: { version: "v18.19.5", platforms: {} },
-    controller: { robot: "runtime/controller/robot.yaml" },
+    controller: { source_sha256: liveRuntime.sourceDigest(path.join(__dirname, "runtime", "controller")) },
     jat: { git_sha: "a".repeat(40) },
   });
   liveRuntime.ensureManagedRcc = async () => ({ executable: "/managed/rcc", version: "v18.19.5" });
-  liveRuntime.ensureControllerRuntime = async () => {
-    controllerCalls += 1;
-    return { artifact: "sha256:" + "b".repeat(64) };
-  };
-  liveRuntime.ensureJatRuntime = async () => {
+  liveRuntime.ensureJatSource = async () => { sourceCalls += 1; };
+  liveRuntime.ensureJatRuntime = async (context, manifest, rcc, options) => {
+    assert.equal(await options.ensureSource(context, manifest.jat), undefined);
     jatCalls += 1;
     return { artifact: "sha256:" + "c".repeat(64) };
   };
   try {
     const state = await extension.__test__.initializeManagedRuntime(
-      { globalStorageUri: { fsPath: root }, extensionPath: root },
+      { globalStorageUri: { fsPath: root }, extensionPath: __dirname },
       { event() {} },
     );
-    assert.equal(controllerCalls, 1);
-    assert.equal(jatCalls, 0);
-    assert.equal(state.jat, undefined);
+    assert.equal(sourceCalls, 0);
+    assert.equal(jatCalls, 1);
+    assert.equal(state.controller, state.jat);
+    assert.equal(state.jat.jatRoot, undefined);
   } finally {
     Object.assign(liveRuntime, originals);
   }
@@ -713,6 +808,7 @@ test("cached managed JAT operations reverify after source materialization is rem
     mode: "managed",
     manifest: { jat: { git_sha: "a".repeat(40) } },
     rcc: { executable: "/managed/rcc", version: "v18.19.5" },
+    controller: { artifact: "sha256:" + "c".repeat(64) },
     jat: { artifact: "sha256:" + "c".repeat(64), jatRoot: root },
   };
   const context = { globalStorageUri: { fsPath: root }, extensionPath: root };
@@ -756,7 +852,7 @@ for (const receiptExit of [0, 130]) test(`managed Save retains typed partial acr
   let privateResult;
   const spawnHarness = createSpawnHarness(({ args, options }) => {
     assert.deepEqual(JSON.parse(args[args.indexOf("--agent-plan") + 1]), plan);
-    fs.writeFileSync(args[args.indexOf("--receipt-file") + 1], JSON.stringify({ artifactDigest: artifact, exitCode: receiptExit }));
+    fs.writeFileSync(args[args.indexOf("--receipt-file") + 1], JSON.stringify({ verification: { valid: true }, artifactDigest: artifact, exitCode: receiptExit }));
     privateResult = options.env.JOSH_ROOM_RESULT_FILE;
     fs.writeFileSync(privateResult, JSON.stringify(partial));
     token.isCancellationRequested = true;
@@ -855,6 +951,7 @@ test("nonzero RCC receipt preserves the sanitized structured JAT failure", async
   const secret = "Bearer synthetic-rcc-token";
   const spawnHarness = createSpawnHarness(({ args, options }) => {
     fs.writeFileSync(args[args.indexOf("--receipt-file") + 1], JSON.stringify({
+      verification: { valid: true },
       artifactDigest: artifact,
       exitCode: 2,
       error: { message: `Controller failed for /home/synthetic-user/private-room: ${secret}` },
@@ -923,6 +1020,7 @@ test("Save exposes inner capture evidence instead of the RCC final wrapper", asy
   const cause = "artifact is not local and no provider was supplied";
   const spawnHarness = createSpawnHarness(({ args, options }) => {
     fs.writeFileSync(args[args.indexOf("--receipt-file") + 1], JSON.stringify({
+      verification: { valid: true },
       artifactDigest: artifact, exitCode: 2,
     }));
     fs.writeFileSync(options.env.JOSH_ROOM_RESULT_FILE, JSON.stringify({
@@ -4146,215 +4244,56 @@ test("local fallback prompt requires explicit Build Locally and supports Show Lo
   extension.__test__.setOutputChannelForTests(outputChannel);
   warningResponses.push("Show Logs", "Cancel");
 
-  const error = new Error("controller artifact is unpublished");
-  error.fallbackReason = "controller-artifact-unpublished";
+  const error = new Error("environment is incompatible");
+  error.fallbackReason = "environment-compatibility";
   const result = await extension.__test__.chooseLocalFallback(error);
   assert.equal(result, "cancelled");
   assert.equal(outputChannel.shown, true);
 });
 
-test("choosing Build Locally prewarms the controller before local runtime readiness returns", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-prewarm-extension-test-"));
-  const controllerRoot = path.join(root, "controller");
-  fs.mkdirSync(controllerRoot, { recursive: true });
-  fs.writeFileSync(path.join(controllerRoot, "robot.yaml"), "tasks: {}\n");
-  const { vscode, warningResponses } = createVscodeMock(root);
-  const spawnHarness = createSpawnHarness(({ args }) => args[0] === "ht"
-    ? { stdout: JSON.stringify([]) }
-    : { stdout: JSON.stringify({ ok: true }) });
-  const extension = loadExtension(vscode, spawnHarness.spawn);
-  warningResponses.push("Build Locally");
-  const events = [];
-  const manifest = {
-    extension_version: "0.1.10",
-    jat: { git_sha: "a".repeat(40), environment_artifact: { digest: "sha256:" + "b".repeat(64) } },
-    controller: {},
-  };
-  const error = new Error("controller artifact unpublished");
-  error.fallbackReason = "controller-artifact-unpublished";
-  const state = await extension.__test__.localRuntimeState(
-      { globalStorageUri: { fsPath: root } }, manifest,
-      { version: "v18.19.2" }, { jatRoot: path.join(root, "jat"), sourceSha: manifest.jat.git_sha },
-      error, { event: (event) => events.push(event) }, controllerRoot,
-    );
-  assert.equal(spawnHarness.calls.some((call) => call.args[0] === "ht"), true);
-  assert.equal(state.localReady, false);
-  assert.equal(fs.existsSync(path.join(root, "runtime", "local-fallback.json")), true);
-  assert.equal(events.some((event) => /Controller environment ready/.test(event.message)), true);
-  assert.equal(events.some((event) => /JAT.*materializ/i.test(event.message)), false);
+test("one explicit fallback builds from verified JAT source and uses the same artifact for both commands", async t => {
+  const { context, root, jatRoot, state, artifact, extension, spawnHarness } = await createLocalFallbackFixture(t);
+  assert.equal(state.controller, state.jat);
+  assert.equal(state.controller.artifact, artifact);
+  assert.equal(managedRuntime.readLocalFallbackRecord(context).jat_artifact_digest, artifact);
+  for (const args of [["status"], ["jat", "build"]]) {
+    const result = await extension.__test__.runJoshRoom(args, root);
+    assert.equal(result.operation, args[0]);
+    const call = spawnHarness.calls.at(-1);
+    assert.ok(call.args.includes("--no-build"));
+    assert.equal(call.args[call.args.indexOf("--artifact") + 1], artifact);
+    assert.equal(call.options.env.JOSH_ROOM_JAT_ARTIFACT, artifact);
+    assert.equal(call.options.env.JOSH_ROOM_CONTROLLER_ARTIFACT, artifact);
+    assert.equal(call.options.env.JOSH_ROOM_EXTENSION_MODE, "1");
+    assert.equal(call.options.env.RCC_HOLOTREE_MODE, "private");
+  }
+  const builds = spawnHarness.calls.filter(call => call.args[1] === "publish");
+  assert.equal(builds.length, 1);
+  assert.ok(builds[0].args.includes(path.join(jatRoot, "robot.yaml")));
 });
 
-test("local fallback keeps JAT artifacts lazy until a JAT-backed operation", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-jat-lazy-test-"));
-  const controllerRoot = path.join(root, "controller");
-  fs.mkdirSync(controllerRoot, { recursive: true });
-  fs.writeFileSync(path.join(controllerRoot, "robot.yaml"), "tasks: {}\n");
-  const { vscode, warningResponses } = createVscodeMock(root);
-  const spawnHarness = createSpawnHarness(({ args }) => args.includes("ht")
-    ? { stdout: JSON.stringify([]) }
-    : { stdout: JSON.stringify({ ok: true }) });
-  const extension = loadExtension(vscode, spawnHarness.spawn);
-  warningResponses.push("Build Locally");
-  const manifest = {
-    extension_version: "0.1.10",
-    jat: { git_sha: "a".repeat(40), environment_artifact: { digest: "sha256:" + "b".repeat(64) } },
-    controller: {},
-  };
-  const error = new Error("portable JAT is incompatible");
-  error.fallbackReason = "environment-compatibility";
-  const first = await extension.__test__.localRuntimeState(
-    { globalStorageUri: { fsPath: root } }, manifest,
-    { version: "v18.19.2", executable: "/private/managed/rcc" },
-    { sourceSha: manifest.jat.git_sha }, error, { event() {} }, controllerRoot,
-  );
-  assert.equal(first.jat.artifact, undefined);
-  assert.equal(spawnHarness.calls.some((call) => call.args[0] === "env" && call.args[1] === "publish"), false);
-
-  const beforeWarm = spawnHarness.calls.length;
-  const second = await extension.__test__.localRuntimeState(
-    { globalStorageUri: { fsPath: root } }, manifest,
-    { version: "v18.19.2", executable: "/private/managed/rcc" },
-    first.jat, error, { event() {} }, controllerRoot,
-  );
-  assert.equal(second.localReady, true);
-  const warmCalls = spawnHarness.calls.slice(beforeWarm);
-  assert.equal(warmCalls.some((call) => call.args[0] === "env" && call.args[1] === "publish"), false);
-  assert.equal(warmCalls.every((call) => call.args[0] === "--no-build"), true);
-});
-
-test("cold local fallback builds and verifies JAT lazily before the operation handoff", async (t) => {
-  const fixture = await createLocalFallbackFixture(t);
-  const { root, state, artifact, spawnHarness, extension, rcc, jatRoot, context } = fixture;
-  assert.equal(state.jat.artifact, undefined);
-
-  const result = await extension.__test__.runJoshRoom(["jat", "build"], root);
-
-  assert.equal(result.ok, true);
-  assert.equal(result.operation, "jat");
-  const publish = spawnHarness.calls.find((call) => call.args[0] === "env" && call.args[1] === "publish");
-  assert.ok(publish);
-  assert.equal(publish.command, rcc.executable);
-  assert.equal(publish.args.includes(path.join(jatRoot, "robot.yaml")), true);
-  assert.equal(publish.args.includes("--provider"), true);
-  assert.equal(publish.args.includes("local"), true);
-  const verify = spawnHarness.calls.find((call) => call.args[0] === "--no-build" && call.args[1] === "env");
-  assert.ok(verify);
-  assert.equal(verify.command, rcc.executable);
-  assert.equal(verify.args.includes(artifact), true);
-  assert.equal(verify.args.includes("hauler"), true);
-  const operation = spawnHarness.calls.find((call) => call.args[0] === "run");
-  assert.ok(operation);
-  assert.equal(operation.options.env.JOSH_ROOM_JAT_ARTIFACT, artifact);
-  const record = managedRuntime.readLocalFallbackRecord(context);
-  assert.equal(record.jat_artifact_digest, artifact);
-  assert.equal(record.local_jat_artifact_digest, artifact);
-});
-
-test("warm local fallback verifies and reuses its saved JAT artifact", async (t) => {
-  const fixture = await createLocalFallbackFixture(t);
-  const { root, context, manifest, rcc, jat, error, controllerRoot, artifact, spawnHarness, extension } = fixture;
-  const record = managedRuntime.readLocalFallbackRecord(context);
-  await managedRuntime.writeLocalFallbackRecord(context, {
-    ...record,
-    jat_artifact_digest: artifact,
-    local_jat_artifact_digest: artifact,
-  });
-  const beforeWarm = spawnHarness.calls.length;
-  const state = await extension.__test__.localRuntimeState(
-    context, manifest, rcc, jat, error, { event() {} }, controllerRoot,
-  );
-  const warmPreparationCalls = spawnHarness.calls.slice(beforeWarm);
-  assert.equal(state.localReady, true);
+test("warm local fallback verifies the same JAT artifact before reuse", async t => {
+  const { context, manifest, rcc, error, controllerRoot, artifact, spawnHarness, extension } = await createLocalFallbackFixture(t);
+  const before = spawnHarness.calls.length;
+  const state = await extension.__test__.localRuntimeState(context, manifest, rcc, error, { event() {} }, controllerRoot);
   assert.equal(state.jat.artifact, artifact);
-  assert.equal(warmPreparationCalls.some((call) => call.args[0] === "--no-build" && call.args[1] === "env"), false);
-  extension.__test__.setRuntimeReadinessForTests(state);
-  const beforeOperation = spawnHarness.calls.length;
-
-  const result = await extension.__test__.runJoshRoom(["jat", "build"], root);
-
-  assert.equal(result.ok, true);
-  assert.equal(result.operation, "jat");
-  const operationCalls = spawnHarness.calls.slice(beforeOperation);
-  const verify = operationCalls.find((call) => call.args[0] === "--no-build" && call.args[1] === "env");
-  assert.ok(verify);
-  assert.equal(verify.args.includes(artifact), true);
-  assert.equal(verify.args.includes("hauler"), true);
-  assert.equal(operationCalls.some((call) => call.args[0] === "env" && call.args[1] === "publish"), false);
-  const operation = operationCalls.find((call) => call.args[0] === "run");
-  assert.equal(operation.options.env.JOSH_ROOM_JAT_ARTIFACT, artifact);
+  const calls = spawnHarness.calls.slice(before);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(calls[0].args.slice(0, 5), ["--no-build", "env", "exec", "--artifact", artifact]);
 });
 
 test("local fallback forwards credential input through RCC stdin without argv secrets", async (t) => {
   const { root, spawnHarness, extension } = await createLocalFallbackFixture(t);
   const payload = JSON.stringify({ "access-key-id": "fixture-access", "secret-access-key": "fixture-secret" });
   await extension.__test__.runJoshRoom(["provider", "connection", "create"], root, undefined, undefined, payload);
-  const operation = spawnHarness.calls.filter((call) => call.args[0] === "run").at(-1);
-  assert.ok(operation.args.includes("--interactive"));
+  const operation = spawnHarness.calls.at(-1);
+  assert.ok(operation.args.includes("--inherit-streams"));
   assert.equal(operation.child.stdinPayload, payload);
   assert.doesNotMatch(operation.args.join(" "), /fixture-access|fixture-secret/);
 });
 
-test("non-JAT operation leaves the local fallback JAT artifact lazy", async (t) => {
-  const fixture = await createLocalFallbackFixture(t);
-  const { root, state, spawnHarness, extension } = fixture;
-  assert.equal(state.jat.artifact, undefined);
-
-  const result = await extension.__test__.runJoshRoom(["status"], root);
-
-  assert.equal(result.ok, true);
-  assert.equal(spawnHarness.calls.some((call) => call.args[0] === "env" && call.args[1] === "publish"), false);
-  assert.equal(spawnHarness.calls.some((call) => call.args[0] === "--no-build" && call.args[1] === "env"), false);
-  const operation = spawnHarness.calls.find((call) => call.args[0] === "run");
-  assert.ok(operation);
-  assert.equal(operation.options.env.JOSH_ROOM_JAT_ARTIFACT, "");
-});
-
-test("failed local controller prewarm writes no marker and never reports runtime ready", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-local-prewarm-failure-test-"));
-  const controllerRoot = path.join(root, "controller");
-  fs.mkdirSync(controllerRoot, { recursive: true });
-  fs.writeFileSync(path.join(controllerRoot, "robot.yaml"), "tasks: {}\n");
-  const { vscode, warningResponses } = createVscodeMock(root);
-  const spawnHarness = createSpawnHarness(({ args }) => args[0] === "ht"
-    ? { stderr: "controller prewarm failed", code: 1 }
-    : { stdout: JSON.stringify({ ok: true }) });
-  const extension = loadExtension(vscode, spawnHarness.spawn);
-  warningResponses.push("Build Locally");
-  const events = [];
-  const error = new Error("controller artifact unpublished");
-  error.fallbackReason = "controller-artifact-unpublished";
-  await assert.rejects(extension.__test__.localRuntimeState(
-      { globalStorageUri: { fsPath: root } },
-      { extension_version: "0.1.10", jat: { git_sha: "a".repeat(40), environment_artifact: { digest: "sha256:" + "b".repeat(64) } }, controller: {} },
-      { version: "v18.19.2" }, { jatRoot: path.join(root, "jat") }, error,
-      { event: (event) => events.push(event) }, controllerRoot,
-    ), /controller prewarm failed/);
-  assert.equal(fs.existsSync(path.join(root, "runtime", "local-fallback.json")), false);
-  assert.equal(events.some((event) => /Controller environment ready/.test(event.message)), false);
-});
-
-test("local fallback runtime command uses managed RCC and the packaged recipe", async () => {
-  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-fallback-command-test-"));
-  const { vscode, statusItem } = createVscodeMock(root);
-  const spawnHarness = createSpawnHarness(() => ({ stdout: JSON.stringify({ ok: true }) }));
-  const extension = loadExtension(vscode, spawnHarness.spawn);
-  extension.__test__.setStatusItem(statusItem);
-  extension.__test__.setRuntimeForTests({
-    mode: "local-build-fallback",
-    command: "/private/managed/rcc",
-    args: (args) => ["run", "--silent", "-r", "/private/controller/robot.yaml", "-t", "Josh Room", "--", ...args, "--json"],
-    env: { RCC_HOLOTREE_MODE: "private", PATH: "/private/managed:/usr/bin", JOSH_ROOM_EXTENSION_MODE: "1", JOSH_ROOM_JAT_ARTIFACT: "sha256:" + "a".repeat(64) },
-    jatArtifact: "sha256:" + "a".repeat(64),
-    jatRoot: root,
-  });
-
-  await extension.__test__.runJoshRoom(["status"], root);
-  assert.equal(spawnHarness.calls[0].command, "/private/managed/rcc");
-  assert.deepEqual(spawnHarness.calls[0].args.slice(0, 7), [
-    "run", "--silent", "-r", "/private/controller/robot.yaml", "-t", "Josh Room", "--",
-  ]);
-  assert.equal(spawnHarness.calls[0].options.env.RCC_HOLOTREE_MODE, "private");
-  assert.equal(spawnHarness.calls[0].options.env.JOSH_ROOM_EXTENSION_MODE, "1");
+test("failed shared fallback verification writes no ready marker", async t => {
+  await createLocalFallbackFixture(t, { fail: true });
 });
 
 test("portable runtime retry clears only the scoped fallback marker", async () => {
@@ -6086,6 +6025,95 @@ test("MinIO initialization hands operational material to SecretStorage and clean
   }, { recoveryHandoff: recovery }), "initialized");
   assert.equal(JSON.parse(values.get(extension.__test__.encryptionSecretKey("domain-a", 1))).identity, "AGE-SECRET-KEY-operational\n");
   assert.equal(fs.existsSync(operationalHandoff), false);
+});
+
+for (const [kind, provider, cached, loaded] of [
+  ["child", "minio", true, false], ["child", "s3", false, false], ["catalog", "minio", false, false],
+  ["catalog", "r2", false, false], ["child", "minio", true, true], ["catalog", "s3", false, true],
+  ["child", "minio", true, "disconnected"], ["child", "s3", true, "stale"],
+]) {
+  const state = loaded === true ? "loaded" : loaded || "cold";
+  test(`bound ${kind} Save uses the selected ${provider} Dimension with ${state} metadata`, async (t) => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-bound-save-"));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    writeStatMarker(root);
+    const file = path.join(root, ".josh-room.json");
+    const marker = { ...JSON.parse(fs.readFileSync(file)), format_version: 4, composition_namespace: "1".repeat(32) };
+    fs.writeFileSync(file, JSON.stringify(marker));
+    if (kind === "child") fs.writeFileSync(path.join(root, ".josh-room-split.json"), "{}");
+    const { vscode, statusItem } = createVscodeMock(root);
+    vscode.window.showQuickPick = async items => items[0];
+    vscode.window.showWarningMessage = async (_message, _options, action) => action;
+    const calls = [], handoffs = [];
+    const plan = kind === "child" ? "plan-child-save" : "plan-whole-catalog-save";
+    const save = kind === "child" ? "save-child" : "save-whole-catalog";
+    const approval = "f".repeat(64);
+    let pending;
+    const harness = createSpawnHarness(({ args, options }) => {
+      calls.push(args[1]);
+      assert.equal(args[args.indexOf("--dimension") + 1], "backup");
+      assert.equal(options.cwd, path.join(__dirname, "runtime", "controller"));
+      const response = body => ({ stdout: JSON.stringify({ ok: true, ...body }) });
+      if (args[0] === "encryption") {
+        return response({ dimension_id: "backup", provider, ...(provider === "r2" ? { state: "legacy-cloudflare" }
+          : { state: "ready", encryption_domain_id: "domain-a", key_generation: 7 }) });
+      }
+      const handoff = options.env.JOSH_ROOM_ENCRYPTION_MATERIAL;
+      assert.equal(Boolean(handoff), cached);
+      if (handoff) handoffs.push(handoff);
+      if (args[1] === plan) return response({ changed: true, approval_sha256: approval, snapshot_id: "jat-2",
+        request: { plan: { capture_mode: "full-repository" } } });
+      assert.equal(args[1], save);
+      assert.equal(args[args.indexOf("--approve") + 1], approval);
+      assert.equal(pending.operationId, args[args.indexOf("--operation-id") + 1]);
+      return response({ status: "saved", marker_verified: true, snapshot_id: "jat-2" });
+    });
+    const extension = loadExtension(vscode, harness.spawn);
+    extension.__test__.setStatusItem(statusItem);
+    extension.__test__.setExtensionContextForTests({
+      subscriptions: [], workspaceState: { get: () => pending, update: async (_, value) => { pending = value; } },
+      secrets: { get: async key => cached && key === extension.__test__.encryptionSecretKey("domain-a", 7)
+        ? JSON.stringify({ identity: "synthetic-only" }) : undefined },
+    });
+    if (loaded) {
+      const tree = new extension.__test__.HierarchyRoomsProvider();
+      await tree.setCatalog({ dimensions: [{ id: "unused", provider: "r2", connection_state: "disconnected" },
+        { id: "backup", provider, catalog_complete: true, encryption_state: "ready",
+          connection_state: loaded === "disconnected" ? "disconnected" : "connected",
+          encryption_domain_id: loaded === "stale" ? "other-domain" : "domain-a", key_generation: 7, rooms: [] }] });
+    }
+    assert.equal((await extension.__test__.saveRoom({ current: true })).status, "saved");
+    assert.deepEqual(calls, loaded === true ? [plan, save] : ["status", plan, save]);
+    assert.equal(pending, undefined);
+    assert.equal(new Set(handoffs).size, cached ? 2 : 0);
+    assert.ok(handoffs.every(name => !fs.existsSync(name)));
+  });
+}
+
+test("bound Save rejects mismatched status before reading a cached identity or planning", async (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), "josh-room-save-domain-"));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  writeStatMarker(root);
+  const file = path.join(root, ".josh-room.json");
+  fs.writeFileSync(file, JSON.stringify({ ...JSON.parse(fs.readFileSync(file)),
+    format_version: 4, composition_namespace: "1".repeat(32) }));
+  const { vscode } = createVscodeMock(root);
+  const statuses = [{ dimension_id: "other" }, { encryption_domain_id: "other" }, { key_generation: 0 },
+    { provider: "unknown" }, { state: "uninitialized" }];
+  const harness = createSpawnHarness(({ args }) => {
+    assert.deepEqual(args.slice(0, 4), ["encryption", "status", "--dimension", "backup"]);
+    return { stdout: JSON.stringify({ ok: true, provider: "minio", dimension_id: "backup",
+      state: "ready", encryption_domain_id: "domain-a", key_generation: 1, ...statuses.shift() }) };
+  });
+  const extension = loadExtension(vscode, harness.spawn);
+  extension.__test__.setExtensionContextForTests({
+    workspaceState: { get: () => undefined, update: () => assert.fail("unexpected ticket") },
+    secrets: { get: async key => { assert.equal(key, "josh-room.credentials.v1"); } },
+  });
+  for (let n = statuses.length; n; n--) {
+    await assert.rejects(extension.__test__.saveRoom({ current: true }), /Dimension/);
+  }
+  assert.deepEqual(statuses, []);
 });
 
 test("selected encryption material uses a private bounded handoff and cleans up on every exit", async () => {

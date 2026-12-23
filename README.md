@@ -47,12 +47,14 @@ On a plain supported Linux amd64 VS Code or VS Code Insiders host, install the
 released VSIX directly:
 
 ```bash
-code-insiders --install-extension /path/to/josh-room-0.1.32.vsix
+code-insiders --install-extension /path/to/josh-room-1.0.10.vsix
 ```
 
-The extension acquires its pinned RCC binary and JAT Environment Artifact under
-VS Code global storage. The JAT artifact already contains Hauler, installed by
-JAT's RCC `rccPostInstall` hook before freeze. No Homebrew, host RCC, host
+The extension acquires its pinned RCC binary and one JAT Environment Artifact
+under VS Code global storage. The installed Room controller runs in that same
+environment with age, Restic and Hauler. On Linux, opening a trusted Catalog
+or child Room can prepare the controller before Save. Preview and confirmation
+still happen once you choose Save. No Homebrew, host RCC, host
 Hauler, Action Server, global Josh Room CLI, or Room of Requirement image is
 required. The standalone VSIX requires no host enrollment.
 
@@ -417,7 +419,7 @@ contract. That evidence does not substitute for the standalone VSIX gate.
 
 This remains a review checkpoint, not the final portability release. The standalone clean-container
 VSIX acceptance and dedicated short-lived R2 credential rotation remain open.
-Josh Room consumes the immutable JAT RCC v18.20.0 Environment Artifact during
+Josh Room consumes the immutable JAT RCC v18.20.2 Environment Artifact during
 extension bootstrap, and Save requests JAT `rcc_environment=auto` with optional
 typed receipt metadata. RCC/JAT retain ownership of acquisition and production
 details. Actions Runtime, Hive projections, OpenAI uploads, periodic capture,

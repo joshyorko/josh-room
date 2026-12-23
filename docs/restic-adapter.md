@@ -66,7 +66,7 @@ adapter never migrates format, unlocks, or repairs a repository.
 
 `backup(workspace, parent=..., excludes=..., on_progress=..., cancellation=...)`
 runs from the workspace root against relative `.`. It adds an explicit parent
-only when one is supplied, always enables `--skip-if-unchanged` and JSON, and
+only when one is supplied, uses JSON and defaults to `--skip-if-unchanged`, and
 returns a typed summary. A no-op is `BackupSummary(snapshot_id=None)`. Progress
 callbacks receive only bounded counts and byte totals; restic paths and raw
 diagnostics are discarded.
@@ -123,7 +123,24 @@ its ID and format, verifies the full snapshot and tree IDs, and admits only
 the exact regular file within the byte budget. It returns content only after
 checking the complete file. It still loads the repository index and bounds
 the size of each traversed directory tree. Standalone reads continue to use
-the stock Restic commands. Capture and hydration keep their existing runtime.
+the stock Restic commands.
+
+The managed Save path can issue multiple bounded reads through one
+`room-inspect` process. Each session takes a normal repository lock and
+checks the exact repository ID and format. A complete response requires a
+terminal frame. An interrupted or malformed response invalidates the session.
+The controller still verifies captured bytes and can require a full restore
+when it cannot prove the result incrementally.
+
+On Linux, `room-append` binds the working directory, full parent snapshot ID,
+capture tag and private exclusions directory before inspection. Only this
+command may also perform one backup. It uses the pinned upstream backup
+implementation under its append lock, disables skipping unchanged snapshots
+for that capture and reloads the index for verification. The ordinary
+`backup` command still acquires its own lock. The session ends before
+publication and cannot pass between preview and apply. A missing capability
+uses the older command path. Corruption or a failed command never causes an
+automatic second write.
 
 `restore()` requires a new destination path and delegates staging/promotion
 policy to its caller. `check(read_data=False, read_data_subset=None)` runs only

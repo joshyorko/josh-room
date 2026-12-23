@@ -40,8 +40,10 @@ def test_system_trust_initialization_repairs_relocated_runtime_ca_paths(monkeypa
     (prefix / "ssl" / "certs").mkdir(parents=True)
     (prefix / "ssl" / "cert.pem").write_text("synthetic-ca-bundle")
     monkeypatch.setenv("CONDA_PREFIX", str(prefix))
-    monkeypatch.delenv("SSL_CERT_FILE", raising=False)
-    monkeypatch.delenv("SSL_CERT_DIR", raising=False)
+    # Track both keys even on hosts where they were absent, so the synthetic
+    # certificate locations cannot leak into subsequent builds or downloads.
+    monkeypatch.setenv("SSL_CERT_FILE", "")
+    monkeypatch.setenv("SSL_CERT_DIR", "")
     monkeypatch.setattr(tls, "_initialized", False)
 
     tls.initialize_system_trust()

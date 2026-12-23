@@ -14,8 +14,10 @@ const MANIFEST_PATH = path.join(__dirname, "runtime", "manifest.json");
 const HAULER_VERSION_CHECK = "import os, shutil, subprocess, sys; executable = shutil.which('hauler'); prefix = os.environ.get('CONDA_PREFIX'); prefix_root = os.path.realpath(prefix) if prefix else ''; resolved = os.path.realpath(executable) if executable else ''; python_resolved = os.path.realpath(sys.executable); inside = bool(prefix_root and resolved.startswith(prefix_root + os.sep)); python_inside = bool(prefix_root and python_resolved.startswith(prefix_root + os.sep)); sys.exit(127 if not (inside and python_inside) else subprocess.run([resolved, 'version'], check=False).returncode)";
 
 
-function haulerVersionCommand() {
-  return ["python", "-c", HAULER_VERSION_CHECK];
+function haulerVersionCommand(tools) {
+  return tools
+    ? ["python", "-I", path.join(__dirname, "runtime", "verify_prefix.py"), JSON.stringify(tools)]
+    : ["python", "-c", HAULER_VERSION_CHECK];
 }
 
 function isDigest(value) {
@@ -45,7 +47,7 @@ function rccHomePath(storageRoot) {
 
 function localFallbackReason(error) {
   const reason = error?.fallbackReason;
-  return reason === "environment-compatibility" || reason === "controller-artifact-unpublished" ? reason : undefined;
+  return reason === "environment-compatibility" ? reason : undefined;
 }
 
 function compatibilityError(error) {
@@ -137,18 +139,6 @@ function selectJatArtifact(jat, platform) {
   throw new Error(`Josh Room runtime manifest is missing a JAT environment artifact pin for ${platform}`);
 }
 
-function selectControllerArtifact(controller, platform) {
-  const platformArtifacts = controller?.environment_artifacts;
-  if (platformArtifacts && typeof platformArtifacts === "object" && !Array.isArray(platformArtifacts)) {
-    const selected = platformArtifacts[platform];
-    if (selected && typeof selected === "object" && !Array.isArray(selected)) return selected;
-  }
-  if (platform === "linux-x64" && controller?.environment_artifact) return controller.environment_artifact;
-  const error = new Error(`Josh Room runtime manifest is missing a separate Josh Room controller environment artifact pin for ${platform}`);
-  error.fallbackReason = "controller-artifact-unpublished";
-  throw error;
-}
-
 function readManifest(source = MANIFEST_PATH) {
   const manifest = typeof source === "string"
     ? JSON.parse(fs.readFileSync(source, "utf8"))
@@ -173,8 +163,49 @@ function readManifest(source = MANIFEST_PATH) {
       || typeof pin.sha256 !== "string" || !DIGEST.test(pin.sha256)) {
       throw new Error(`RCC platform pin is invalid: ${platform}`);
     }
-    if (!pin.url.startsWith("https://github.com/joshyorko/rcc/releases/download/")) {
+    if (pin.url !== "https://github.com/joshyorko/rcc/releases/download/" + rcc.version + "/" + pin.asset || !/^[A-Za-z0-9._-]+$/.test(pin.asset)) {
       throw new Error(`RCC platform pin is outside the official RCC release host: ${platform}`);
+    }
+  }
+  if (manifest.controller?.source_sha256 || typeof source === "string") {
+    if (!DIGEST.test(manifest.controller?.source_sha256 || "") || !DIGEST.test(manifest.controller.probe_sha256 || "")
+      || Object.keys(manifest.controller).length !== 2
+      || rcc.version !== "v18.20.2" || rcc.source_sha !== "ba834191c7e408fc37700f675c841e03222cec35"
+      || Object.keys(rcc.platforms).length !== 2
+      || Object.keys(manifest.jat?.environment_artifacts || {}).length !== 2
+      || !/^[0-9a-f]{40}$/.test(manifest.jat?.git_sha || "")
+      || manifest.jat.source_archive?.asset !== `josh-all-the-things-${manifest.jat.git_sha}.tar.gz`
+      || manifest.jat.source_archive.url !== JAT_SOURCE_URL_PREFIX + manifest.jat.git_sha
+      || !DIGEST.test(manifest.jat.source_archive.sha256)
+      || !Number.isSafeInteger(manifest.jat.source_archive.size) || manifest.jat.source_archive.size <= 0
+      || !DIGEST.test(manifest.jat?.source_archive?.tree_sha256 || "")
+      || manifest.jat.rcc || manifest.jat.environment_artifact
+      || !/^v\d+\.\d+\.\d+-jat-runtime$/.test(manifest.jat.release_tag)) {
+      throw new Error("The installed runtime must use one verified JAT release");
+    }
+    const probe = path.join(__dirname, "runtime", "verify_prefix.py");
+    if (!fs.lstatSync(probe).isFile()
+        || crypto.createHash("sha256").update(fs.readFileSync(probe)).digest("hex") !== manifest.controller.probe_sha256) {
+      throw new Error("Installed runtime verifier differs from the release");
+    }
+    for (const platform of ["linux-x64", "win32-x64"]) {
+      const pin = selectJatArtifact(manifest.jat, platform);
+      const tools = pin?.verified_shared_runtime;
+      const asset = "jat-runtime-" + (platform === "linux-x64" ? "linux" : "windows") + "-amd64.rcca";
+      if (!isDigest(pin?.digest) || !isDigest(pin.specification_digest)
+        || pin.rcc_version !== rcc.version || pin.rcc_source_sha !== rcc.source_sha
+        || rcc.platforms[platform]?.asset !== (platform === "linux-x64" ? "rcc-linux64" : "rcc-windows64.exe")
+        || !Number.isSafeInteger(rcc.platforms[platform].size) || rcc.platforms[platform].size <= 0
+        || pin.archive?.asset !== asset
+        || pin.archive.url !== `https://github.com/joshyorko/josh-all-the-things/releases/download/${manifest.jat.release_tag}/${asset}`
+        || !DIGEST.test(pin.archive.sha256) || !Number.isSafeInteger(pin.archive.size) || pin.archive.size <= 0
+        || tools?.protocol !== 1 || tools.python !== "3.13.11" || tools.boto3 !== "1.43.82"
+        || tools.zstandard !== "0.25.0" || tools.age !== "1.3.1" || tools.restic !== "0.19.1"
+        || !["age", "age_keygen", "reader", "restic"].every(name => DIGEST.test(tools[name + "_sha256"]))
+        || (platform === "linux-x64" ? !DIGEST.test(tools.imports_sha256) || tools.verified_writer !== "room-append-v1"
+          : tools.imports_sha256 !== null || tools.verified_writer !== "restic-backup")) {
+        throw new Error("The shared JAT artifact is missing a verified native tool receipt");
+      }
     }
   }
   return manifest;
@@ -192,7 +223,6 @@ function privatePaths(context) {
     jatRoot: path.join(storageRoot, "runtime", "jat"),
     jatArtifactRoot: path.join(storageRoot, "runtime", "jat-artifact"),
     controllerRoot: path.join(storageRoot, "runtime", "controller"),
-    controllerArtifactRoot: path.join(storageRoot, "runtime", "controller-artifact"),
     logsRoot: path.join(storageRoot, "logs"),
   };
 }
@@ -218,48 +248,6 @@ function localFallbackRecordMatches(record, expected) {
   return Object.entries(expected).every(([key, value]) => record[key] === value);
 }
 
-function validHtVarsResult(result) {
-  return result && typeof result === "object"
-    && result.error === undefined
-    && (Array.isArray(result) || Array.isArray(result.vars));
-}
-
-async function verifyLocalFallback(context, rccRuntime, controllerRobot, expected, options = {}) {
-  throwIfCancelled(options);
-  const record = readLocalFallbackRecord(context);
-  if (!localFallbackRecordMatches(record, expected)) return false;
-  const environment = { ...rccProcessEnvironment(), ROBOCORP_HOME: privatePaths(context).rccHome, RCC_HOLOTREE_MODE: "private" };
-  const runJson = runtimeCommand(options);
-  try {
-    options.onProgress?.({ phase: "reuse", message: "Verifying cached local controller environment" });
-    const result = await runJson(
-      rccRuntime.executable,
-      ["--no-build", "ht", "vars", "--robot", controllerRobot, "--json"],
-      { cwd: privatePaths(context).storageRoot, env: environment, onOutput: options.onOutput },
-    );
-    if (!validHtVarsResult(result)) return false;
-    return true;
-  } catch (error) {
-    throwIfCancelled(options);
-    if (error.code === "ABORT_ERR" || error.name === "AbortError") throw error;
-    return false;
-  }
-}
-
-async function prepareLocalController(context, rccRuntime, controllerRobot, options = {}) {
-  throwIfCancelled(options);
-  const environment = { ...rccProcessEnvironment(), ROBOCORP_HOME: privatePaths(context).rccHome, RCC_HOLOTREE_MODE: "private" };
-  options.onProgress?.({ phase: "local-controller", message: "Building controller environment locally" });
-  const runJson = runtimeCommand(options);
-  const result = await runJson(
-    rccRuntime.executable,
-    ["ht", "vars", "-r", controllerRobot, "--json"],
-    { cwd: path.dirname(controllerRobot), env: environment, onOutput: options.onOutput },
-  );
-  if (!validHtVarsResult(result)) throw new Error("managed RCC did not prepare the local controller environment");
-  return result;
-}
-
 async function verifyLocalJatArtifact(context, rccRuntime, artifact, jatRobot, options = {}) {
   throwIfCancelled(options);
   const paths = privatePaths(context);
@@ -269,12 +257,12 @@ async function verifyLocalJatArtifact(context, rccRuntime, artifact, jatRobot, o
   try {
     const verified = await runtimeCommand(options)(
       rccRuntime.executable,
-      ["--no-build", "env", "exec", "--artifact", artifact, "--provider", "local", "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--", "hauler", "version"],
+      ["--no-build", "env", "exec", "--artifact", artifact, "--provider", "local", "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--", ...haulerVersionCommand(options.tools)],
       { cwd: path.dirname(jatRobot), env: environment, receiptFile, onOutput: options.onOutput },
     );
     const artifactDigest = verified?.artifactDigest ?? verified?.artifact_digest;
     const exitCode = verified?.exitCode ?? verified?.exit_code ?? verified?.exit;
-    return artifactDigest === artifact && exitCode === 0;
+    return artifactDigest === artifact && exitCode === 0 && verified.verification?.valid === true;
   } catch (error) {
     throwIfCancelled(options);
     if (error.code === "ABORT_ERR" || error.name === "AbortError") throw error;
@@ -295,12 +283,14 @@ async function buildLocalJatArtifact(context, rccRuntime, jatRobot, options = {}
   try {
     const record = readLocalFallbackRecord(context);
     const cachedArtifact = record?.jat_source_sha === options.expectedJatSourceSha
+      && (!options.identity || localFallbackRecordMatches(record, options.identity))
       ? (record?.local_jat_artifact_digest || record?.jat_artifact_digest)
       : undefined;
     if (isDigest(cachedArtifact)
       && await verifyLocalJatArtifact(context, rccRuntime, cachedArtifact, jatRobot, options)) {
       return persistArtifact({ artifact: cachedArtifact });
     }
+    await options.beforeBuild?.();
     return persistArtifact(await buildLocalJatArtifactUnlocked(context, rccRuntime, jatRobot, options));
   } finally {
     await release();
@@ -327,11 +317,11 @@ async function buildLocalJatArtifactUnlocked(context, rccRuntime, jatRobot, opti
   try {
     verified = await runJson(
       rccRuntime.executable,
-      ["--no-build", "env", "exec", "--artifact", artifact, "--provider", "local", "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--", "hauler", "version"],
+      ["--no-build", "env", "exec", "--artifact", artifact, "--provider", "local", "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--", ...haulerVersionCommand(options.tools)],
       { cwd: path.dirname(jatRobot), env: environment, receiptFile, onOutput: options.onOutput },
     );
     const exitCode = verified?.exitCode ?? verified?.exit_code ?? verified?.exit;
-    if ((verified?.artifactDigest !== artifact && verified?.artifact_digest !== artifact) || exitCode !== 0) {
+    if ((verified?.artifactDigest !== artifact && verified?.artifact_digest !== artifact) || exitCode !== 0 || verified.verification?.valid !== true) {
       throw new Error("local JAT artifact failed Hauler version verification");
     }
   } finally {
@@ -644,14 +634,6 @@ async function ensureManagedRcc(context, manifestSource = MANIFEST_PATH, options
   return { executable, storageRoot: paths.storageRoot, platform, version: manifest.rcc.version };
 }
 
-async function ensureManagedJatRcc(context, manifestSource = MANIFEST_PATH, options = {}) {
-  const manifest = readManifest(manifestSource);
-  if (!manifest.jat?.rcc || typeof manifest.jat.rcc !== "object") {
-    throw new Error("Josh Room runtime manifest is missing the pinned JAT RCC runtime");
-  }
-  return ensureManagedRcc(context, { ...manifest, rcc: manifest.jat.rcc }, options);
-}
-
 async function verifyJatArtifact(context, manifestSource, rccRuntime, artifactDigest, options = {}) {
   throwIfCancelled(options);
   const manifest = readManifest(manifestSource);
@@ -674,12 +656,12 @@ async function verifyJatArtifact(context, manifestSource, rccRuntime, artifactDi
   const receiptFile = path.join(paths.logsRoot, `jat-artifact-${process.pid}-${Date.now()}-${crypto.randomBytes(8).toString("hex")}.json`);
   const executed = await runJson(
     rccRuntime.executable,
-    ["--no-build", "env", "exec", "--artifact", artifactDigest, "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--json", "--", ...haulerVersionCommand()],
+    ["--no-build", "env", "exec", "--artifact", artifactDigest, "--permissive-local", "--inherit-streams", "--receipt-file", receiptFile, "--json", "--", ...haulerVersionCommand(artifact.verified_shared_runtime)],
     { cwd: paths.storageRoot, env: environment, receiptFile, onOutput: options.onOutput },
   );
   const observedArtifact = executed?.artifactDigest ?? executed?.artifact_digest;
   const exitCode = executed?.exitCode ?? executed?.exit_code ?? executed?.exit;
-  if (observedArtifact !== artifactDigest || exitCode !== 0) {
+  if (observedArtifact !== artifactDigest || exitCode !== 0 || executed?.verification?.valid !== true) {
     throw new Error("acquired JAT environment failed Hauler version verification");
   }
   return artifactDigest;
@@ -750,6 +732,7 @@ async function ensureJatRuntime(context, manifestSource, rccRuntime, options = {
     if (archivePin.size !== undefined && (await fs.promises.stat(archivePath)).size !== archivePin.size) {
       throw new Error("cached JAT environment archive size mismatch");
     }
+    options.onProgress?.({ phase: "verify", message: "Verifying cached JAT Environment Artifact" });
     const observed = await sha256File(archivePath, options);
     if (observed !== archivePin.sha256) {
       throw new Error("cached JAT environment archive checksum mismatch");
@@ -828,94 +811,6 @@ async function ensureJatRuntime(context, manifestSource, rccRuntime, options = {
   };
 }
 
-async function ensureControllerRuntime(context, manifestSource, rccRuntime, options = {}) {
-  throwIfCancelled(options);
-  const manifest = readManifest(manifestSource);
-  const platform = options.platform || resolvePlatform();
-  const artifact = selectControllerArtifact(manifest.controller, platform);
-  const archivePin = artifact?.archive;
-  if (!archivePin || typeof artifact.digest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(artifact.digest)
-    || typeof archivePin.asset !== "string" || typeof archivePin.url !== "string"
-    || !archivePin.url.startsWith("https://github.com/joshyorko/josh-room/releases/download/")
-    || typeof archivePin.sha256 !== "string" || !DIGEST.test(archivePin.sha256)
-    || archivePin.size !== undefined && (!Number.isInteger(archivePin.size) || archivePin.size < 1)) {
-    const error = new Error("Josh Room runtime manifest is missing a separate Josh Room controller environment artifact pin");
-    error.fallbackReason = "controller-artifact-unpublished";
-    throw error;
-  }
-  if (!rccRuntime?.executable || !rccRuntime?.version) {
-    throw new Error("managed RCC runtime is required for controller artifact acquisition");
-  }
-  const paths = privatePaths(context);
-  await fs.promises.mkdir(paths.controllerArtifactRoot, { recursive: true, mode: 0o700 });
-  const archivePath = artifactArchivePath(paths.controllerArtifactRoot, archivePin);
-  const download = (url, destination) => cancellableCall(options.download || downloadFile, [url, destination], options);
-  let archiveCached = false;
-  if (await isRegularFile(archivePath)) {
-    archiveCached = true;
-    options.onProgress?.({ phase: "controller-artifact", message: "Verifying cached controller Environment Artifact" });
-    if (archivePin.size !== undefined && (await fs.promises.stat(archivePath)).size !== archivePin.size) {
-      throw new Error("cached controller environment archive size mismatch");
-    }
-    if (await sha256File(archivePath, options) !== archivePin.sha256) {
-      throw new Error("cached controller environment archive checksum mismatch");
-    }
-  } else if (await pathExists(archivePath)) {
-    throw new Error(`controller environment archive is not a regular file: ${archivePath}`);
-  } else {
-    await ensureFreeSpace(paths.controllerArtifactRoot, archivePin.size, "Josh Room controller environment artifact");
-    throwIfCancelled(options);
-    const temporaryDirectory = await fs.promises.mkdtemp(path.join(paths.controllerArtifactRoot, ".download-"));
-    const temporary = path.join(temporaryDirectory, archivePin.asset);
-    try {
-      options.onProgress?.({ phase: "controller-artifact", message: "Downloading controller Environment Artifact" });
-      await download(archivePin.url, temporary);
-      options.onProgress?.({ phase: "controller-artifact", message: "Verifying controller Environment Artifact" });
-      if (archivePin.size !== undefined && (await fs.promises.stat(temporary)).size !== archivePin.size) {
-        throw new Error("downloaded controller environment archive size mismatch");
-      }
-      if (await sha256File(temporary, options) !== archivePin.sha256) {
-        throw new Error("downloaded controller environment checksum mismatch");
-      }
-      await fs.promises.chmod(temporary, 0o600);
-      throwIfCancelled(options);
-      await fs.promises.rename(temporary, archivePath);
-    } finally {
-      await fs.promises.rm(temporaryDirectory, { recursive: true, force: true });
-    }
-  }
-  const environment = { ...rccProcessEnvironment(), ROBOCORP_HOME: paths.rccHome, RCC_HOLOTREE_MODE: "private" };
-  const runJson = runtimeCommand(options);
-  let acquired;
-  try {
-    acquired = await acquirePinnedArtifact({
-      rccExecutable: rccRuntime.executable,
-      artifactDigest: artifact.digest,
-      archivePath,
-      archiveCached,
-      runJson,
-      cwd: paths.storageRoot,
-      environment,
-      onProgress: options.onProgress,
-      onOutput: options.onOutput,
-      label: "controller Environment Artifact",
-      cancellationToken: options.cancellationToken,
-    });
-  } catch (error) {
-    throw compatibilityError(error);
-  }
-  const acquiredArtifact = acquired?.artifactDigest ?? acquired?.artifact_digest;
-  if (acquiredArtifact !== artifact.digest || acquired?.verification?.valid !== true) {
-    const detail = acquired?.error || acquired?.message || "RCC did not validate the pinned controller environment artifact";
-    const error = new Error(`RCC rejected the pinned controller environment artifact: ${detail}`);
-    if (/incompatib|os[-_ ]?version|minimum[-_ ]?version|kernel|compatibility/i.test(String(detail))) {
-      error.fallbackReason = "environment-compatibility";
-    }
-    throw error;
-  }
-  return { artifact: artifact.digest, archive: archivePath };
-}
-
 function runtimeEnvironment(context, runtime, workspace) {
   const paths = privatePaths(context);
   const values = runtime || {};
@@ -930,17 +825,19 @@ function runtimeEnvironment(context, runtime, workspace) {
     JOSH_ROOM_RCC_HOME: paths.rccHome,
     JOSH_ROOM_RCC_EXE: values.rccExecutable || "",
     JOSH_ROOM_RCC_VERSION: values.rccVersion || "",
-    JOSH_ROOM_JAT_RCC_EXE: values.jatRccExecutable || values.rccExecutable || "",
+    JOSH_ROOM_JAT_RCC_EXE: values.rccExecutable || "",
     JOSH_ROOM_CONTROLLER_ROOT: values.controllerRoot || paths.controllerRoot,
     JOSH_ROOM_CONTROLLER_ARTIFACT: values.controllerArtifact || "",
     JOSH_ROOM_JAT_ROOT: values.jatRoot || paths.jatRoot,
     JOSH_ROOM_JAT_ARTIFACT: values.jatArtifact || "",
     JOSH_ROOM_JAT_SHA: values.jatSourceSha || "",
+    ...(values.resticSha256 ? { JOSH_ROOM_RESTIC_SHA256: values.resticSha256 } : {}),
     JOSH_ROOM_INSTANCE: paths.instanceRoot,
     JOSH_ROOM_CONFIG_DIR: paths.configRoot,
     JOSH_ROOM_EXTENSION_VERSION: roomVersion,
     XDG_RUNTIME_DIR: path.join(paths.runtimeRoot, "xdg-runtime"),
     PYTHONPATH: values.controllerRoot || paths.controllerRoot,
+    PYTHONNOUSERSITE: "1", PYTHONSAFEPATH: "1", PYTHONDONTWRITEBYTECODE: "1",
     PATH: [managedBin, rccProcessEnvironment().PATH].filter(Boolean).join(path.delimiter),
     JOSH_ROOM_EXTENSION_MODE: "1",
     ...(workspace ? { JOSH_ROOM_WORKSPACE_ROOT: path.resolve(workspace) } : {}),
@@ -1158,6 +1055,33 @@ async function runJsonCommand(executable, args, options = {}) {
   }
 }
 
+function sourceDigest(root, jat = false) {
+  const files = [];
+  function visit(directory, prefix = "") {
+    if (!fs.lstatSync(directory).isDirectory()) throw new Error("Unsafe runtime source directory");
+    for (const entry of fs.readdirSync(directory, { withFileTypes: true })) {
+      const name = prefix + entry.name;
+      if (jat && !prefix && !["src", "scripts", "runtime"].includes(name)
+          && !name.endsWith(".yaml") && !name.endsWith(".py")) continue;
+      if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
+      if (entry.isDirectory()) visit(path.join(directory, entry.name), name + "/");
+      else if (entry.isFile()) files.push(name);
+      else throw new Error("Unsafe runtime source entry");
+    }
+  }
+  visit(root);
+  const hash = crypto.createHash("sha256");
+  for (const name of files.sort()) {
+    const bytes = fs.readFileSync(path.join(root, name));
+    hash.update(name).update("\0").update(crypto.createHash("sha256").update(bytes).digest());
+  }
+  return hash.digest("hex");
+}
+
+function verifySourceTree(target, digest) {
+  if (digest && sourceDigest(target, true) !== digest) throw new Error("JAT source differs from its verified release");
+}
+
 async function ensureJatSource(context, jat, options = {}) {
   throwIfCancelled(options);
   const paths = privatePaths(context);
@@ -1177,11 +1101,13 @@ async function ensureJatSource(context, jat, options = {}) {
     && (await fs.promises.readFile(marker, "utf8")).trim() === jat.git_sha
   );
   if (await verifiedTarget()) {
+    verifySourceTree(target, source.tree_sha256);
     throwIfCancelled(options);
     return target;
   }
   if (await pathExists(target)) {
     if (await verifiedTarget()) {
+      verifySourceTree(target, source.tree_sha256);
       throwIfCancelled(options);
       return target;
     }
@@ -1195,11 +1121,13 @@ async function ensureJatSource(context, jat, options = {}) {
   const download = (url, destination) => cancellableCall(options.download || downloadFile, [url, destination], options);
   try {
     await download(source.url, archivePath);
-    if (await sha256File(archivePath, options) !== source.sha256) {
+    if ((source.size !== undefined && (await fs.promises.stat(archivePath)).size !== source.size)
+        || await sha256File(archivePath, options) !== source.sha256) {
       throw new Error("downloaded JAT source checksum mismatch");
     }
     const staged = path.join(temporaryDirectory, "source");
     await extractGzipTar(archivePath, staged, options);
+    verifySourceTree(staged, source.tree_sha256);
     throwIfCancelled(options);
     await fs.promises.writeFile(path.join(staged, ".josh-room-source"), `${jat.git_sha}\n`, { mode: 0o600 });
     throwIfCancelled(options);
@@ -1222,6 +1150,7 @@ async function ensureJatSource(context, jat, options = {}) {
   } finally {
     await fs.promises.rm(temporaryDirectory, { recursive: true, force: true });
   }
+  verifySourceTree(target, source.tree_sha256);
   return target;
 }
 
@@ -1242,7 +1171,9 @@ async function extractGzipTar(archivePath, destination, options = {}) {
     const sizeText = header.subarray(124, 136).toString("ascii").replace(/\0.*$/, "").trim();
     const size = sizeText ? parseInt(sizeText, 8) : 0;
     const type = header[156];
-    if (!member || member.includes("\0") || path.posix.normalize(member).startsWith("../") || path.posix.isAbsolute(member)) {
+    if (!member || member.includes("\0") || member.includes("\\") || member.includes(":")
+        || member.split("/").some(part => part === ".." || part === ".") || path.posix.isAbsolute(member)
+        || !Number.isSafeInteger(size) || size < 0 || offset + 512 + size > content.length) {
       throw new Error("JAT source archive contains an unsafe path");
     }
     const relative = member.split("/").slice(1).join("/");
@@ -1253,7 +1184,7 @@ async function extractGzipTar(archivePath, destination, options = {}) {
       } else if (type === 0 || type === 48) {
         await fs.promises.mkdir(path.dirname(target), { recursive: true, mode: 0o700 });
         throwIfCancelled(options);
-        await fs.promises.writeFile(target, content.subarray(offset + 512, offset + 512 + size), { mode: 0o600 });
+        await fs.promises.writeFile(target, content.subarray(offset + 512, offset + 512 + size), { mode: 0o600, flag: "wx" });
       } else {
         throw new Error("JAT source archive contains an unsupported entry type");
       }
@@ -1264,24 +1195,21 @@ async function extractGzipTar(archivePath, destination, options = {}) {
 
 module.exports = {
   ensureManagedRcc,
-  ensureManagedJatRcc,
-  ensureControllerRuntime,
   ensureJatRuntime,
   verifyJatArtifact,
   ensureJatSource,
+  sourceDigest,
   clearLocalFallbackRecord,
   localFallbackRecordMatches,
   localFallbackRecordPath,
   readLocalFallbackRecord,
-  verifyLocalFallback,
-  prepareLocalController,
   buildLocalJatArtifact,
+  verifyLocalJatArtifact,
   writeLocalFallbackRecord,
   writeLocalFallbackRecordWithLock,
   privatePaths,
   readManifest,
   resolvePlatform,
-  selectControllerArtifact,
   selectJatArtifact,
   runtimeEnvironment,
   rccProcessEnvironment,

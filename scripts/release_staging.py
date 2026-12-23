@@ -10,7 +10,7 @@ import re
 from pathlib import Path
 from typing import Any
 
-from scripts.verify_release_readiness import CI_REQUIRED_CHECKS
+from scripts.verify_release_readiness import CI_REQUIRED_CHECKS, validate_runtime_compatibility
 
 SOURCE_SHA = re.compile(r"^[0-9a-f]{40}$")
 VERSION = re.compile(r"^\d+\.\d+\.\d+$")
@@ -45,59 +45,28 @@ def _file_records(directory: Path, *, include_receipt: bool = False) -> dict[str
 
 
 def runtime_identity(runtime: dict[str, Any], release_lock: dict[str, Any]) -> dict[str, Any]:
-    runtime = _object(runtime, "runtime manifest")
-    release_lock = _object(release_lock, "release lock")
-    controller = _object(runtime.get("controller"), "controller runtime")
-    jat = _object(runtime.get("jat"), "JAT runtime")
-    rcc = _object(runtime.get("rcc"), "controller RCC")
-    jat_rcc = _object(jat.get("rcc"), "JAT RCC")
-    if rcc.get("version") != jat_rcc.get("version"):
-        raise ValueError("controller and JAT RCC pins are not paired")
-    controller_artifacts = _object(controller.get("environment_artifacts"), "controller artifacts")
-    jat_artifacts = _object(jat.get("environment_artifacts"), "JAT artifacts")
-    lock_controller = _object(release_lock.get("controller"), "release-lock controller")
-    lock_jat = _object(release_lock.get("jat"), "release-lock JAT")
-    controller_platforms = {}
-    jat_platforms = {}
-    for platform in ("linux-x64", "win32-x64"):
-        artifact = _object(controller_artifacts.get(platform), f"controller {platform}")
-        archive = _object(artifact.get("archive"), f"controller {platform} archive")
-        controller_platforms[platform] = {
-            "artifact_digest": artifact.get("digest"),
-            "specification_digest": artifact.get("specification_digest"),
-            "source_sha": artifact.get("source_sha"),
-            "rcc_version": artifact.get("rcc_version"),
-            "archive_sha256": archive.get("sha256"),
-            "archive_size": archive.get("size"),
-            "rcc_sha256": artifact.get("rcc_sha256"),
-            "input_digest": artifact.get("input_digest"),
-        }
-        jat_artifact = _object(jat_artifacts.get(platform), f"JAT {platform}")
-        jat_archive = _object(jat_artifact.get("archive"), f"JAT {platform} archive")
-        jat_platforms[platform] = {
-            "artifact_digest": jat_artifact.get("digest"),
-            "specification_digest": jat_artifact.get("specification_digest"),
-            "archive_sha256": jat_archive.get("sha256"),
-            "archive_size": jat_archive.get("size"),
-            "rcc_version": jat_artifact.get("rcc_version"),
-            "rcc_source_sha": jat_artifact.get("rcc_source_sha"),
+    validate_runtime_compatibility(runtime, release_lock)
+    rcc = runtime["rcc"]
+    jat = runtime["jat"]
+    platforms = {}
+    for platform, artifact in jat["environment_artifacts"].items():
+        platforms[platform] = {
+            "artifact_digest": artifact["digest"],
+            "specification_digest": artifact["specification_digest"],
+            "archive_sha256": artifact["archive"]["sha256"],
+            "archive_size": artifact["archive"]["size"],
+            "rcc_sha256": rcc["platforms"][platform]["sha256"],
+            "verified_shared_runtime": artifact["verified_shared_runtime"],
         }
     return {
-        "controller": {
-            "rcc_version": rcc.get("version"),
-            "rcc_source_sha": _object(release_lock.get("rcc"), "release-lock RCC").get("source_sha"),
-            "source_sha": lock_controller.get("source_sha"),
-            "release_tag": lock_controller.get("release_tag"),
-            "platforms": controller_platforms,
-        },
+        "controller": runtime["controller"],
+        "rcc": {"version": rcc["version"], "source_sha": rcc["source_sha"]},
         "jat": {
-            "rcc_version": jat_rcc.get("version"),
-            "rcc_source_sha": _object(lock_jat.get("rcc"), "release-lock JAT RCC").get("source_sha"),
-            "release_tag": jat.get("release_tag"),
-            "source_sha": jat.get("git_sha"),
-            "source_archive": jat.get("source_archive"),
-            "producer_workflow_run": jat.get("producer_workflow_run"),
-            "platforms": jat_platforms,
+            "release_tag": jat["release_tag"],
+            "source_sha": jat["git_sha"],
+            "source_archive": jat["source_archive"],
+            "producer_workflow_run": jat["producer_workflow_run"],
+            "platforms": platforms,
         },
     }
 
@@ -229,8 +198,12 @@ def build_receipt(
         ):
             raise ValueError(f"CI check receipt is not green for the exact source SHA: {name}")
     runtime = _object(runtime, "runtime receipt")
-    if _object(runtime.get("controller"), "controller runtime receipt").get("rcc_version") != _object(runtime.get("jat"), "JAT runtime receipt").get("rcc_version"):
-        raise ValueError("controller and JAT runtime receipts are not paired")
+    if not _object(runtime.get("controller"), "controller runtime receipt").get("source_sha256"):
+        raise ValueError("missing controller source in runtime receipt")
+    if not _object(runtime.get("rcc"), "shared RCC receipt").get("version"):
+        raise ValueError("missing shared RCC version")
+    if set(_object(runtime.get("jat"), "JAT runtime receipt").get("platforms", {})) != {"linux-x64", "win32-x64"}:
+        raise ValueError("incomplete shared runtime receipts")
     node_runtime = _node_runtime_receipt(node_runtime, source_sha=source_sha)
     actions_runtime = _actions_runtime_receipt(actions_runtime)
     stage_run = _object(stage_run, "candidate stage workflow run")

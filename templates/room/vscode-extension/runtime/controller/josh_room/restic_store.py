@@ -7,6 +7,7 @@ import ipaddress
 import json
 import os
 import re
+import select
 import stat
 import subprocess
 import sys
@@ -131,6 +132,16 @@ class ResticStoreError(RuntimeError):
 class RepositoryInfo:
     repository_id: str
     repository_format: int
+
+
+@dataclass(frozen=True, slots=True)
+class ChildCapture:
+    """The only backup permitted by a single-use child Save session."""
+
+    workspace: Path
+    private: Path
+    parent: str
+    tag: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -584,6 +595,73 @@ def parse_snapshot_entries(
         raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
 
 
+class _SaveSession:
+    """One private pair of pipes per Save phase, closed with the owning store."""
+
+    def __init__(self, process, timeout, capture: ChildCapture | None = None):
+        self.process = process
+        self.capture = capture
+        self.attempted = False
+        self.snapshot_id = None
+        self.timeout = timeout
+        self.pending = bytearray()
+        self.ready = True
+        self.fd = _nonblocking_descriptor(process.stdout)
+        if self.fd is None:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+        self._poller = select.poll() if hasattr(select, "poll") else None
+        if self._poller is not None:
+            self._poller.register(self.fd, select.POLLIN)
+
+    def _take(self, size, deadline):
+        while len(self.pending) < size:
+            if time.monotonic() >= deadline:
+                raise ResticStoreError(ResticStoreErrorCode.TIMED_OUT)
+            try:
+                chunk = os.read(self.fd, 65536)
+            except BlockingIOError:
+                if self._poller is None:  # Windows pipes don't support select.
+                    time.sleep(0.001)
+                else:
+                    remaining = deadline - time.monotonic()
+                    self._poller.poll(max(1, int(min(remaining, 60) * 1000)))
+                continue
+            if not chunk:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+            self.pending.extend(chunk)
+        result = bytes(self.pending[:size])
+        del self.pending[:size]
+        return result
+
+    def frames(self, request, limit):
+        if not self.ready:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        self.ready = False
+        deadline = time.monotonic() + self.timeout
+        try:
+            self.process.stdin.write(request.encode("ascii") + b"\n")
+            self.process.stdin.flush()
+            while True:
+                size = int.from_bytes(self._take(4, deadline), "big")
+                if size == 0:
+                    if self.pending:
+                        raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                    self.ready = True
+                    return
+                if size > limit:
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                yield self._take(size, deadline)
+        except OSError:
+            raise ResticStoreError(ResticStoreErrorCode.COMMAND_FAILED) from None
+
+    def one(self, request, limit):
+        frames = self.frames(request, limit)
+        result = next(frames, None)
+        if result is None or next(frames, None) is not None:
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        return result
+
+
 class ResticStore:
     """Context-scoped access to one explicitly versioned restic repository."""
 
@@ -660,6 +738,7 @@ class ResticStore:
         self._entered = False
         self._read_only = False
         self._exact_reader = False
+        self._save_session: _SaveSession | None = None
         self._active_process: Any | None = None
         self._repository_info: RepositoryInfo | None = None
         self.data_added_bytes = 0
@@ -740,6 +819,17 @@ class ResticStore:
         self._read_only = False
         self._exact_reader = False
         self._snapshot_info.clear()
+        if self._save_session is not None:
+            reader, self._save_session = self._save_session.process, None
+            try:
+                reader.stdin.close()
+                reader.wait(timeout=5)
+            except (OSError, subprocess.TimeoutExpired):
+                # communicate() in the process terminator would flush the closed pipe.
+                reader.stdin = None
+                self._terminate(reader)
+            finally:
+                reader.stdout.close()
 
     def _ensure_open(self) -> None:
         if not self._entered:
@@ -764,7 +854,7 @@ class ResticStore:
         env.update(self._provider_env)
         return env
 
-    def _spawn(self, args: list[str], *, cwd: Path | None = None) -> Any:
+    def _spawn(self, args: list[str], *, cwd: Path | None = None, reader: Path | None = None) -> Any:
         if self._exact_reader and args[:2] != ["--no-lock", "room-read"]:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         if self._read_only:
@@ -778,7 +868,7 @@ class ResticStore:
         kwargs: dict[str, Any] = {
             "cwd": cwd,
             "env": self._environment(),
-            "stdin": subprocess.DEVNULL,
+            "stdin": subprocess.PIPE if reader else subprocess.DEVNULL,
             "stdout": subprocess.PIPE,
             "stderr": subprocess.DEVNULL,
         }
@@ -789,7 +879,7 @@ class ResticStore:
         elif os.name == "nt":
             kwargs["creationflags"] = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
         try:
-            process = self._process_factory([self._executable, *args], **kwargs)
+            process = self._process_factory([str(reader) if reader else self._executable, *args], **kwargs)
         except OSError:
             raise ResticStoreError(ResticStoreErrorCode.COMMAND_FAILED) from None
         self._active_process = process
@@ -965,6 +1055,64 @@ class ResticStore:
         self._repository_info = info
         return info
 
+    def open_for_save(self, repository_id: str, *, capture: ChildCapture | None = None) -> RepositoryInfo:
+        """Bind one locked session to the authenticated namespace and optional child."""
+        self._ensure_open()
+        if self._read_only or self._save_session is not None or not _valid_snapshot_id(repository_id):
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+        executable = None
+        if capture is not None and sys.platform == "linux":
+            executable = self._verified_reader(for_save=True, for_append=True)
+        if executable is None:
+            capture = None
+            executable = self._verified_reader(for_save=True)
+        if executable is None:
+            return self.open_existing()
+        self._ensure_version()
+        self._snapshot_info.clear()
+        if capture is None:
+            process = self._spawn(["room-inspect", repository_id], reader=executable)
+        else:
+            root = self._validate_workspace(capture.workspace, None)
+            if (
+                root != capture.workspace or not _valid_snapshot_id(capture.parent)
+                or not re.fullmatch(r"composition:jat-[0-9a-f]{32}", capture.tag)
+                or capture.private.resolve() != capture.private or capture.private.is_relative_to(root)
+            ):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+            process = self._spawn(
+                ["room-append", repository_id, capture.parent, capture.tag, str(capture.private)],
+                reader=executable, cwd=root,
+            )
+        self._save_session = _SaveSession(process, self._command_timeout, capture)
+        self._active_process = None
+        info = parse_repository_config(self._save_session.one("config", self._max_capture_bytes))
+        if info != RepositoryInfo(repository_id, SUPPORTED_REPOSITORY_FORMAT):
+            raise ResticStoreError(ResticStoreErrorCode.REPOSITORY_ID)
+        self._repository_info = info
+        return info
+
+    def finish_child_capture(self) -> None:
+        """Require a clean writer exit before publishing the encrypted descriptor."""
+        session = self._save_session
+        if session is None or session.capture is None:
+            return
+        if not session.ready or (session.attempted and session.snapshot_id is None):
+            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        process = session.process
+        try:
+            process.stdin.close()
+            process.stdin = None
+            self._raise_exit(self._wait(process), orphan_snapshot_id=session.snapshot_id)
+            if os.read(session.fd, 1):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        except OSError:
+            raise ResticStoreError(ResticStoreErrorCode.COMMAND_FAILED) from None
+        finally:
+            self._save_session = None
+            self._terminate(process)
+            process.stdout.close()
+
     def validate_existing(self) -> RepositoryInfo:
         """Read-only alias for :meth:`open_existing`."""
         return self.open_existing()
@@ -1030,6 +1178,30 @@ class ResticStore:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
         if cancellation is not None and cancellation.cancelled:
             raise ResticStoreError(ResticStoreErrorCode.CANCELLED)
+        session = self._save_session
+        if session is not None and session.capture is not None:
+            capture = session.capture
+            if (
+                session.attempted or root != capture.workspace or parent != capture.parent
+                or tags != (capture.tag,) or skip_if_unchanged or cancellation is not None
+                or excludes is None or excludes.is_symlink() or excludes.resolve().parent != capture.private
+                or not re.fullmatch(r"excludes-[0-9a-f]{32}", excludes.name)
+            ):
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_CONFIGURATION)
+            session.attempted = True
+            try:
+                summary = parse_backup_events(
+                    session.frames("backup " + excludes.name, self._max_json_event_bytes),
+                    on_progress=on_progress, max_event_bytes=self._max_json_event_bytes,
+                )
+            except ResticStoreError as error:
+                code = session.process.poll()
+                if code:
+                    self._raise_exit(code, orphan_snapshot_id=error.orphan_snapshot_id)
+                raise
+            session.snapshot_id = _validate_snapshot_id(summary.snapshot_id)
+            self.data_added_bytes += summary.data_added
+            return replace(summary, effective_parent_id=parent)
         # Restic otherwise auto-selects a matching snapshot from another Room.
         force_scan = parent is None or sys.platform.startswith("win")
         args = ["backup", "--json"]
@@ -1109,7 +1281,10 @@ class ResticStore:
         cached = self._snapshot_info.get(snapshot_id)
         if cached is not None:
             return cached
-        _code, output = self._capture(["snapshots", "--json", snapshot_id])
+        if self._save_session is not None:
+            output = b"[" + self._save_session.one("snapshot " + snapshot_id, self._max_capture_bytes) + b"]"
+        else:
+            _code, output = self._capture(["snapshots", "--json", snapshot_id])
         snapshot = parse_snapshot(output, snapshot_id)
         self._snapshot_info[snapshot_id] = snapshot
         return snapshot
@@ -1141,8 +1316,39 @@ class ResticStore:
     def snapshots(self, *, tags: tuple[str, ...] = ()) -> tuple[SnapshotInventoryItem, ...]:
         """Return a bounded, read-only inventory with private fields omitted."""
         self._require_initialized()
-        _code, output = self._capture(["snapshots", "--json", *self._tag_args(tags)])
+        tag_args = self._tag_args(tags)
+        if self._save_session is not None and len(tags) <= 1:
+            output = bytearray(b"[")
+            for item in self._save_session.frames(" ".join(("list", *tags)), self._max_capture_bytes):
+                if len(output) > 1:
+                    output.extend(b",")
+                if len(output) + len(item) + 1 > self._max_capture_bytes:
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                output.extend(item)
+            return parse_snapshot_inventory(bytes(output) + b"]")
+        _code, output = self._capture(["snapshots", "--json", *tag_args])
         return parse_snapshot_inventory(output)
+
+    def _listing(self, snapshot):
+        if self._save_session is not None:
+            lines = self._save_session.frames("ls " + snapshot.snapshot_id, self._max_json_event_bytes)
+            yield from parse_snapshot_entries(
+                lines, snapshot, max_event_bytes=self._max_json_event_bytes, max_entries=self._max_entries,
+            )
+            return
+        with self._process(["ls", "--json", snapshot.snapshot_id]) as process:
+            try:
+                yield from parse_snapshot_entries(
+                    self._read_lines(process), snapshot,
+                    max_event_bytes=self._max_json_event_bytes, max_entries=self._max_entries,
+                )
+            except ResticStoreError:
+                code = process.poll()
+                if code is not None and code != 0:
+                    self._raise_exit(code)
+                self._terminate(process)
+                raise
+            self._raise_exit(self._wait(process))
 
     def entries(
         self, snapshot_id: str, *, expected_tree_id: str | None = None, use_cached_inventory: bool = True,
@@ -1165,24 +1371,10 @@ class ResticStore:
         if expected_tree_id is not None and snapshot.tree_id != expected_tree_id:
             raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
         rows = []
-        with self._process(["ls", "--json", snapshot_id]) as process:
-            try:
-                for row in parse_snapshot_entries(
-                    self._read_lines(process),
-                    snapshot,
-                    max_event_bytes=self._max_json_event_bytes,
-                    max_entries=self._max_entries,
-                ):
-                    rows.append(row)
-                    if row.entry_type != "symlink":
-                        yield row
-            except ResticStoreError:
-                code = process.poll()
-                if code is not None and code != 0:
-                    self._raise_exit(code)
-                self._terminate(process)
-                raise
-            self._raise_exit(self._wait(process))
+        for row in self._listing(snapshot):
+            rows.append(row)
+            if row.entry_type != "symlink":
+                yield row
         trees: dict[str, dict[str, dict[str, Any]]] = {}
         tree_entries = 0
         for index, row in enumerate(rows):
@@ -1192,28 +1384,10 @@ class ResticStore:
             parts = row.path.split("/")
             for depth, name in enumerate(parts):
                 if tree_id not in trees:
-                    _code, output = self._capture(["cat", "blob", tree_id])
-                    tree = _json_object(output, max_event_bytes=self._max_capture_bytes)
-                    nodes = tree.get("nodes")
-                    if not isinstance(nodes, list) or len(nodes) > self._max_entries:
-                        raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-                    tree_entries += len(nodes)
+                    trees[tree_id] = self.tree_nodes(tree_id)
+                    tree_entries += len(trees[tree_id])
                     if tree_entries > self._max_entries:
                         raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-                    by_name = {}
-                    for node in nodes:
-                        if not isinstance(node, dict):
-                            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-                        node_name = node.get("name")
-                        if (
-                            not isinstance(node_name, str) or not node_name
-                            or node_name in {".", ".."} or "/" in node_name
-                            or "\\" in node_name or "\x00" in node_name
-                            or node_name in by_name
-                        ):
-                            raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
-                        by_name[node_name] = node
-                    trees[tree_id] = by_name
                 node = trees[tree_id].get(name)
                 if node is None:
                     raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
@@ -1242,7 +1416,12 @@ class ResticStore:
         """Read and validate one content-addressed Restic directory tree object."""
         self._require_initialized()
         tree_id = _validate_snapshot_id(tree_id)
-        _code, output = self._capture(["cat", "blob", tree_id])
+        if self._save_session is not None:
+            output = self._save_session.one("tree " + tree_id, self._max_capture_bytes)
+            if hashlib.sha256(output).hexdigest() != tree_id:
+                raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+        else:
+            _code, output = self._capture(["cat", "blob", tree_id])
         tree = _json_object(output, max_event_bytes=self._max_capture_bytes)
         nodes = tree.get("nodes")
         if not isinstance(nodes, list) or len(nodes) > self._max_entries:
@@ -1308,22 +1487,29 @@ class ResticStore:
                 raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
             return data
 
-    def bind_exact_reader(self, expected: RepositoryInfo) -> RepositoryInfo:
-        """Defer repository verification to one read using the authenticated binding."""
-        self._ensure_open()
-        if expected.repository_format != SUPPORTED_REPOSITORY_FORMAT:
-            raise ResticStoreError(ResticStoreErrorCode.REPOSITORY_FORMAT)
+    @staticmethod
+    def _verified_reader(*, for_save: bool = False, for_append: bool = False) -> Path | None:
         prefix = Path(sys.prefix)
         directory = "Scripts" if os.name == "nt" else "bin"
         suffix = ".exe" if os.name == "nt" else ""
         executable = prefix / directory / f"josh-room-restic{suffix}"
         try:
             receipt = prefix / "josh-room-restic-reader.json"
+            if for_save and not receipt.exists() and not receipt.is_symlink():
+                return None
             if receipt.stat().st_size > 4096 or receipt.is_symlink() or executable.is_symlink():
                 raise ValueError
             metadata = json.loads(receipt.read_bytes())
             digest = metadata["binary_sha256"]
             if metadata["schema"] != 1 or metadata["restic"] != RESTIC_VERSION or not _REPOSITORY_ID.fullmatch(digest):
+                raise ValueError
+            if for_save and "inspect_protocol" not in metadata:
+                return None
+            if for_save and (metadata["inspect_protocol"] != 1 or not _REPOSITORY_ID.fullmatch(metadata["inspect_sha256"])):
+                raise ValueError
+            if for_append and "append_protocol" not in metadata:
+                return None
+            if for_append and (metadata["append_protocol"] != 1 or not _REPOSITORY_ID.fullmatch(metadata["append_sha256"])):
                 raise ValueError
             with executable.open("rb") as stream:
                 if not 0 < os.fstat(stream.fileno()).st_size <= 64 * 1024 * 1024:
@@ -1332,7 +1518,14 @@ class ResticStore:
                     raise ValueError
         except (OSError, KeyError, ValueError, TypeError):
             raise ResticStoreError(ResticStoreErrorCode.VERSION_MISMATCH) from None
-        self._executable = str(executable)
+        return executable
+
+    def bind_exact_reader(self, expected: RepositoryInfo) -> RepositoryInfo:
+        """Defer repository verification to one read using the authenticated binding."""
+        self._ensure_open()
+        if expected.repository_format != SUPPORTED_REPOSITORY_FORMAT:
+            raise ResticStoreError(ResticStoreErrorCode.REPOSITORY_FORMAT)
+        self._executable = str(self._verified_reader())
         self._read_only = True
         self._repository_info = expected
         self._exact_reader = True
@@ -1345,6 +1538,13 @@ class ResticStore:
         total_bytes = 0
         for raw_id in blob_ids:
             blob_id = _validate_snapshot_id(raw_id)
+            if self._save_session is not None:
+                chunk = self._save_session.one("data " + blob_id, 16 * 1024 * 1024)
+                if hashlib.sha256(chunk).hexdigest() != blob_id:
+                    raise ResticStoreError(ResticStoreErrorCode.INVALID_OUTPUT)
+                file_hash.update(chunk)
+                total_bytes += len(chunk)
+                continue
             chunk_hash = hashlib.sha256()
             with self._process(["cat", "blob", blob_id]) as process:
                 stdout = process.stdout

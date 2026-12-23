@@ -1,0 +1,5 @@
+variant	phase	wall_s	python_s	outside_profile_s	compile_s	import_setup_s	encryption_setup_s	second_backend_s	open_repository_s	backup_s	verify_bytes_s	close_capture_s	cold_restore
+writer	preview	2.41099	1.78803	0.62296	0.63579		0.24575	0.00549	0.72048				passed
+writer	apply	2.53078	1.93026	0.60052	0.61318		0.23725	0.00559	0.72404	0.01800	0.00432	0.00736	passed
+checked	preview	1.91598	1.27905	0.63693	0.07975	0.05394	0.11858	0.00525	0.72671				passed
+checked	apply	2.04759	1.45153	0.59606	0.08113	0.05175	0.11393	0.00545	0.74074	0.02048	0.00398	0.00736	passed

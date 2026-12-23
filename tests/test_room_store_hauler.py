@@ -655,7 +655,9 @@ def test_worker_dispatches_native_adapter_without_docker_local_images(monkeypatc
     "producer, consumer, supported",
     [("v18.19.12", "v18.19.12", True), ("v18.19.12", "v18.20.0", True),
      ("v18.20.0", "v18.20.0", True), ("v18.20.0", "v18.19.12", False),
-     ("v18.19.5", "v18.20.0", False)],
+     ("v18.19.5", "v18.20.0", False), ("v18.19.12", "v18.20.2", True),
+     ("v18.20.0", "v18.20.2", True), ("v18.20.2", "v18.20.2", True),
+     ("v18.20.2", "v18.20.0", False), ("v18.20.1", "v18.20.2", False)],
 )
 def test_worker_acquires_and_verifies_rcc_through_native_jat_adapter(monkeypatch, tmp_path, producer, consumer, supported):
     root = tmp_path / "private-component"

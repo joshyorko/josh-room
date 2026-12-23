@@ -24,8 +24,10 @@ exports.activate = async context => {
     mode: "local-build-fallback",
   };
   const candidateFile = path.join(base, "candidate-runtime.json");
+  let runtimeLabel = "source-Python-fallback-not-immutable-RCC";
   if (fs.existsSync(candidateFile)) {
     const candidate = JSON.parse(fs.readFileSync(candidateFile, "utf8"));
+    runtimeLabel = candidate.runtime;
     runtime = candidateRuntime(candidate, { ...runtime.env, ...candidate.env, JOSH_ROOM_ACCEPTANCE_ROOT: base,
       JOSH_ROOM_EXTENSION_MODE: "1", JOSH_ROOM_EXTENSION_VERSION: target.packageJSON.version });
   }
@@ -120,7 +122,7 @@ exports.activate = async context => {
     }
   }));
   write("ui-driver-ready.json", { state: "PASS", installed_extension: true,
-    runtime: runtime.controllerArtifact ? "unpublished-immutable-RCC-candidate-installed-controller" : "source-Python-fallback-not-immutable-RCC",
+    runtime: runtimeLabel,
     artifact: runtime.controllerArtifact, command: "joshRoom.browseRecoveryPoint",
     activated_runtime_modules_matched: runtimeApis.length, real_secret_storage_cache_seeded: seeded });
 };

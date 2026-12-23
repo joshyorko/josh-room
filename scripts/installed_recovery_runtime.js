@@ -14,7 +14,7 @@ function verifyCandidateReceipt(filename, artifact, read = fs.readFileSync) {
   try { value = JSON.parse(read(filename, "utf8")); } catch { throw new Error("RCC qualification execution receipt missing or invalid"); }
   const digest = value?.artifactDigest ?? value?.artifact_digest;
   const code = value?.exitCode ?? value?.exit_code;
-  if (digest !== artifact || code !== 0) throw new Error("RCC qualification execution receipt artifact or exit mismatch");
+  if (digest !== artifact || code !== 0 || value?.verification?.valid !== true) throw new Error("RCC qualification execution receipt artifact or exit mismatch");
   return { artifact: digest, exit_code: code, verified: true };
 }
 
@@ -25,7 +25,7 @@ function candidateProcessOptions(base, rccHome, controllerRoot, environment) {
       throw new Error("Candidate process paths must remain in the owned fixture");
     }
   }
-  // Match build_controller_artifact.py::_run's successful private consumer.
+  // Match the private environment used by the native shared runtime checks.
   return { cwd: controllerRoot, env: { ...environment, HOME: path.dirname(rccHome),
     MAMBA_ROOT_PREFIX: path.join(rccHome, "mamba"), ROBOCORP_HOME: rccHome, RCC_HOLOTREE_MODE: "private" } };
 }

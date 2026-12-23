@@ -1,2 +1,7 @@
 * text=auto
 *.sh text eol=lf
+vscode-extension/runtime/controller/** text eol=lf
+templates/room/vscode-extension/runtime/controller/** text eol=lf
+vscode-extension/runtime/verify_prefix.py text eol=lf
+templates/room/vscode-extension/runtime/verify_prefix.py text eol=lf
+scripts/controller_crypto_smoke.py text eol=lf

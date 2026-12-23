@@ -1,0 +1,19 @@
+run	version	sidebar	command_count	dimensions_s	status_s	preview_s	recheck_s	apply_s	total_s	approvals	identity_reads	paths	managed_receipts	cold_restore	git_fsck
+1	checked	loaded	2			2.0103		2.21706	4.23321	1	2	50	verified	passed	passed
+2	1.0.9	loaded	5	1.35191	1.56505	3.32286	1.56262	30.79963	38.61726	1	2	50	verified	passed	passed
+3	writer	loaded	2			2.54531		2.88465	5.43737	1	2	50	verified	passed	passed
+4	1.0.9	cold	5	1.29531	1.57841	3.31232	1.61859	31.03244	38.85504	1	2	50	verified	passed	passed
+5	checked	cold	3		0.98562	1.96792		2.07568	5.03959	1	2	50	verified	passed	passed
+6	writer	cold	3		1.51053	2.55586		2.64775	6.72493	1	2	50	verified	passed	passed
+7	writer	loaded	2			2.37381		2.59047	4.97092	1	2	50	verified	passed	passed
+8	checked	loaded	2			1.77619		1.99128	3.77316	1	2	50	verified	passed	passed
+9	1.0.9	loaded	5	1.18403	1.50502	3.16242	1.52961	42.50718	49.89829	1	2	50	verified	passed	passed
+10	writer	cold	3		1.51364	2.54107		2.60451	6.67005	1	2	50	verified	passed	passed
+11	1.0.9	cold	5	1.42859	1.55747	3.32559	1.51407	30.33591	38.17434	1	2	50	verified	passed	passed
+12	checked	cold	3		0.99798	1.96757		2.15454	5.13039	1	2	50	verified	passed	passed
+13	1.0.9	loaded	5	1.31143	1.54989	3.26351	1.51976	30.2176	37.87352	1	2	50	verified	passed	passed
+14	writer	loaded	2			2.51293		2.73609	5.25881	1	2	50	verified	passed	passed
+15	checked	loaded	2			1.80209		2.05939	3.8677	1	2	50	verified	passed	passed
+16	checked	cold	3		0.95781	1.85245		2.03948	4.85991	1	2	50	verified	passed	passed
+17	writer	cold	3		1.47427	2.40727		2.57636	6.46642	1	2	50	verified	passed	passed
+18	1.0.9	cold	5	1.24595	1.53531	3.26942	1.52776	30.3176	37.90792	1	2	50	verified	passed	passed

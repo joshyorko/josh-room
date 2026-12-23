@@ -34,6 +34,7 @@ from .auth import (
     runtime_capabilities,
     runtime_session_state,
     start_oauth_session,
+    verify_keyset_identity,
     wait_oauth_session,
 )
 from .cancellation import CLICancelled, sigterm_cancellation
@@ -1972,13 +1973,19 @@ def dispatch(args, instance: Path) -> dict:
             dimension = _effective_dimension(args)
             if dimension is None or dimension.provider not in ('minio', 's3', 'r2'):
                 raise ValueError('composition requires an explicit provider Dimension')
+            material = getattr(args, '_selected_encryption_material', None)
+            if material is not None and dimension.provider in ("minio", "s3") and args.composition_command in (
+                "plan-child-save", "save-child", "plan-whole-catalog-save", "save-whole-catalog",
+            ):
+                # Check the live keyset in both phases even with a valid cached identity.
+                verify_keyset_identity(dimension, material.keyset)
             encoded = getattr(args, 'component_options', None)
             options = _composition_component_options(encoded) if encoded is not None else None
             try:
                 with provider_runtime(
                     instance,
                     dimension,
-                    getattr(args, '_selected_encryption_material', None),
+                    material,
                     args.namespace,
                     capture_workspace=getattr(args, 'workspace', None),
                 ) as (authority, factory, private):
@@ -2135,10 +2142,10 @@ def dispatch(args, instance: Path) -> dict:
             return {"ok": True, "state": "generated"}
         config = private_config() or {}
         dimension = DimensionRegistry(config).select(args.dimension)
+        if args.encryption_command == "status" and dimension.provider == "r2":
+            return {"ok": True, **encryption_status(dimension, None)}
         backend = _backend(dimension.provider, instance, dimension.dimension_id)
         if args.encryption_command == "status":
-            from .auth import encryption_status
-
             return {"ok": True, **encryption_status(dimension, backend)}
         if args.encryption_command == "initialize":
             if dimension.provider not in {"minio", "s3"}:

@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 import yaml
+from shared_runtime_fixtures import consumers
 
 from scripts.release_staging import (
     ACTIONS_RUNTIME_FILE,
@@ -49,22 +50,7 @@ NODE_RUNTIME = {
         "image_version": "20261020.1.0",
     },
 }
-RUNTIME = {
-    "rcc": {"version": "v18.19.6"},
-    "controller": {"environment_artifacts": {
-        "linux-x64": {"digest": "sha256:" + "1" * 64, "archive": {"sha256": "2" * 64, "size": 12}},
-        "win32-x64": {"digest": "sha256:" + "3" * 64, "archive": {"sha256": "4" * 64, "size": 34}},
-    }},
-    "jat": {"git_sha": "b" * 40, "release_tag": "v0.1.12-jat-runtime", "rcc": {"version": "v18.19.6"}, "environment_artifacts": {
-        "linux-x64": {"digest": "sha256:" + "5" * 64, "archive": {"sha256": "6" * 64, "size": 56}},
-        "win32-x64": {"digest": "sha256:" + "7" * 64, "archive": {"sha256": "8" * 64, "size": 78}},
-    }},
-}
-LOCK = {
-    "rcc": {"source_sha": "c" * 40},
-    "controller": {"release_tag": "controller-candidate"},
-    "jat": {"rcc": {"source_sha": "c" * 40}},
-}
+RUNTIME, LOCK = consumers()
 CHECKS = {
     "source_sha": SOURCE_SHA,
     "workflow": {
@@ -116,10 +102,10 @@ def _draft(tag, sha, assets):
 def test_runtime_identity_keeps_both_platform_artifact_digests():
     value = runtime_identity(RUNTIME, LOCK)
 
-    assert value["controller"]["rcc_version"] == "v18.19.6"
-    assert value["jat"]["rcc_version"] == "v18.19.6"
+    assert value["rcc"] == {"version": RUNTIME["rcc"]["version"], "source_sha": RUNTIME["rcc"]["source_sha"]}
+    assert value["controller"] == RUNTIME["controller"]
     assert value["jat"]["release_tag"] == "v0.1.12-jat-runtime"
-    assert set(value["controller"]["platforms"]) == {"linux-x64", "win32-x64"}
+    assert "platforms" not in value["controller"]
     assert set(value["jat"]["platforms"]) == {"linux-x64", "win32-x64"}
 
 

@@ -1,0 +1,13 @@
+run	version	sidebar	command_count	dimensions_s	status_s	preview_s	recheck_s	apply_s	total_s	approvals	identity_reads	paths	managed_receipts	cold_restore	git_fsck
+1	candidate	loaded	2			2.46941		2.76656	5.2443	1	2	50	verified	passed	passed
+2	1.0.9	loaded	5	1.27647	1.57539	3.29161	1.5023	30.53418	38.19202	1	2	50	verified	passed	passed
+3	candidate	cold	3		1.55941	2.4165		3.24271	7.2269	1	2	50	verified	passed	passed
+4	1.0.9	cold	5	1.18176	1.4877	3.28101	1.46605	30.30434	37.7323	1	2	50	verified	passed	passed
+5	1.0.9	cold	5	1.1924	1.4576	3.31756	1.61784	30.32005	37.92187	1	2	50	verified	passed	passed
+6	candidate	cold	3		1.52123	2.5363		2.64028	6.70966	1	2	50	verified	passed	passed
+7	1.0.9	loaded	5	1.32229	1.51353	3.17814	1.51007	29.66904	37.20512	1	2	50	verified	passed	passed
+8	candidate	loaded	2			2.36897		2.54137	4.91551	1	2	50	verified	passed	passed
+9	1.0.9	loaded	5	1.2626	1.52264	3.28908	1.55298	29.69061	37.3291	1	2	50	verified	passed	passed
+10	candidate	loaded	2			2.36282		2.62305	4.99118	1	2	50	verified	passed	passed
+11	1.0.9	cold	5	1.35073	1.50349	3.12305	1.49875	28.54904	36.03563	1	2	50	verified	passed	passed
+12	candidate	cold	3		1.43388	2.39507		2.55845	6.39572	1	2	50	verified	passed	passed

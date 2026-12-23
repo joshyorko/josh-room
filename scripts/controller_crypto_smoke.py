@@ -11,7 +11,12 @@ from pathlib import Path
 
 from josh_room.crypto import _managed_executable, decrypt_file, encrypt_file
 from josh_room.private_paths import protect_private_file
-from josh_room.restic_store import RepositoryInfo, ResticStore, ResticStoreError
+from josh_room.restic_store import (
+    ChildCapture,
+    RepositoryInfo,
+    ResticStore,
+    ResticStoreError,
+)
 
 
 def _restic_reader_smoke(root: Path, payload: bytes) -> None:
@@ -57,6 +62,58 @@ def _restic_reader_smoke(root: Path, payload: bytes) -> None:
                 continue
             raise RuntimeError("artifact Restic reader admitted an invalid recovery request")
 
+    with ResticStore(repository=repository, cache_dir=root / "cache", password_file=password, executable=str(tool)) as store:
+        if store.open_for_save(expected.repository_id) != expected or store._save_session is None:
+            raise RuntimeError("artifact did not open its bound Save reader")
+        if store.snapshot(snapshot).tree_id != tree or store.snapshots(tags=("missing",)):
+            raise RuntimeError("artifact Save reader returned unexpected snapshot metadata")
+        paths = {entry.path for entry in store.entries(snapshot, expected_tree_id=tree)}
+        if "ordinary.txt" not in paths or "directory" not in paths:
+            raise RuntimeError("artifact Save reader returned incomplete inventory")
+        blobs = store.tree_nodes(tree)["ordinary.txt"]["content"]
+        if store.verify_file_blobs(blobs) != (len(payload), hashlib.sha256(payload).hexdigest()):
+            raise RuntimeError("artifact Save reader returned unexpected bytes")
+
+    for repo_id, request in (
+        ("0" * 64, b"config\n"),
+        (expected.repository_id, b"snapshot latest\n"),
+        (expected.repository_id, b"backup excludes-" + b"d" * 32 + b"\n"),
+    ):
+        refused = subprocess.run(
+            [str(tool), "--repo", str(repository), "--password-file", str(password), "--no-cache",
+             "room-inspect", repo_id],
+            input=request, capture_output=True, timeout=45, check=False,
+        )
+        if not refused.returncode or refused.stdout:
+            raise RuntimeError("artifact Save reader admitted an unbound request")
+
+    if sys.platform == "linux":
+        private = root / "capture"
+        private.mkdir(mode=0o700)
+        exclusions = private / ("excludes-" + "d" * 32)
+        exclusions.write_text("local-only.txt\n")
+        (workspace / "local-only.txt").write_text("excluded")
+        changed = payload + b"-edited"
+        (workspace / "ordinary.txt").write_bytes(changed)
+        binding = ChildCapture(workspace.resolve(), private.resolve(), snapshot, "composition:jat-" + "a" * 32)
+        with ResticStore(repository=repository, cache_dir=root / "cache", password_file=password, executable=str(tool)) as store:
+            store.open_for_save(expected.repository_id, capture=binding)
+            if store._save_session is None or store._save_session.capture != binding:
+                raise RuntimeError("artifact did not bind its child capture session")
+            if store.snapshot(snapshot).tree_id != tree or store.snapshots(tags=(binding.tag,)):
+                raise RuntimeError("artifact child capture found unexpected history")
+            saved = store.backup(workspace, parent=snapshot, excludes=exclusions,
+                                 tags=(binding.tag,), skip_if_unchanged=False)
+            point = store.snapshot(saved.snapshot_id)
+            nodes = store.tree_nodes(point.tree_id)
+            if point.parent_snapshot_id != snapshot or "local-only.txt" in nodes:
+                raise RuntimeError("artifact child capture lost its lineage or exclusions")
+            if store.verify_file_blobs(nodes["ordinary.txt"]["content"]) != (len(changed), hashlib.sha256(changed).hexdigest()):
+                raise RuntimeError("artifact child capture returned unexpected bytes")
+            store.finish_child_capture()
+        if run("dump", saved.snapshot_id, "/ordinary.txt") != changed:
+            raise RuntimeError("artifact could not recover the committed child in a fresh process")
+
 
 def _recipient(keygen: Path, identity: Path) -> str:
     created = subprocess.run(
@@ -79,7 +136,26 @@ def _recipient(keygen: Path, identity: Path) -> str:
     return derived.stdout.strip()
 
 
+def _startup_smoke() -> None:
+    from josh_room.controller_startup import use_managed_bytecode
+
+    use_managed_bytecode()
+    import boto3
+
+    from josh_room import cli, composition_updates
+
+    for module in (cli, composition_updates):
+        if Path(module.__file__).resolve().parent != Path(os.environ["JOSH_ROOM_CONTROLLER_ROOT"]).resolve() / "josh_room":
+            raise RuntimeError("controller did not load from the installed extension")
+    loader = boto3.__loader__
+    if type(loader).__name__ != "CheckedSource":
+        raise RuntimeError("shared environment did not select prepared imports")
+    loader.get_data(boto3.__cached__)  # Require an entry for this exact source.
+
+
 def main() -> int:
+    if os.environ.get("JOSH_ROOM_VERIFY_STARTUP") == "1":
+        _startup_smoke()
     age = _managed_executable("age")
     keygen = _managed_executable("age-keygen")
     payload = b"josh-room-controller-managed-age-smoke\n"

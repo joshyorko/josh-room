@@ -6,8 +6,14 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import sys
 from pathlib import Path
 from typing import Any
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from scripts.jat_runtime_candidate import _shared_tools
+from scripts.qualify_shared_runtime import controller_pin
+from scripts.rcc_maintenance import RATTLER_TAGS
 
 CI_REQUIRED_CHECKS = frozenset(
     {
@@ -173,20 +179,16 @@ def validate_runtime_compatibility(runtime: dict[str, Any], release_lock: dict[s
     release_lock = _object(release_lock, "release lock")
     controller_rcc = _object(runtime.get("rcc"), "controller RCC pin")
     jat = _object(runtime.get("jat"), "JAT runtime pin")
-    jat_rcc = _object(jat.get("rcc"), "JAT RCC pin")
     controller_version = controller_rcc.get("version")
-    jat_version = jat_rcc.get("version")
-    if controller_version != jat_version:
-        raise ValueError("controller and JAT RCC pins are not paired")
-
-    controller_platforms = _object(controller_rcc.get("platforms"), "controller RCC platforms")
-    jat_platforms = _object(jat_rcc.get("platforms"), "JAT RCC platforms")
-    if set(controller_platforms) != set(PLATFORMS) or jat_platforms != controller_platforms:
-        raise ValueError("controller and JAT RCC platform pins are not paired")
+    controller_platforms = _object(controller_rcc.get("platforms"), "shared RCC platforms")
+    if set(controller_platforms) != set(PLATFORMS) or "rcc" in jat or "environment_artifact" in jat:
+        raise ValueError("one shared RCC and one JAT artifact per platform are required")
     for platform, expected_asset in (("linux-x64", "rcc-linux64"), ("win32-x64", "rcc-windows64.exe")):
         pin = _object(controller_platforms.get(platform), f"controller RCC {platform}")
         _sha(pin.get("sha256"), f"controller RCC {platform} checksum")
-        if pin.get("asset") != expected_asset:
+        if (pin.get("asset") != expected_asset
+                or pin.get("url") != f"https://github.com/joshyorko/rcc/releases/download/{controller_version}/{expected_asset}"
+                or type(pin.get("size")) is not int or pin["size"] < 1):
             raise ValueError(f"controller RCC {platform} asset is unexpected")
     lock_rcc = _object(release_lock.get("rcc"), "release-lock RCC pin")
     if lock_rcc.get("version") != controller_version or lock_rcc.get("platforms") != controller_platforms:
@@ -195,51 +197,15 @@ def validate_runtime_compatibility(runtime: dict[str, Any], release_lock: dict[s
     if not isinstance(rcc_source_sha, str) or not SOURCE_SHA.fullmatch(rcc_source_sha):
         raise ValueError("release-lock RCC pin has no exact source commit")
     lock_jat = _object(release_lock.get("jat"), "release-lock JAT pin")
-    lock_jat_rcc = _object(lock_jat.get("rcc"), "release-lock JAT RCC pin")
-    if lock_jat_rcc.get("version") != jat_version or lock_jat_rcc.get("platforms") != jat_platforms:
-        raise ValueError("release-lock JAT RCC pins differ from the runtime manifest")
-    jat_rcc_source_sha = jat_rcc.get("source_sha")
-    if not isinstance(jat_rcc_source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", jat_rcc_source_sha):
-        raise ValueError("JAT RCC pin has no exact verified RCC source commit")
-    if jat_rcc_source_sha != rcc_source_sha or lock_jat_rcc.get("source_sha") != rcc_source_sha:
-        raise ValueError("controller and JAT RCC receipts do not identify the same source commit")
-
-    controller = _object(runtime.get("controller"), "controller artifact pins")
-    controller_artifacts = _object(controller.get("environment_artifacts"), "controller platform artifacts")
-    lock_controller = _object(release_lock.get("controller"), "release-lock controller artifacts")
-    lock_controller_platforms = _object(lock_controller.get("platforms"), "release-lock controller platforms")
-    controller_source_sha = lock_controller.get("source_sha")
-    if not isinstance(controller_source_sha, str) or not SOURCE_SHA.fullmatch(controller_source_sha):
-        raise ValueError("release-lock controller artifacts have no exact source commit")
-    if lock_controller.get("rcc_version") != controller_version or lock_controller.get("rcc_source_sha") != rcc_source_sha:
-        raise ValueError("release-lock controller artifacts differ from the paired RCC runtime")
-    if set(controller_artifacts) != set(PLATFORMS) or set(lock_controller_platforms) != set(PLATFORMS):
-        raise ValueError("controller artifacts are missing a supported platform")
-    for platform in PLATFORMS:
-        artifact = _object(controller_artifacts[platform], f"controller artifact {platform}")
-        locked = _object(lock_controller_platforms[platform], f"release-lock controller {platform}")
-        _sha(artifact.get("digest"), f"controller {platform} artifact digest", prefixed=True)
-        _sha(artifact.get("specification_digest"), f"controller {platform} specification digest", prefixed=True)
-        if artifact.get("source_sha") != controller_source_sha:
-            raise ValueError(f"controller {platform} artifact source differs from the release lock")
-        if artifact.get("rcc_version") != controller_version:
-            raise ValueError(f"controller {platform} artifact RCC version differs from the paired runtime")
-        if artifact.get("rcc_sha256") != controller_platforms[platform].get("sha256"):
-            raise ValueError(f"controller {platform} artifact RCC checksum differs from the runtime pin")
-        archive = _object(artifact.get("archive"), f"controller {platform} archive")
-        expected_asset = "josh-room-controller-linux-amd64.rcca" if platform == "linux-x64" else "josh-room-controller-windows-amd64.rcca"
-        expected_url = (
-            f"https://github.com/joshyorko/josh-room/releases/download/"
-            f"{lock_controller.get('release_tag')}/{expected_asset}"
-        )
-        if archive.get("asset") != expected_asset or archive.get("url") != expected_url:
-            raise ValueError(f"controller {platform} archive URL is not bound to its release tag")
-        _check_archive(artifact, locked, f"controller {platform}")
-        if (
-            artifact.get("digest") != locked.get("artifact_digest")
-            or artifact.get("specification_digest") != locked.get("specification_digest")
-        ):
-            raise ValueError(f"controller {platform} digests differ from the release lock")
+    if (controller_version != "v18.20.2" or controller_rcc.get("source_sha") != rcc_source_sha
+            or RATTLER_TAGS[controller_version] != rcc_source_sha
+            or "rcc" in lock_jat or "environment_artifact" in lock_jat):
+        raise ValueError("shared environment RCC source differs from the approved release")
+    controller = _object(runtime.get("controller"), "installed controller source")
+    if controller.keys() != {"source_sha256", "probe_sha256"} or controller != release_lock.get("controller"):
+        raise ValueError("controller source differs from the release lock")
+    controller_source = _sha(controller["source_sha256"], "controller source checksum")
+    _sha(controller["probe_sha256"], "runtime verifier checksum")
 
     jat_artifacts = _object(jat.get("environment_artifacts"), "JAT platform artifacts")
     lock_jat_artifacts = _object(lock_jat.get("environment_artifacts"), "release-lock JAT platform artifacts")
@@ -251,11 +217,13 @@ def validate_runtime_compatibility(runtime: dict[str, Any], release_lock: dict[s
         _sha(artifact.get("digest"), f"JAT {platform} artifact digest", prefixed=True)
         _sha(artifact.get("specification_digest"), f"JAT {platform} specification digest", prefixed=True)
         archive = _object(artifact.get("archive"), f"JAT {platform} archive")
-        if not isinstance(archive.get("url"), str) or not archive["url"].startswith(
-            "https://github.com/joshyorko/josh-all-the-things/releases/download/"
-        ):
-            raise ValueError(f"JAT {platform} archive URL is outside its producer repository")
-        if artifact.get("rcc_version") != jat_version or artifact.get("rcc_source_sha") != jat_rcc_source_sha:
+        expected_asset = f"jat-runtime-{lock_platform.replace('_', '-')}.rcca"
+        expected_url = f"https://github.com/joshyorko/josh-all-the-things/releases/download/{jat.get('release_tag')}/{expected_asset}"
+        if archive.get("asset") != expected_asset or archive.get("url") != expected_url:
+            raise ValueError(f"JAT {platform} archive is outside the pinned producer release")
+        if _shared_tools(artifact.get("verified_shared_runtime"), platform) != locked.get("verified_shared_runtime"):
+            raise ValueError(f"JAT {platform} native tool receipt differs from release lock")
+        if artifact.get("rcc_version") != controller_version or artifact.get("rcc_source_sha") != rcc_source_sha:
             raise ValueError(f"JAT {platform} artifact receipt is not bound to the paired RCC runtime")
         _check_archive(artifact, locked, f"JAT {platform}")
         if (
@@ -263,25 +231,12 @@ def validate_runtime_compatibility(runtime: dict[str, Any], release_lock: dict[s
             or artifact.get("specification_digest") != locked.get("rcc_specification_digest")
         ):
             raise ValueError(f"JAT {platform} digests differ from the release lock")
-        if locked.get("rcc_version") != jat_version or locked.get("rcc_source_sha") != jat_rcc_source_sha:
+        if locked.get("rcc_version") != controller_version or locked.get("rcc_source_sha") != rcc_source_sha:
             raise ValueError(f"release-lock JAT {platform} RCC source differs from its receipt")
     if jat.get("release_tag") != lock_jat.get("release_tag"):
         raise ValueError("JAT runtime release tag differs from the release lock")
-    primary_lock = _object(lock_jat.get("environment_artifact"), "release-lock selected JAT artifact")
-    linux_artifact = jat_artifacts["linux-x64"]
-    if (
-        primary_lock.get("release_tag") != jat.get("release_tag")
-        or primary_lock.get("rcc_version") != jat_version
-        or primary_lock.get("rcc_source_sha") != jat_rcc_source_sha
-        or primary_lock.get("archive_url") != linux_artifact["archive"].get("url")
-        or primary_lock.get("archive_sha256") != linux_artifact["archive"].get("sha256")
-        or primary_lock.get("archive_size") != linux_artifact["archive"].get("size")
-        or primary_lock.get("rcc_artifact_digest") != linux_artifact.get("digest")
-        or primary_lock.get("rcc_specification_digest") != linux_artifact.get("specification_digest")
-    ):
-        raise ValueError("release-lock selected JAT artifact differs from the Linux receipt")
-    if jat.get("environment_artifact") != jat_artifacts["linux-x64"]:
-        raise ValueError("the selected JAT artifact does not match the Linux platform pin")
+    if lock_jat.get("producer_workflow_run") != jat.get("producer_workflow_run"):
+        raise ValueError("JAT workflow provenance differs from the release lock")
     if lock_jat.get("git_sha") != jat.get("git_sha"):
         raise ValueError("JAT source SHA differs from the release lock")
     jat_source_sha = jat.get("git_sha")
@@ -297,13 +252,16 @@ def validate_runtime_compatibility(runtime: dict[str, Any], release_lock: dict[s
     ):
         raise ValueError("JAT source archive is not bound to the pinned producer commit")
     _sha(source_archive.get("sha256"), "JAT source archive checksum")
+    _sha(source_archive.get("tree_sha256"), "JAT extracted source checksum")
+    if source_archive != lock_jat.get("source_archive"):
+        raise ValueError("JAT source archive differs from the release lock")
     if type(source_archive.get("size")) is not int or source_archive["size"] < 1:
         raise ValueError("JAT source archive has no valid size")
 
     return {
         "rcc_version": controller_version,
         "rcc_source_sha": rcc_source_sha,
-        "controller_source_sha": controller_source_sha,
+        "controller_source_sha256": controller_source,
         "jat_source_sha": jat_source_sha,
         "platforms": sorted(PLATFORMS),
     }
@@ -313,51 +271,26 @@ def validate_release_assets(
     runtime: dict[str, Any],
     release_lock: dict[str, Any],
     *,
-    controller_release: dict[str, Any],
     jat_release: dict[str, Any],
-    controller_tag_sha: str,
     jat_tag_sha: str,
 ) -> dict[str, Any]:
     """Bind public artifact metadata to the exact digests in the release lock."""
     validate_runtime_compatibility(runtime, release_lock)
-    releases = {
-        "controller": (controller_release, release_lock["controller"].get("release_tag")),
-        "jat": (jat_release, release_lock["jat"]["environment_artifact"].get("release_tag")),
-    }
-    expected_tag_shas = {
-        "controller": release_lock["controller"].get("source_sha"),
-        "jat": release_lock["jat"].get("git_sha"),
-    }
-    observed_tag_shas = {"controller": controller_tag_sha, "jat": jat_tag_sha}
-    for label, (release_value, expected_tag) in releases.items():
-        release = _object(release_value, f"{label} release metadata")
-        if release.get("draft") is not False or release.get("prerelease") is not True:
-            raise ValueError(f"{label} artifact release is not a published prerelease")
-        if release.get("tag_name") != expected_tag:
-            raise ValueError(f"{label} artifact release tag differs from the release lock")
-        if observed_tag_shas[label] != expected_tag_shas[label]:
-            raise ValueError(f"{label} release tag target differs from its locked source commit")
-        assets = _asset_index(release, label)
-        if label == "controller":
-            expected = {
-                platform: _object(runtime["controller"]["environment_artifacts"][platform], f"controller {platform}")["archive"]
-                for platform in PLATFORMS
-            }
-        else:
-            expected = {
-                platform: _object(runtime["jat"]["environment_artifacts"][platform], f"JAT {platform}")["archive"]
-                for platform in PLATFORMS
-            }
-        for platform, archive in expected.items():
-            archive = _object(archive, f"{label} {platform} archive")
-            asset = assets.get(archive.get("asset"))
-            if asset is None:
-                raise ValueError(f"{label} release is missing {platform} archive asset")
-            if asset.get("browser_download_url") != archive.get("url"):
-                raise ValueError(f"{label} release {platform} archive URL differs from the runtime pin")
-            if asset.get("digest") != f"sha256:{archive.get('sha256')}" or asset.get("size") != archive.get("size"):
-                raise ValueError(f"{label} release {platform} archive differs from the release lock")
-    return {"controller_release": releases["controller"][1], "jat_release": releases["jat"][1]}
+    tag = release_lock["jat"]["release_tag"]
+    if jat_release.get("draft") is not False or jat_release.get("prerelease") is not True:
+        raise ValueError("JAT artifact release is not a published prerelease")
+    if jat_release.get("tag_name") != tag or jat_tag_sha != release_lock["jat"]["git_sha"]:
+        raise ValueError("JAT release tag target differs from its locked source commit")
+    assets = _asset_index(jat_release, "JAT")
+    for platform in PLATFORMS:
+        archive = runtime["jat"]["environment_artifacts"][platform]["archive"]
+        asset = assets.get(archive["asset"])
+        if asset is None:
+            raise ValueError(f"JAT release is missing {platform} archive asset")
+        if (asset.get("browser_download_url") != archive["url"]
+                or asset.get("digest") != f"sha256:{archive['sha256']}" or asset.get("size") != archive["size"]):
+            raise ValueError(f"JAT release {platform} archive differs from the release lock")
+    return {"jat_release": tag}
 
 
 def _asset_index(release: dict[str, Any], label: str) -> dict[str, dict[str, Any]]:
@@ -418,9 +351,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--expected-branch", default="main")
     parser.add_argument("--runtime", type=Path, required=True)
     parser.add_argument("--release-lock", type=Path, required=True)
-    parser.add_argument("--controller-release", type=Path)
     parser.add_argument("--jat-release", type=Path)
-    parser.add_argument("--controller-tag-sha")
     parser.add_argument("--jat-tag-sha")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
@@ -439,16 +370,16 @@ def main(argv: list[str] | None = None) -> int:
         runtime_report = validate_runtime_compatibility(runtime, lock)
         report.update(check_report)
         report.update(runtime_report)
-        release_args = (args.controller_release, args.jat_release, args.controller_tag_sha, args.jat_tag_sha)
+        if controller_pin(args.runtime.parent) != runtime["controller"]:
+            raise ValueError("installed controller source changed since qualification")
+        release_args = (args.jat_release, args.jat_tag_sha)
         if any(release_args) and not all(release_args):
-            raise ValueError("controller/JAT release metadata and exact tag commits must be checked together")
+            raise ValueError("JAT release metadata and exact tag commit must be checked together")
         if all(release_args):
             report.update(validate_release_assets(
                 runtime,
                 lock,
-                controller_release=_load(args.controller_release),
                 jat_release=_load(args.jat_release),
-                controller_tag_sha=args.controller_tag_sha,
                 jat_tag_sha=args.jat_tag_sha,
             ))
         report["status"] = "PASS"

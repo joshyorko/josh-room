@@ -157,12 +157,24 @@ receipt action in a Save notification.
 
 `fixture/cold_restore` consumes that exact receipt, restores the parent through
 normal managed CLI into an absent destination and records absent children.
-`open_cold_parent` navigates the editor fixture there. Use the installed
-`joshRoom.enterChild` command and observed path, then `fixture/verify_child`
+`open_cold_parent` navigates the editor fixture there. Select **Choose child
+Rooms**, check the observed child, review the folder and select **Restore**.
+Then `fixture/verify_child`
 corroborates the exact pin, README bytes, Git HEAD/index/status/fsck, unchanged source README and Git state, and
 absent sibling. Parent CLI restore and fixture navigation are not native parent
 cold-discovery UI proof. Current child paths are taken from the authenticated
 saved manifest, not assumed from a requested chooser path.
+
+For a child Save mission, `fixture/split_seed` assigns Git project `a` to
+the child and leaves `b` local. `fixture/child_baseline` restores the parent
+and checks both folders are absent. Complete the installed restore above,
+then use `open_verified_child` and `edit_verified_child` to change and save
+the verified README in the editor. Run **Josh Room: Save Room**, keep saved components,
+compare the displayed baseline with the hydration receipt and approve
+**Save child Room**. After `child_save_ack`, run `fixture/child_verify` to
+restore the new snapshot in a fresh destination and check the edit, Git
+state, original source, omitted sibling and unchanged parent pin. A green
+robot exit by itself cannot establish these postconditions.
 
 ## Reproduction and checks
 

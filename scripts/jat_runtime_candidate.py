@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import os
 import re
+import tarfile
 import urllib.request
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -174,6 +176,59 @@ def _validate_receipt_gates(receipt: dict[str, Any], label: str) -> None:
         raise ValueError(f"{label} contains a failing JAT task qualification")
 
 
+def source_digest(files: dict[str, bytes]) -> str:
+    """Match runtime.js sourceDigest over unmodified source bytes and POSIX names."""
+    digest = hashlib.sha256()
+    for name, data in sorted(files.items()):
+        digest.update(name.encode() + b"\0" + hashlib.sha256(data).digest())
+    return digest.hexdigest()
+
+
+def source_archive_digest(data: bytes) -> str:
+    files = {}
+    roots = set()
+    with tarfile.open(fileobj=io.BytesIO(data), mode="r:gz") as archive:
+        for entry in archive:
+            path = PurePosixPath(entry.name)
+            if path.is_absolute() or ".." in path.parts or "\\" in entry.name or not path.parts:
+                raise ValueError("unsafe JAT source archive path")
+            roots.add(path.parts[0])
+            if entry.isdir():
+                continue
+            relative = PurePosixPath(*path.parts[1:])
+            name = relative.as_posix()
+            if not entry.isfile() or not relative.parts or name in files or len(roots) != 1:
+                raise ValueError("invalid JAT source archive entry")
+            if (relative.parts[0] in {"src", "scripts", "runtime"}
+                    or len(relative.parts) == 1 and relative.suffix in {".yaml", ".py"}):
+                if "__pycache__" in relative.parts or name.endswith(".pyc"):
+                    raise ValueError("unexpected bytecode in JAT source")
+                files[name] = archive.extractfile(entry).read()
+    if not {"robot.yaml", "conda.yaml", "src/jat/cli.py", "runtime/rcc.json"} <= files.keys():
+        raise ValueError("required JAT runtime sources are missing")
+    return source_digest(files)
+
+
+def _shared_tools(value: Any, platform: str) -> dict[str, Any]:
+    tools = _object(value, f"{platform} shared runtime")
+    windows = platform == "win32-x64"
+    expected = {
+        "protocol": 1, "age": "1.3.1", "restic": "0.19.1",
+        "python": "3.13.11", "boto3": "1.43.82", "zstandard": "0.25.0",
+        "verified_writer": "restic-backup" if windows else "room-append-v1",
+    }
+    if type(tools.get("protocol")) is not int or any(tools.get(k) != v for k, v in expected.items()):
+        raise ValueError(f"{platform} shared runtime does not meet the controller contract")
+    for tool in ("age", "age_keygen", "reader", "restic"):
+        _validate_digest(tools.get(tool + "_sha256"), f"{platform} shared {tool}")
+    if windows:
+        if "imports_sha256" not in tools or tools["imports_sha256"] is not None:
+            raise ValueError("unexpected Windows checked imports")
+    else:
+        _validate_digest(tools.get("imports_sha256"), f"{platform} shared checked imports")
+    return tools
+
+
 def verify_release(
     release: dict[str, Any],
     *,
@@ -200,9 +255,9 @@ def verify_release(
     rcc_version = expected_rcc.get("version")
     rcc_source_sha = expected_rcc.get("source_sha")
     rcc_platforms = _object(expected_rcc.get("platforms"), "RCC platform pins")
-    if not isinstance(rcc_version, str) or not re.fullmatch(r"v18\.(?:19\.\d+|20\.0)", rcc_version):
+    if rcc_version != "v18.20.2":
         raise ValueError("RCC candidate version is outside the approved release allowlist")
-    if not isinstance(rcc_source_sha, str) or not re.fullmatch(r"[0-9a-f]{40}", rcc_source_sha):
+    if rcc_source_sha != "ba834191c7e408fc37700f675c841e03222cec35":
         raise ValueError("RCC candidate has no exact source commit")
     if set(rcc_platforms) != set(PLATFORMS):
         raise ValueError("RCC candidate does not contain both supported platforms")
@@ -247,6 +302,9 @@ def verify_release(
             raise ValueError(f"{platform} JAT receipt RCC provenance differs from the verified RCC candidate")
 
         _validate_receipt_gates(receipt, platform)
+        tools = _shared_tools(receipt.get("verified_shared_runtime"), platform)
+        if receipt.get("hauler_version") != "v2.2.0" or provenance.get("hauler_version") != receipt["hauler_version"]:
+            raise ValueError(f"{platform} Hauler version does not match the shared runtime")
         artifact_digest = _validate_digest(receipt.get("artifact_digest"), f"{platform} artifact digest", prefixed=True)
         specification_digest = _validate_digest(receipt.get("specification_digest"), f"{platform} specification digest", prefixed=True)
         receipt_archive = _object(receipt.get("archive"), f"{platform} archive receipt")
@@ -269,12 +327,16 @@ def verify_release(
             or provenance_archive.get("size") != archive_size
             or provenance_platform.get("artifact_digest") != artifact_digest
             or provenance_platform.get("specification_digest") != specification_digest
+            or provenance_platform.get("rcc_source") != rcc_source
+            or provenance_platform.get("verified_shared_runtime") != tools
+            or provenance_platform.get("freeze") != f"environment_{details['receipt_platform']}_freeze.yaml"
         ):
             raise ValueError(f"{platform} JAT provenance does not match its receipt")
 
         environment_artifacts[platform] = {
             "digest": artifact_digest,
             "specification_digest": specification_digest,
+            "verified_shared_runtime": tools,
             "archive": {
                 "asset": details["release_archive"],
                 "url": f"https://github.com/{JAT_OWNER}/{JAT_REPO}/releases/download/{tag}/{details['release_archive']}",
@@ -283,6 +345,7 @@ def verify_release(
             },
         }
 
+    source_archive["tree_sha256"] = source_archive_digest(source_archive_payload)
     return {
         "repository": f"https://github.com/{JAT_OWNER}/{JAT_REPO}",
         "release_tag": tag,
@@ -291,7 +354,6 @@ def verify_release(
         "rcc_version": rcc_version,
         "rcc_source_sha": rcc_source_sha,
         "rcc_platforms": rcc_platforms,
-        "environment_artifact": environment_artifacts["linux-x64"],
         "environment_artifacts": environment_artifacts,
         "workflow_run": provenance["workflow_run"],
     }
@@ -316,6 +378,7 @@ def validate_candidate(candidate: dict[str, Any], *, expected_rcc: dict[str, Any
     if any(source_archive.get(key) != value for key, value in expected_source_archive.items()):
         raise ValueError("JAT source archive is not bound to the verified producer commit")
     _validate_digest(source_archive.get("sha256"), "JAT source archive SHA256")
+    _validate_digest(source_archive.get("tree_sha256"), "JAT source tree SHA256")
     if type(source_archive.get("size")) is not int or source_archive["size"] < 1:
         raise ValueError("JAT source archive has an invalid size")
     if candidate.get("rcc_version") != expected_rcc.get("version"):
@@ -329,6 +392,7 @@ def validate_candidate(candidate: dict[str, Any], *, expected_rcc: dict[str, Any
         raise ValueError("JAT runtime candidate is missing a supported platform")
     for platform, details in PLATFORMS.items():
         artifact = _object(artifacts[platform], f"JAT {platform} artifact")
+        _shared_tools(artifact.get("verified_shared_runtime"), platform)
         _validate_digest(artifact.get("digest"), f"JAT {platform} artifact digest", prefixed=True)
         _validate_digest(artifact.get("specification_digest"), f"JAT {platform} specification digest", prefixed=True)
         archive = _object(artifact.get("archive"), f"JAT {platform} archive")
@@ -340,8 +404,8 @@ def validate_candidate(candidate: dict[str, Any], *, expected_rcc: dict[str, Any
         _validate_digest(archive.get("sha256"), f"JAT {platform} archive SHA256")
         if type(archive.get("size")) is not int or archive["size"] < 1:
             raise ValueError(f"JAT {platform} archive size is invalid")
-    if candidate.get("environment_artifact") != artifacts["linux-x64"]:
-        raise ValueError("selected JAT artifact does not match the Linux platform receipt")
+    if "environment_artifact" in candidate:
+        raise ValueError("duplicated JAT artifact selection")
     return candidate
 
 

@@ -373,13 +373,9 @@ def _run_verifiers(
         f"{repo_api}/commits/{verified['source_sha']}/check-runs?per_page=100",
         paginate=True,
     )
-    controller_tag = json.loads(
-        (root / "release-lock.json").read_text(encoding="utf-8")
-    )["controller"]["release_tag"]
     jat_tag = json.loads((root / "release-lock.json").read_text(encoding="utf-8"))[
         "jat"
-    ]["environment_artifact"]["release_tag"]
-    controller_release = _gh_json(f"{repo_api}/releases/tags/{controller_tag}")
+    ]["release_tag"]
     jat_release = _gh_json(
         f"repos/joshyorko/josh-all-the-things/releases/tags/{jat_tag}"
     )
@@ -393,12 +389,8 @@ def _run_verifiers(
             workflow=workflow,
             jobs=jobs,
             check_runs=check_runs,
-            controller_release=controller_release,
             jat_release=jat_release,
             stage_run=stage_run_api,
-        )
-        controller_sha = _tag_sha(
-            f"https://github.com/{REPOSITORY}.git", controller_tag
         )
         jat_sha = _tag_sha(
             "https://github.com/joshyorko/josh-all-the-things.git", jat_tag
@@ -421,12 +413,8 @@ def _run_verifiers(
             str(root / "vscode-extension/runtime/manifest.json"),
             "--release-lock",
             str(root / "release-lock.json"),
-            "--controller-release",
-            str(paths["controller-release.json"]),
             "--jat-release",
             str(paths["jat-release.json"]),
-            "--controller-tag-sha",
-            controller_sha,
             "--jat-tag-sha",
             jat_sha,
             "--report",
@@ -494,7 +482,6 @@ def _write_readiness_inputs(
     workflow: dict[str, Any],
     jobs: Any,
     check_runs: Any,
-    controller_release: dict[str, Any],
     jat_release: dict[str, Any],
     stage_run: dict[str, Any],
 ) -> dict[str, Path]:
@@ -502,7 +489,6 @@ def _write_readiness_inputs(
         "ci-run.json": workflow,
         "ci-jobs.json": {"jobs": _page_items(jobs, "jobs")},
         "check-runs.json": {"check_runs": _page_items(check_runs, "check_runs")},
-        "controller-release.json": controller_release,
         "jat-release.json": jat_release,
         "stage-run.json": stage_run,
     }

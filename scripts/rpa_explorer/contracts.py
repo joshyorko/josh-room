@@ -1,12 +1,20 @@
 """Version 1 mission/action/observation admission and resource accounting."""
 import hashlib
 import json
+import re
 import time
 from collections import Counter
 
 
 class BudgetExceeded(RuntimeError):
     pass
+
+
+def child_editor_uri(child, port):
+    """Match only the verified fixture in this mission's code-server."""
+    if child not in ("/pilot/cold/parent/a", "/pilot/cold/parent/projects/a"):
+        raise ValueError("Unexpected child editor")
+    return re.compile(rf"^(?:file://|vscode-remote://127\.0\.0\.1(?::|%3[Aa]){int(port)}){child}/README\.md$")
 
 
 DRAFT_MARKERS = {
@@ -31,6 +39,9 @@ PRODUCT_ACTION_FIELDS = {
     "workspace_edit": set(),
     "entry_ready": {"surface"},
     "workspace_save_ack": set(),
+    "open_verified_child": set(),
+    "edit_verified_child": set(),
+    "child_save_ack": set(),
 }
 
 
