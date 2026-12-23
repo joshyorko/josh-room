@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 
 from playwright.sync_api import expect
 from robocorp import browser
-from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, child_editor_uri, validate_product_action
+from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, child_editor_uri, recovery_receipt_notice, validate_product_action
 from ownership import SessionFence
 
 
@@ -272,15 +272,17 @@ class Workbench:
             self.call(self.page.evaluate, "navigator.clipboard.writeText('')")
             if self.call(self.page.evaluate, "navigator.clipboard.readText()") != "":
                 raise AssertionError("Disposable clipboard did not clear")
-            if "joshRoom.showOperation" in self.titles:
+            notice = recovery_receipt_notice(self.target.package["contributes"])
+            if notice is None:
                 self.command("joshRoom.showOperation")
                 self.choose("Copy Recovery Receipt")
             else:
-                saved_notice = self.page.locator(".notification-list-item").filter(has_text="Catalog saved with")
-                receipt_button = saved_notice.get_by_text("Copy recovery receipt", exact=True)
+                message, label = notice
+                saved_notice = self.page.locator(".notification-list-item").filter(has_text=message)
+                receipt_button = saved_notice.get_by_text(label, exact=True).filter(visible=True)
                 if not receipt_button.is_visible():
                     self.call(self.page.locator('[id="status.notifications"]').click)
-                self.call(receipt_button.filter(visible=True).click)
+                self.call(receipt_button.click)
             point = read_receipt(self.page, self.call)
             if set(point) != {"dimension_id", "namespace", "parent_room_id", "parent_snapshot_id"} or any(not isinstance(x, str) or not re.fullmatch(r"[a-z0-9-]{1,100}", x) for x in point.values()):
                 raise ValueError("Unexpected recovery receipt contract")

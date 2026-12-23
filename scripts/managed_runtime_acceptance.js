@@ -8,7 +8,7 @@ const os = require("os");
 const path = require("path");
 const fsp = fs.promises;
 const repository = path.resolve(__dirname, "..");
-const { compareRestoredFile, executionEvidence, jatRestoredWorkspace } = require("./managed_runtime_acceptance_helpers");
+const { compareRestoredFile, executionEvidence, jatRestoredWorkspace, startManagedServe } = require("./managed_runtime_acceptance_helpers");
 
 function run(command, args, options = {}) {
   return childProcess.execFileSync(command, args, {
@@ -78,7 +78,16 @@ async function waitForPort(port, timeoutMs = 120000, state = {}) {
   throw new Error(`managed JAT serve did not open port ${port}${diagnostics ? `: ${diagnostics}` : ""}`);
 }
 
-async function stopManagedProcess(child, closed) {
+async function stopManagedProcess(child, closed, closeLifetime) {
+  if (closeLifetime) {
+    closeLifetime();
+    const reaped = await Promise.race([
+      closed.then(() => child.exitCode === 130),
+      new Promise((resolve) => setTimeout(resolve, 10000, false).unref()),
+    ]);
+    if (!reaped) throw new Error("Managed Serve guard did not confirm cleanup");
+    return;
+  }
   const waitClosed = (timeoutMs) => Promise.race([
     closed,
     new Promise((resolve) => setTimeout(resolve, timeoutMs)),
@@ -251,7 +260,7 @@ async function main() {
         JAT_RUN_DIR: path.join(root, `jat-run-${name}`),
         PYTHONPATH: [path.join(jat.jatRoot, "src"), jat.jatRoot, controllerRoot].join(path.delimiter),
       };
-      const child = childProcess.spawn(rcc.executable, [
+      const { child, closeLifetime } = startManagedServe(rcc.executable, [
         "--no-build", "env", "exec", "--artifact", jatPin.digest, "--permissive-local", "--json", "--",
         "python", "-m", "jat.cli", "serve", "--haul", haul, "--mode", "files",
         "--fileserver-port", String(port), "--json",
@@ -279,7 +288,7 @@ async function main() {
       try {
         await waitForPort(port, 120000, state);
       } finally {
-        await stopManagedProcess(child, closed);
+        await stopManagedProcess(child, closed, closeLifetime);
       }
       return { port };
     };

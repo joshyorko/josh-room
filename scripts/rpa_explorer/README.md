@@ -150,10 +150,12 @@ After normal installed controller acquisition, `fixture/enroll` provisions the
 synthetic keyring/bucket/encryption through the managed environment. It is fixture
 setup. Choose the observed destination, review which content stays in the
 Catalog and which folders have independent recovery points, then approve Save.
-Once Save completes, `copy_recovery_receipt` opens **Josh: Show Room Operation**
-and selects **Copy Recovery Receipt**. The robot reads four validated identity
-fields from the disposable browser clipboard. Older candidates expose the
-receipt action in a Save notification.
+After **Recovery point saved.** appears, `copy_recovery_receipt` clicks
+**Copy Recovery Receipt** in that notification. If the toast has closed,
+the robot opens Notifications. It uses **Show Room Operation** only on
+candidates that expose it in the command palette. Older candidates without
+that command use their Catalog Save notification. The robot reads four
+validated identity fields from the disposable browser clipboard.
 
 `fixture/cold_restore` consumes that exact receipt, restores the parent through
 normal managed CLI into an absent destination and records absent children.

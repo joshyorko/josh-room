@@ -1,6 +1,7 @@
 import contextlib
 import json
 import os
+import shutil
 import signal
 import socket
 import subprocess
@@ -49,9 +50,22 @@ raise SystemExit(status)
 
 
 @contextlib.contextmanager
-def _session(ready, rcc_script=_RCC):
+def _session(ready, rcc_script=_RCC, *, managed_acceptance=False):
     env = {**os.environ, "PYTHONPATH": str(Path(serve_process_guard.__file__).resolve().parents[1])}
-    owner = subprocess.Popen([sys.executable, "-c", _OWNER, rcc_script, _LISTENER, str(ready)], env=env)
+    command = [sys.executable, "-c", _OWNER]
+    if managed_acceptance:
+        helper = Path(__file__).resolve().parents[1] / "scripts" / "managed_runtime_acceptance_helpers.js"
+        env["JOSH_ROOM_CONTROLLER_ROOT"] = env["PYTHONPATH"]
+        command = ["node", "-e", """
+const { startManagedServe } = require(process.argv[1]);
+const [python, cwd, ...args] = process.argv.slice(2);
+const { child, closeLifetime } = startManagedServe(python, ["-c", ...args], {
+  cwd, env: process.env, detached: true,
+});
+process.once("SIGTERM", closeLifetime);
+child.once("close", code => { process.exitCode = code === 130 ? 0 : 1; });
+""", str(helper), sys.executable, str(ready.parent)]
+    owner = subprocess.Popen([*command, rcc_script, _LISTENER, str(ready)], env=env)
     child = None
     try:
         deadline = time.monotonic() + 10
@@ -80,6 +94,25 @@ def _alive(pid):
 def _assert_serving(port):
     with socket.create_connection(("127.0.0.1", port), timeout=2) as connection:
         assert connection.recv(5) == b"alive"
+
+
+@pytest.mark.skipif(not shutil.which("node"), reason="managed qualification requires Node")
+@pytest.mark.parametrize("abrupt", [False, True])
+def test_managed_acceptance_reaps_detached_fileserver(tmp_path, abrupt):
+    with _session(tmp_path / "ready", managed_acceptance=True) as (owner, child, port):
+        _assert_serving(port)
+        assert not (tmp_path / "serve-lifetime").exists()
+        if abrupt:
+            owner.kill()
+        else:
+            owner.terminate()
+        assert owner.wait(timeout=10) == (-signal.SIGKILL if abrupt else 0)
+        deadline = time.monotonic() + 5
+        while _alive(child) and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert not _alive(child)
+        with pytest.raises(ConnectionRefusedError):
+            socket.create_connection(("127.0.0.1", port), timeout=1).close()
 
 
 def test_abrupt_owner_death_closes_detached_listener_without_stopping_parallel_serve(tmp_path):

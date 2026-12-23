@@ -4,10 +4,21 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contracts import BudgetExceeded, Ledger, child_editor_uri, validate_product_action
+from contracts import BudgetExceeded, Ledger, child_editor_uri, recovery_receipt_notice, validate_product_action
 
 
 class ResourceContract(unittest.TestCase):
+    def test_recovery_receipt_uses_the_installed_command_visibility(self):
+        command = {"command": "joshRoom.showOperation"}
+        current = json.loads((Path(__file__).resolve().parents[2] / "vscode-extension/package.json").read_text())
+        self.assertEqual(recovery_receipt_notice(current["contributes"]),
+                         ("Recovery point saved.", "Copy Recovery Receipt"))
+        self.assertEqual(recovery_receipt_notice({"commands": []}),
+                         ("Catalog saved with", "Copy recovery receipt"))
+        self.assertIsNone(recovery_receipt_notice({"commands": [command]}))
+        self.assertIsNone(recovery_receipt_notice({"commands": [command],
+            "menus": {"commandPalette": [{"command": "other", "when": "false"}, dict(command, when="true")]}}))
+
     def test_child_editor_stays_bound_to_the_verified_path_and_server(self):
         path = "/pilot/cold/parent/a"
         uri = child_editor_uri(path, 12345)
