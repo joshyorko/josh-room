@@ -8,7 +8,7 @@ const os = require("os");
 const path = require("path");
 const fsp = fs.promises;
 const repository = path.resolve(__dirname, "..");
-const { compareRestoredFile, jatRestoredWorkspace } = require("./managed_runtime_acceptance_helpers");
+const { compareRestoredFile, executionEvidence, jatRestoredWorkspace } = require("./managed_runtime_acceptance_helpers");
 
 function run(command, args, options = {}) {
   return childProcess.execFileSync(command, args, {
@@ -205,10 +205,7 @@ async function main() {
       command.push("--", ...args);
       try {
         const output = childProcess.execFileSync(rcc.executable, command, { cwd, env: invocationEnvironment, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
-        const executed = readManagedResult(receipt);
-        if (executed?.artifactDigest !== jatPin.digest || executed?.verification?.valid !== true || executed?.exitCode !== 0) {
-          throw new Error(prefix + "-" + name + " returned an unverified shared RCC receipt");
-        }
+        executionEvidence(readManagedResult(receipt), jatPin.digest, 0);
         if (resultFile && !readManagedResult(resultFile)) {
           throw new Error(`${prefix}-${name} did not produce a valid Josh Room result`);
         }
@@ -627,8 +624,10 @@ async function main() {
     };
     for (const filename of fs.existsSync(paths.logsRoot) ? fs.readdirSync(paths.logsRoot) : []) {
       if ((filename.startsWith("managed-controller-") || filename.startsWith("managed-tool-") || filename.startsWith("managed-jat-") || filename.startsWith("jat-artifact-")) && filename.endsWith(".json")) {
-        if (filename === "managed-controller-legacy-jat-clean-room-restore-result.json") continue;
-        await fsp.copyFile(path.join(paths.logsRoot, filename), path.join(evidenceDir, filename));
+        if (filename.endsWith("-result.json")) continue;
+        const exit = filename === "managed-controller-workspace-check-invalid.json" ? invalidCheckExit : 0;
+        const receipt = executionEvidence(readManagedResult(path.join(paths.logsRoot, filename)), jatPin.digest, exit);
+        await fsp.writeFile(path.join(evidenceDir, filename), JSON.stringify(receipt) + "\n", { mode: 0o600 });
       }
     }
     await fsp.writeFile(path.join(evidenceDir, "evidence.json"), `${JSON.stringify(evidence, null, 2)}\n`, { mode: 0o600 });

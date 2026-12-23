@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.10]
+
+- Share the verified JAT 0.1.25 environment between the installed Room controller and JAT on Linux and Windows. Use RCC 18.20.2 and retain recovery of older supported workspace artifacts.
+- Prepare one short-lived controller for eligible Linux Catalog saves. Keep fresh credentials, review, stale-plan checks and execution receipts for each Save.
+- Reduce repeated repository opens for incremental Git child saves. Verify the written snapshot and preserve the full recovery path when the optimized path is unavailable.
+
 ## [1.0.9]
 
 - Recover interrupted Catalog saves and reduce repeated child verification work

@@ -1,156 +1,95 @@
 {
   "schema_version": 1,
-  "extension_version": "1.0.9",
+  "extension_version": "1.0.10",
   "rcc": {
-    "version": "v18.20.0",
+    "version": "v18.20.2",
+    "source_sha": "ba834191c7e408fc37700f675c841e03222cec35",
     "platforms": {
       "linux-x64": {
         "asset": "rcc-linux64",
-        "sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-        "size": 54952098,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-linux64"
+        "sha256": "93d9d5db8a389b3bf98038c532d2445bffe3c283cd7b3ef6b9483574d964c72d",
+        "size": 56213666,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.2/rcc-linux64"
       },
       "win32-x64": {
         "asset": "rcc-windows64.exe",
-        "sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
-        "size": 50986496,
-        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-windows64.exe"
+        "sha256": "4466be82bc2b3cab8f8dcafc3f0340dd4a67f7376d8075188c299352d5ede047",
+        "size": 52117504,
+        "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.2/rcc-windows64.exe"
       }
     }
   },
   "controller": {
-    "robot": "runtime/controller/robot.yaml",
-    "environment_artifacts": {
-      "linux-x64": {
-        "digest": "sha256:b2f00267230028969d4d540ce754b77524109c1d22c161da7bfa8e19f22a37eb",
-        "specification_digest": "sha256:4ec6d14060e099abc6c9bea7c5f9ad61e28d3f162bfd1b18e37ed65bfac72779",
-        "platform": "linux-x64",
-        "archive": {
-          "asset": "josh-room-controller-linux-amd64.rcca",
-          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-459c57096382ce02c64a0cebdaf34a443dce4f4c-063c686e39d536a4a959cbbcd04dbebc151cd3d677ccf734295e1de175f46533/josh-room-controller-linux-amd64.rcca",
-          "sha256": "e2e86985bb64cab5c13468e2fbc3f1aa7e1bb2e249b9215f754016274632b849",
-          "size": 89806986
-        },
-        "source_sha": "459c57096382ce02c64a0cebdaf34a443dce4f4c",
-        "rcc_version": "v18.20.0",
-        "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-        "input_digest": "sha256:77878b3eba58b401d8192ad929a4b06064ab27c1d5799aa2707690020fa6f6a6",
-        "freeze": {
-          "asset": "environment_linux_amd64_freeze.yaml",
-          "sha256": "108b7053f2a7592ea725b4bfdd0bb3bc618d955cc2c4b35b6ce67a79b5b37863",
-          "size": 549
-        }
-      },
-      "win32-x64": {
-        "digest": "sha256:0847ebd224c64b9ce323dd18307a7695e18ecdea8242e0c508c63d1e9113449e",
-        "specification_digest": "sha256:d1fd9a45753d7e3dbd7459b30ca6033ce0111ac4f07ebb4b919fdda4867cb08e",
-        "platform": "win32-x64",
-        "archive": {
-          "asset": "josh-room-controller-windows-amd64.rcca",
-          "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-459c57096382ce02c64a0cebdaf34a443dce4f4c-063c686e39d536a4a959cbbcd04dbebc151cd3d677ccf734295e1de175f46533/josh-room-controller-windows-amd64.rcca",
-          "sha256": "df63cb4b17dcbcab3fe8ae157ca38320e70dfb64aecd063e0ec58caf5a0671ae",
-          "size": 64649430
-        },
-        "source_sha": "459c57096382ce02c64a0cebdaf34a443dce4f4c",
-        "rcc_version": "v18.20.0",
-        "rcc_sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
-        "input_digest": "sha256:476cd10aed5da306dcfd8357495ce55f63166070d9a9a93fcdc37a12591803c7",
-        "freeze": {
-          "asset": "environment_windows_amd64_freeze.yaml",
-          "sha256": "108b7053f2a7592ea725b4bfdd0bb3bc618d955cc2c4b35b6ce67a79b5b37863",
-          "size": 549
-        }
-      }
-    },
-    "environment_artifact": {
-      "digest": "sha256:b2f00267230028969d4d540ce754b77524109c1d22c161da7bfa8e19f22a37eb",
-      "specification_digest": "sha256:4ec6d14060e099abc6c9bea7c5f9ad61e28d3f162bfd1b18e37ed65bfac72779",
-      "platform": "linux-x64",
-      "archive": {
-        "asset": "josh-room-controller-linux-amd64.rcca",
-        "url": "https://github.com/joshyorko/josh-room/releases/download/rcc-v18.20.0-controller-459c57096382ce02c64a0cebdaf34a443dce4f4c-063c686e39d536a4a959cbbcd04dbebc151cd3d677ccf734295e1de175f46533/josh-room-controller-linux-amd64.rcca",
-        "sha256": "e2e86985bb64cab5c13468e2fbc3f1aa7e1bb2e249b9215f754016274632b849",
-        "size": 89806986
-      },
-      "source_sha": "459c57096382ce02c64a0cebdaf34a443dce4f4c",
-      "rcc_version": "v18.20.0",
-      "rcc_sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-      "input_digest": "sha256:77878b3eba58b401d8192ad929a4b06064ab27c1d5799aa2707690020fa6f6a6",
-      "freeze": {
-        "asset": "environment_linux_amd64_freeze.yaml",
-        "sha256": "108b7053f2a7592ea725b4bfdd0bb3bc618d955cc2c4b35b6ce67a79b5b37863",
-        "size": 549
-      }
-    }
+    "source_sha256": "91d11ff512ff8ffeefc1d0f4e3fe7853910defcd10a5a990790dee6a082b92cf",
+    "probe_sha256": "cc59ca15cdd862713f0cadcdba7d453b217b3eb2da7e25a65649ae27e8586d25"
   },
   "jat": {
-    "git_sha": "240d392c674c17a15daf1347ae0f3195731aabc3",
+    "git_sha": "5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5",
     "source_archive": {
-      "asset": "josh-all-the-things-240d392c674c17a15daf1347ae0f3195731aabc3.tar.gz",
-      "sha256": "12c496a961afca39e1a738d4688e93c181892d02b048af8fe86b53e705ce4049",
-      "size": 218337,
-      "url": "https://api.github.com/repos/joshyorko/josh-all-the-things/tarball/240d392c674c17a15daf1347ae0f3195731aabc3"
-    },
-    "environment_artifact": {
-      "archive": {
-        "asset": "jat-runtime-linux-amd64.rcca",
-        "sha256": "91a93c649a6662d33f643551722f656e7e9d775fa050965979b7d92ded6566bf",
-        "size": 160308110,
-        "url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.24-jat-runtime/jat-runtime-linux-amd64.rcca"
-      },
-      "digest": "sha256:15ff20dcce1ac99dd97a273f3d5c6f260fa0084506ba9d78a6b42abfe3508361",
-      "specification_digest": "sha256:239538124361b66536f8de497c6a3b5afa997e6f51544c15f95f7589193f4bf8",
-      "rcc_version": "v18.20.0",
-      "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31"
+      "asset": "josh-all-the-things-5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5.tar.gz",
+      "sha256": "bec8ab89af5ab0782e249b32d6bf2c2dac9516cdf59e55b18bc7384e861d1d4b",
+      "size": 236876,
+      "tree_sha256": "c8016d744356402769e7291c01c8332acca75cd1ea53971e4ff88ad29bfed316",
+      "url": "https://api.github.com/repos/joshyorko/josh-all-the-things/tarball/5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5"
     },
     "environment_artifacts": {
       "linux-x64": {
         "archive": {
           "asset": "jat-runtime-linux-amd64.rcca",
-          "sha256": "91a93c649a6662d33f643551722f656e7e9d775fa050965979b7d92ded6566bf",
-          "size": 160308110,
-          "url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.24-jat-runtime/jat-runtime-linux-amd64.rcca"
+          "sha256": "65b09c45bc1dca050e90d385802c2019f66c66f55f5246a0690f701557f57dd4",
+          "size": 222919376,
+          "url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.25-jat-runtime/jat-runtime-linux-amd64.rcca"
         },
-        "digest": "sha256:15ff20dcce1ac99dd97a273f3d5c6f260fa0084506ba9d78a6b42abfe3508361",
-        "specification_digest": "sha256:239538124361b66536f8de497c6a3b5afa997e6f51544c15f95f7589193f4bf8",
-        "rcc_version": "v18.20.0",
-        "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31"
+        "digest": "sha256:c7df9391505e34a5864d3563a8378678b37fdcc29854d4315b7de9aba80438e5",
+        "specification_digest": "sha256:eb10d4219ee72984ffe0d270b2bd5d0972ae919414d23783e83c95c24e0f50a8",
+        "verified_shared_runtime": {
+          "age": "1.3.1",
+          "age_keygen_sha256": "c56ef69834e18ca4d3b953117f4481522c35fb6862a5d2871685aa4685893664",
+          "age_sha256": "2e305637f2a0555305e21c17fb74446acbb39b53135d43d4b744e50c287133a5",
+          "boto3": "1.43.82",
+          "imports_sha256": "9b2992d697f1c64636a81880b24b62ac640e64eb2532afb949c7e1632873f820",
+          "protocol": 1,
+          "python": "3.13.11",
+          "reader_sha256": "7baabff9567b7529a3c1667574303cf81dd2f6b1bc7e9390dd2d9cb22a729260",
+          "restic": "0.19.1",
+          "restic_sha256": "20d4142678d0d95ec11a4759def1b73fd9190abc9ca19e4b62d067c0b387e639",
+          "verified_writer": "room-append-v1",
+          "zstandard": "0.25.0"
+        },
+        "rcc_version": "v18.20.2",
+        "rcc_source_sha": "ba834191c7e408fc37700f675c841e03222cec35"
       },
       "win32-x64": {
         "archive": {
           "asset": "jat-runtime-windows-amd64.rcca",
-          "sha256": "14bee5fbb6962f04950c471036da1d5957a0929fcd2ec47ba875e03a8cfcce8a",
-          "size": 96890435,
-          "url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.24-jat-runtime/jat-runtime-windows-amd64.rcca"
+          "sha256": "c431d9434527a2cce699d3eb40e305ec849197db88942d77920199de67d2e384",
+          "size": 149916461,
+          "url": "https://github.com/joshyorko/josh-all-the-things/releases/download/v0.1.25-jat-runtime/jat-runtime-windows-amd64.rcca"
         },
-        "digest": "sha256:691426d9eea4a68a6c07d1f612012019010eb15277ca9e8bf93e9f762a26a146",
-        "specification_digest": "sha256:563a38ff5a0d586b486c9d2edb4b605f92aa1e46c8823c4c3662011d802713df",
-        "rcc_version": "v18.20.0",
-        "rcc_source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31"
+        "digest": "sha256:d8d2f9f6f300a4e576de35a2fa98c86beb4c6d636ab0474e1fba03049e29c0b1",
+        "specification_digest": "sha256:485d798baeb086cfea1b8c4c043335bd841a4d0543cd1d7d89b041ad4ec8defe",
+        "verified_shared_runtime": {
+          "age": "1.3.1",
+          "age_keygen_sha256": "8b9c27ef2ab6f215f689bf1e609bf82c8faf4c041f32452fa80396b3f8c4f687",
+          "age_sha256": "90f5cc37249c06e0b302e476a8a63bcefeecd9437c192b8af33e6ff2d69558dd",
+          "boto3": "1.43.82",
+          "imports_sha256": null,
+          "protocol": 1,
+          "python": "3.13.11",
+          "reader_sha256": "427edc33823b41b02075e22b9fec2fcb5feaadae95aabc172eafc9f324887924",
+          "restic": "0.19.1",
+          "restic_sha256": "b0dd1fd21eea5d8fe1325f55f7118213c21f36de8a261e04c0624a5ab9fd7830",
+          "verified_writer": "restic-backup",
+          "zstandard": "0.25.0"
+        },
+        "rcc_version": "v18.20.2",
+        "rcc_source_sha": "ba834191c7e408fc37700f675c841e03222cec35"
       }
     },
-    "rcc": {
-      "version": "v18.20.0",
-      "source_sha": "734a6ed24b603ab1c32ee9246e17f04686216f31",
-      "platforms": {
-        "linux-x64": {
-          "asset": "rcc-linux64",
-          "sha256": "b771816ae1f051528867ea4f9ee4fbdc1f47220203b79f083e7b7dc2e22fb72b",
-          "size": 54952098,
-          "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-linux64"
-        },
-        "win32-x64": {
-          "asset": "rcc-windows64.exe",
-          "sha256": "6ea8c679c5e947134e4962e580c9e17d53bbfb92ba31ba6e864954d5900deb90",
-          "size": 50986496,
-          "url": "https://github.com/joshyorko/rcc/releases/download/v18.20.0/rcc-windows64.exe"
-        }
-      }
-    },
-    "release_tag": "v0.1.24-jat-runtime",
+    "release_tag": "v0.1.25-jat-runtime",
     "producer_workflow_run": {
-      "id": 46509701110,
-      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/46509701110"
+      "id": 51307874058,
+      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/51307874058"
     }
   }
 }

@@ -43,4 +43,15 @@ function compareRestoredFile({ sourceBytes, restoredBytes, sourceMode, restoredM
   };
 }
 
-module.exports = { compareRestoredFile, jatRestoredWorkspace };
+// RCC's full execution report includes local paths and builder metadata.
+// Export only the identities and outcome the consumer actually verified.
+function executionEvidence(receipt, artifact, exitCode) {
+  if (!/^sha256:[a-f0-9]{64}$/.test(artifact) || !Number.isInteger(exitCode)
+      || receipt?.artifactDigest !== artifact || receipt.exitCode !== exitCode
+      || receipt.verification?.valid !== true || receipt.verification.artifactDigest !== artifact) {
+    throw new Error("Unverified shared RCC execution receipt");
+  }
+  return { artifactDigest: artifact, exitCode, verification: { artifactDigest: artifact, valid: true } };
+}
+
+module.exports = { compareRestoredFile, executionEvidence, jatRestoredWorkspace };

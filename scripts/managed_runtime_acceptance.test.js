@@ -6,8 +6,23 @@ const test = require("node:test");
 
 const {
   compareRestoredFile,
+  executionEvidence,
   jatRestoredWorkspace,
 } = require("./managed_runtime_acceptance_helpers");
+
+test("consumer evidence binds both artifact identities and the observed exit, omitting private fields", () => {
+  const artifact = "sha256:" + "c".repeat(64);
+  const wrong = "sha256:" + "d".repeat(64);
+  const verification = { artifactDigest: artifact, valid: true };
+  const receipt = { artifactDigest: artifact, exitCode: 2, verification };
+  assert.deepEqual(executionEvidence({ ...receipt, path: "private", verification: { ...verification, builder: "private" } },
+    artifact, 2), receipt);
+  for (const mismatch of [null, { ...receipt, artifactDigest: wrong }, { ...receipt, exitCode: 0 },
+    { ...receipt, exitCode: "2" }, { ...receipt, verification: { ...verification, valid: false } },
+    { ...receipt, verification: { ...verification, artifactDigest: wrong } }]) {
+    assert.throws(() => executionEvidence(mismatch, artifact, 2), /Unverified/);
+  }
+});
 
 test("JAT Restore workspace includes the Build source basename beneath payload/workspace", () => {
   const destination = path.resolve("synthetic-clean-room");

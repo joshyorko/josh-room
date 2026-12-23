@@ -39,19 +39,25 @@ JSON CLI (`context`, `status`, `snapshots list`, `projects list`, `snapshot crea
 `jat inspect`, `doctor`). It adds no agent loop, daemon, MCP server, or second
 domain implementation. See [ADR 0010](adr/0010-omp-extension-surface.md).
 
-The standalone VSIX owns acquisition of the pinned RCC binary and keeps its
-private `ROBOCORP_HOME` under VS Code global storage. It consumes the immutable JAT RCC v18.20.0 Environment Artifact; JAT remains a separate source and
-runtime substrate, and Hauler remains JAT-owned through its `rccPostInstall`
-contract. RCC owns environment specifications, artifact verification, and
-materialization. Save asks JAT for `rcc_environment=auto` and may carry typed
-Environment Artifact receipt metadata inside the encrypted inner manifest.
+The VSIX acquires one pinned RCC binary and keeps its private `ROBOCORP_HOME`
+under VS Code global storage. The installed Room controller and JAT execute
+from the same JAT RCC v18.20.2 Environment Artifact. JAT owns the recipe,
+native freezes and release archives. Room verifies the archive, executing
+prefix and tool receipts, plus the controller and verifier shipped in the VSIX.
+Commands that need JAT source fetch and check its pinned source separately.
+The compatibility fallback builds the pinned JAT recipe locally, verifies it
+and records one shared digest. Verification failures stop the operation.
 
-The current VSIX executes the controller source packaged under its own extension
-root; the controller artifact's `source_sha` records environment-build provenance,
-not the source revision executed by a later VSIX. In local-build fallback, JAT
-artifacts remain lazy for non-JAT operations; a JAT-backed operation builds and
-verifies a local artifact through managed RCC and persists its digest in fallback
-state.
+On Linux a trusted, bound Catalog or child can prepare one credential-free
+interpreter over private pipes. Its single-threaded parent forks a fresh
+process per phase. Encryption status, preview and confirmed apply use separate
+handoffs. The controller checks the exact preview arguments and approval hash
+before invoking the regular Save checks. The extension requires the RCC exit
+receipt, discards the session on runtime or workspace changes, and never
+automatically retries a dispatched write. See [Catalog Save](composition-updates.md).
+
+Save requests `rcc_environment=auto` from JAT. A workspace's own Environment
+Artifact is a captured component with its own encrypted receipt.
 
 The repository and OCI Dev Container template retain the digest-pinned Room of
 Requirement image as an optional pre-optimized/golden-host path. It is not a

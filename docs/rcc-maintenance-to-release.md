@@ -28,9 +28,9 @@ publish workflow. Josh previews the verified candidate and explicitly approves
 publication through the single approval field; no source or run IDs are needed. Provider/platform
 limits and the existing exact-source publication checks remain in force.
 
-The RCC maintenance workflow qualifies controller runtime artifacts on Linux
-and Windows and checks the latest published JAT runtime receipts against the
-same RCC version and source. If JAT has not published a compatible artifact,
+The RCC maintenance workflow qualifies the installed controller on Linux
+and Windows using the latest published JAT runtime for the same verified
+RCC version and source. If JAT has not published a compatible artifact,
 maintenance records the dependency and stops before promotion. It never
 relabels or republishes immutable JAT artifacts.
 
@@ -39,26 +39,35 @@ template version in `devcontainer-template.json` and both release locks in the
 same candidate, and its report includes each qualified JAT platform digest for
 the generated PR description.
 
-## RCC v18.20.0 adoption
+## Shared runtime from JAT v0.1.25
 
-The published controller baseline uses Rattler and pip. The UV-native candidate
-uses RCC's guarded schema-v1 `uv-runtime` and `uv` providers. RCC stages Python
-3.13.11 and the same direct application requirements. The build hook verifies
-the official age 1.3.1 archive and installs `age` and `age-keygen` in the managed
-prefix. The controller build checks the normalized freeze against declared
-providers, versions, requirements, and hooks before exporting the artifact.
+[JAT v0.1.25](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.25-jat-runtime)
+owns the recipe, generated native freezes, hooks, release receipts and one
+archive per platform. It uses [RCC v18.20.2](https://github.com/joshyorko/rcc/releases/tag/v18.20.2)
+from commit `ba834191c7e408fc37700f675c841e03222cec35`. JAT releases first.
+Room packages its controller source and prefix verifier in the VSIX and
+pins their hashes independently of the environment digest. No Room
+environment release is needed when controller code changes.
 
-Promotion requires freshly generated Linux and Windows freezes, verified
-archives and consumer pins, and the normal installed and release gates. The
-published artifacts remain the active pins until that promotion.
+Run **RCC shared JAT runtime maintenance** for the intended source. Check the
+`rcc-jat-runtime-candidate` report and both `rcc-shared-candidate-*` receipts.
+Each runner downloads and verifies RCC and the matching JAT archive, checks
+the executed version, acquires it into a fresh home, runs prefix and controller
+checks and repeats acquisition by digest after deleting the downloaded archive.
+Promotion rechecks the latest upstream release, source, tools, archive
+identity and native receipts before preparing the extension and template.
+For the initial migration, feed those same artifacts and source SHA to
+`scripts/promote_rcc_candidate.py` with `--plan-only`, then apply the verified
+plan on the consumer branch. Review and merge the complete pin update together.
 
-The [published JAT v0.1.24 runtime](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.24-jat-runtime)
-uses RCC v18.20.0. The controller source must reach `main` before maintenance
-can publish the matching controller artifacts and open the consumer promotion
-PR. That PR switches both runtime pins together and installs the verified
-freezes. Native component capture uses the selected managed RCC version.
-Recovery of v18.19.12 components still checks the original archive and artifact
-identities and verifies acquisition without rebuilding.
+For rollback, reinstall the complete previous 1.0.9 VSIX and restore its
+matching template pins. Keep the 1.0.9 RCC v18.20.0 and JAT v0.1.24 assets
+available. Preserve pending operations and the newer VSIX for recovery of
+components produced with the newer RCC. Never relabel a component or substitute
+an older archive for a new digest. The new reader continues to check original
+v18.20.0 and v18.19.12 component receipts.
+
+## Previous Windows Serve limitation
 
 JAT v0.1.24 carries the same affected Windows Hauler binary as v0.1.22.
 The Windows OCI round trip still runs. Only the exact published runtime
@@ -255,8 +264,8 @@ CI, provenance, digest, tag, or draft protections. Its approval also defaults to
 `REJECT`. Ordinary publication does not require this recovery workflow.
 
 The repository must allow GitHub Actions to create pull requests. If that
-permission is disabled, maintenance leaves its generated branch and published
-controller evidence intact and reports the PR-creation failure. It does not
+permission is disabled, maintenance leaves its generated branch and qualification
+evidence intact and reports the PR-creation failure. It does not
 change repository permissions. After the permission is corrected, the PR
 handoff regenerates the candidate from the qualified current `main`, without
 rebasing historical maintenance commits or copying their older manifests.
@@ -267,13 +276,10 @@ changes remain recoverable there for separate review. An existing attempt is
 reused only if its complete tree matches fresh generation and it contains the
 qualified main commit. The full CI dispatch names the resulting SHA.
 Branch dispatches run qualification; promotion still requires current `main`.
-Controller artifact release tags bind the complete source SHA and a SHA-256
-identity over the exact Linux/Windows archive and receipt bytes. Matching build
-inputs alone do not establish identical outputs. A fresh rebuild whose bytes
-change receives a different release tag; identical qualified outputs reuse the
-same tag. Existing releases retain their original assets and integrity checks.
-If an existing-release verification fails, maintenance prints its JSON failure
-report in the job log before stopping promotion.
+Published JAT digests bind the actual archive bytes. A local rebuild is a
+separate candidate even when it uses the same recipe. A mismatch in source,
+archive, native execution or tool receipts stops promotion. Existing releases
+retain their original assets and integrity checks.
 An unchanged branch with no diff from `main` does not create an empty PR.
 The handoff retains the detailed preflight report when the branch already
 contains the generated update, so a retry does not erase source or artifact

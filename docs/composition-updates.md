@@ -152,6 +152,16 @@ retain their existing routing. Catalog children use explicit component options. 
 approval uses the v4 namespace contract. Providers and restore stages verify
 its references against the isolated repository. Native action tests are not installed-VSIX acceptance.
 
+On Linux the extension can start a controller when the verified runtime is
+ready for a trusted Catalog or child, and again when the workspace becomes
+dirty. It waits up to 75 seconds for Save. The idle process receives no
+provider handoff, age identity or approval. Save checks the current encryption
+state when needed, previews the change and waits for the user's confirmation.
+The extension keeps the interpreter for up to 110 seconds during review.
+When the session has expired before dispatch, Save can use a fresh verified
+controller. Cancellation or a crash after dispatch never triggers an automatic
+second write. Inspect any pending operation and resume its original ID.
+
 The bounded ledger retains at most 128 child updates and 32 parent operations per
 namespace, including initial capture. Reaching a bound refuses further writes;
 history is never trimmed. No-op checks restore the authenticated baseline and read

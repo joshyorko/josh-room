@@ -19,6 +19,7 @@ from scripts.resolve_release_candidate import (
     _extract_flat_artifact,
     _gh_json,
     _retain_verifier_diagnostic,
+    _run_verifiers,
     _write_readiness_inputs,
     main,
     select_stage_artifact,
@@ -444,6 +445,45 @@ def test_paginated_api_error_is_generic_and_does_not_echo_token(monkeypatch, cap
     assert token not in capsys.readouterr().out
 
 
+def test_resolver_binds_the_single_published_runtime_to_its_tag(tmp_path, monkeypatch):
+    tag = "v0.1.25-jat-runtime"
+    repository = "joshyorko/josh-all-the-things"
+    (tmp_path / "release-lock.json").write_text(json.dumps({"jat": {"release_tag": tag}}))
+    requests = []
+
+    def github(url, **_kwargs):
+        if "/releases/" in url:
+            requests.append(url)
+            return {"tag_name": tag}
+        if "/jobs?" in url or "/check-runs?" in url:
+            return []
+        return {"html_url": url}
+
+    def tag_sha(repo, name):
+        assert (repo, name) == (f"https://github.com/{repository}.git", tag)
+        return OTHER_SHA
+
+    commands = []
+
+    def run(command, **_kwargs):
+        commands.append(command)
+        if "--runtime" in command and "--report" in command:
+            assert command[command.index("--jat-tag-sha") + 1] == OTHER_SHA
+            metadata = Path(command[command.index("--jat-release") + 1])
+            assert json.loads(metadata.read_text()) == {"tag_name": tag}
+        return subprocess.CompletedProcess(command, 0)
+
+    monkeypatch.setattr("scripts.resolve_release_candidate._gh_json", github)
+    monkeypatch.setattr("scripts.resolve_release_candidate._tag_sha", tag_sha)
+    monkeypatch.setattr("scripts.resolve_release_candidate.subprocess.run", run)
+    _run_verifiers(tmp_path, tmp_path, {
+        "ci_run_id": CI_RUN_ID, "stage_run_id": STAGE_RUN_ID,
+        "version": VERSION, "source_sha": SOURCE_SHA,
+    }, STAGE_WORKFLOW_ID, CI_WORKFLOW_ID)
+    assert requests == [f"repos/{repository}/releases/tags/{tag}"]
+    assert len(commands) == 2 and "--jat-release" in commands[0] and "verify" in commands[1]
+
+
 def test_verifier_failure_retains_safe_report_and_stderr_beside_artifact(tmp_path):
     artifact_directory = tmp_path / "stage"
     artifact_directory.mkdir()
@@ -576,7 +616,6 @@ def test_readiness_cli_accepts_paginated_job_and_check_shapes(tmp_path):
         workflow=run,
         jobs=[{"jobs": jobs}],
         check_runs=[{"check_runs": checks}],
-        controller_release={},
         jat_release={},
         stage_run={},
     )
