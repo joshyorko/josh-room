@@ -121,6 +121,8 @@ def cold_restore(*, seeded=False):
     cli("composition", "restore-parent", "--dimension", DIMENSION, "--namespace", namespace, "--parent-room", parent,
         "--parent-snapshot", snapshot, "--destination", str(destination))
     assert not (destination / "a").exists() and not (destination / "projects/a").exists()
+    if seeded:
+        assert (ROOT / "workspace/b").is_dir() and not os.path.lexists(destination / "b")
     children = cli("composition", "parent-children", "--dimension", DIMENSION, "--namespace", namespace,
         "--parent-room", parent, "--parent-snapshot", snapshot, "--workspace", str(destination))["children"]
     assert len(children) == 1 and children[0]["path"] in {"a", "projects/a"}
@@ -234,9 +236,13 @@ def publish_draft_fixture(scope, *, performance=False):
                      "--parent-room", "catalog-" + namespace, "--parent-name", name,
                      "--preserve-content", "--assign", ".=parent"]
         if scope == "split":
-            arguments.extend(["--assign", "a=child"])
+            # The hydration and Save checks require b to stay in the source.
+            assert (ROOT / "workspace/b").is_dir()
+            arguments.extend(["--assign", "a=child", "--assign", "b=local-only"])
         plan = cli("composition", "capture-plan", *arguments)
-        saved = cli("composition", "save", *arguments, "--approve", plan["approval_sha256"])
+        assert plan["local_only_acknowledgement_required"] == (scope == "split")
+        acknowledgement = ["--ack-local-only"] if scope == "split" else []
+        saved = cli("composition", "save", *arguments, *acknowledgement, "--approve", plan["approval_sha256"])
         receipt = {"dimension_id": DIMENSION, **{field: saved[field] for field in ("namespace", "parent_room_id", "parent_snapshot_id")}}
         (ROOT / "fixture-catalog-publication.json").write_text(json.dumps(receipt))
     (ROOT / f"fixture-{scope}_seed.json").write_text(json.dumps({**receipt, "publication": "managed synthetic fixture"}))

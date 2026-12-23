@@ -21,6 +21,7 @@ const [receipt, mode, artifact] = process.argv.slice(2);
 const keys = ["JOSH_ROOM_IDENTITY", "JOSH_ROOM_ENCRYPTION_MATERIAL", "JOSH_ROOM_PROVIDER_CREDENTIALS",
   "AWS_SECRET_ACCESS_KEY", "JOSH_ROOM_SELECTED_RECIPIENTS"];
 if (keys.some(k => Object.hasOwn(process.env, k))) process.exit(64);
+if (mode === "keyring" && process.env.DBUS_SESSION_BUS_ADDRESS !== "unix:path=/synthetic/session/bus") process.exit(65);
 if (mode === "crash-before") process.exit(70);
 if (mode === "junk") process.stdout.write("x".repeat(2048));
 if (mode !== "start-timeout") console.log(JSON.stringify({ save: 1, stage: "ready" }));
@@ -87,8 +88,14 @@ test("a prepared interpreter has no credentials and handles only one review and 
   assert.equal(child.stage, "closed");
 });
 
-test("a cold sidebar can use the session for a single encryption status", linux, async t => {
-  const { child, requests } = session(t, "ok");
+test("a cold sidebar retains the host Secret Service address without inheriting credentials", linux, async t => {
+  const old = process.env.DBUS_SESSION_BUS_ADDRESS;
+  process.env.DBUS_SESSION_BUS_ADDRESS = "unix:path=/synthetic/session/bus";
+  t.after(() => {
+    if (old === undefined) delete process.env.DBUS_SESSION_BUS_ADDRESS;
+    else process.env.DBUS_SESSION_BUS_ADDRESS = old;
+  });
+  const { child, requests } = session(t, "keyring");
   const status = ["encryption", "status", "--dimension", "synthetic"];
   assert.equal(await child.request(status, files(1)), 0);
   assert.equal(await child.request(status, files(1)), undefined);

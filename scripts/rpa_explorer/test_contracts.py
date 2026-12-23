@@ -4,10 +4,20 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from contracts import BudgetExceeded, Ledger, validate_product_action
+from contracts import BudgetExceeded, Ledger, child_editor_uri, validate_product_action
 
 
 class ResourceContract(unittest.TestCase):
+    def test_child_editor_stays_bound_to_the_verified_path_and_server(self):
+        path = "/pilot/cold/parent/a"
+        uri = child_editor_uri(path, 12345)
+        for prefix in ("file://", "vscode-remote://127.0.0.1:12345", "vscode-remote://127.0.0.1%3A12345"):
+            self.assertRegex(prefix + path + "/README.md", uri)
+        for prefix in ("file:///other", "vscode-remote://127.0.0.1:54321", "vscode-remote://elsewhere", "untitled:"):
+            self.assertNotRegex(prefix + path + "/README.md", uri)
+        with self.assertRaises(ValueError):
+            child_editor_uri("/pilot/cold/parent/b", 12345)
+
     def test_product_actions_admit_only_the_synthetic_editor_contract(self):
         for action in (
             {"kind": "toggle", "label": "a", "checked": True},

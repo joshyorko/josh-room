@@ -22,7 +22,9 @@ function launchEnvironment(runtime) {
     "JOSH_ROOM_JAT_SHA", "JOSH_ROOM_JAT_RCC_EXE", "JOSH_ROOM_JAT_ROOT"]) {
     if (runtime.env[name] !== undefined) env[name] = runtime.env[name];
   }
-  for (const name of ["HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "XDG_CACHE_HOME", "XDG_STATE_HOME",
+  // The status phase needs the OS session bus to reach Secret Service.
+  // Only inherit the host address. Credentials still arrive per request.
+  for (const name of ["DBUS_SESSION_BUS_ADDRESS", "HOME", "TMPDIR", "LANG", "LC_ALL", "TZ", "XDG_CACHE_HOME", "XDG_STATE_HOME",
     "XDG_CONFIG_HOME", "SSL_CERT_FILE", "SSL_CERT_DIR", "GIT_CONFIG_NOSYSTEM", "GIT_CONFIG_GLOBAL"]) {
     if (process.env[name] !== undefined) env[name] = process.env[name];
   }

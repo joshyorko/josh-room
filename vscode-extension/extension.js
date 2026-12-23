@@ -647,7 +647,7 @@ function invalidateSaveSession() {
 
 function saveIdentity(runtime, root) {
   return JSON.stringify([root, runtime.command, runtime.controllerArtifact, runtime.sessionSource,
-    runtime.env.JOSH_ROOM_CONTROLLER_ROOT, runtime.env.ROBOCORP_HOME]);
+    runtime.env.JOSH_ROOM_CONTROLLER_ROOT, runtime.env.ROBOCORP_HOME, process.env.DBUS_SESSION_BUS_ADDRESS]);
 }
 
 function prepareSave(runtime, root) {

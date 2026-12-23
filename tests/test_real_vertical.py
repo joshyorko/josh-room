@@ -39,7 +39,20 @@ def test_real_jat_age_dual_recipient_fresh_state_hydration(tmp_path):
     instance = tmp_path / "instance"
     result = create_snapshot(instance, "demo-project", source, jat_root, [daily_recipient, recovery_recipient])
     assert result["producer"]["exit_status"] == 0
-    assert result["producer"]["argv"][0:6] == ["rcc", "run", "-r", str(jat_root / "robot.yaml"), "-t", "Build"]
+    argv = result["producer"]["argv"]
+    if os.environ.get("JOSH_ROOM_EXTENSION_MODE") == "1":
+        executable = os.environ.get("JOSH_ROOM_JAT_RCC_EXE") or os.environ["JOSH_ROOM_RCC_EXE"]
+        artifact = os.environ["JOSH_ROOM_JAT_ARTIFACT"]
+        assert artifact == os.environ["JOSH_ROOM_CONTROLLER_ARTIFACT"]
+        assert argv[:9] == [
+            executable, "--no-build", "env", "exec", "--artifact", artifact,
+            "--permissive-local", "--inherit-streams", "--receipt-file",
+        ]
+        assert argv[10:19] == [
+            "--json", "--", "python", "-m", "jat.task_runner", "run", str(jat_root / "tasks.py"), "-t", "Build",
+        ]
+    else:
+        assert argv[:6] == ["rcc", "run", "-r", str(jat_root / "robot.yaml"), "-t", "Build"]
     assert result["producer"]["payload_size"] > 0
     assert len(result["producer"]["payload_sha256"]) == 64
     object_path = instance / result["object_key"]

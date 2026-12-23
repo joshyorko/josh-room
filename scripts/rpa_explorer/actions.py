@@ -7,7 +7,7 @@ from pathlib import PurePosixPath
 
 from playwright.sync_api import expect
 from robocorp import browser
-from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, validate_product_action
+from contracts import DRAFT_MARKERS, DRAFT_OUTCOMES, child_editor_uri, validate_product_action
 from ownership import SessionFence
 
 
@@ -295,7 +295,8 @@ class Workbench:
         elif kind == "edit_verified_child":
             path = self.verified_child_path()
             self.call(self.page.locator(".explorer-folders-view").get_by_text("README.md", exact=True).click)
-            editor = self.page.locator(f'.editor-instance .monaco-editor[data-uri="file://{path}/README.md"]:visible')
+            editor = self.page.locator(f'.editor-instance .monaco-editor[data-uri$="{path}/README.md"]:visible')
+            self.call(expect(editor).to_have_attribute, "data-uri", child_editor_uri(path, self.target.port))
             self.editor_line(editor, "original")
             self.draft_tab(":not(.dirty)").wait_for()
             self.edit(editor, "durable")
