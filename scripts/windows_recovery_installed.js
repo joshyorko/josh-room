@@ -91,10 +91,8 @@ async function connect(port) {
 
 async function main() {
   if (process.platform !== "win32") throw new Error("Native Windows acceptance only");
-  const python = process.env.JOSH_ROOM_ACCEPTANCE_PYTHON;
   const candidateFile = process.env.JOSH_ROOM_ACCEPTANCE_RCC_CANDIDATE;
   const candidateInput = candidateFile ? JSON.parse(await fsp.readFile(candidateFile, "utf8")) : null;
-  if (!python && !candidateInput) throw new Error("Existing project Python or explicit RCC candidate required");
   if (candidateInput && (!/^[0-9a-f]{40}$/.test(candidateInput.subject_sha || "")
     || !/^sha256:[0-9a-f]{64}$/.test(candidateInput.artifact || "")
     || ![candidateInput.vsix_sha256, candidateInput.archive_sha256].every(x => /^[0-9a-f]{64}$/.test(x || "")))) {
@@ -108,9 +106,9 @@ async function main() {
   let failure = null;
   const receipt = { state: "FAIL", source_sha: process.env.GITHUB_SHA || "local",
     pr_head_sha: process.env.JOSH_ROOM_ACCEPTANCE_HEAD_SHA || "local",
-    runtime: "installed-source-Python-fallback-not-immutable-RCC", storage: "real-loopback-MinIO",
+    runtime: "published-shared-JAT-installed-controller", storage: "real-loopback-MinIO",
     storage_and_native_custody_state: "NOT RUN",
-    platform: process.platform, dependencies: pins, unproven: ["immutable RCC feature artifact", "other providers"] };
+    platform: process.platform, dependencies: pins, unproven: ["other providers"] };
   try {
     const tools = path.join(base, "tools");
     await fsp.mkdir(tools);
@@ -175,19 +173,23 @@ async function main() {
     fixtureEnv = env;
     delete env.JOSH_ROOM_RESULT_FILE;
     delete env.JOSH_ROOM_CREDENTIAL_FILE;
-    let providerCommand = python;
-    let providerPrefix = [];
-    if (candidateInput) {
+    let providerCommand, providerPrefix;
+    {
       await fsp.mkdir(path.join(base, "provider-runtime"));
       const runtime = require(path.join(installed, "runtime.js"));
-      const context = { globalStorageUri: { fsPath: path.join(base, "managed") } };
-      const rcc = await runtime.ensureManagedRcc(context, runtime.readManifest());
+      const context = { extensionPath: installed, globalStorageUri: { fsPath: candidateInput
+        ? path.join(base, "managed") : path.join(profile, "User/globalStorage/joshyorko.josh-room") } };
+      const manifest = runtime.readManifest();
+      const rcc = await runtime.ensureManagedRcc(context, manifest);
       const rccHome = runtime.privatePaths(context).rccHome;
       if (!rccHome.startsWith(base + path.sep)) throw new Error("Candidate RCC storage escaped owned fixture");
+      const shared = candidateInput ? null : await acquireInstalledJat(runtime, context, manifest, rcc, env.PYTHONPATH);
+      const selected = candidateInput || shared;
+      if (shared) Object.assign(env, shared.env);
       Object.assign(env, { ROBOCORP_HOME: rccHome, RCC_HOLOTREE_MODE: "private",
         JOSH_ROOM_RCC_EXE: rcc.executable, JOSH_ROOM_RCC_HOME: rccHome,
-        JOSH_ROOM_CONTROLLER_ROOT: env.PYTHONPATH, JOSH_ROOM_CONTROLLER_ARTIFACT: candidateInput.artifact,
-        JOSH_ROOM_JAT_ROOT: path.join(base, "empty-jat-log-root") });
+        JOSH_ROOM_CONTROLLER_ROOT: env.PYTHONPATH, JOSH_ROOM_CONTROLLER_ARTIFACT: selected.artifact,
+        JOSH_ROOM_JAT_ROOT: shared?.jatRoot || path.join(base, "empty-jat-log-root") });
       const processOptions = candidateProcessOptions(base, rccHome, env.PYTHONPATH, env);
       Object.assign(env, processOptions.env);
       receipt.rcc_process_scope = { home_private: true, mamba_root_private: true,
@@ -214,28 +216,31 @@ async function main() {
           storage_before: previous?.storage_before || previous?.storage || storage };
         fs.writeFileSync(path.join(evidence, "installed-windows-recovery.json"), JSON.stringify(receipt, null, 2));
       };
-      const acquired = runtime.parseJsonOutput(runCandidatePhase("acquire-archive", rcc.executable,
-        ["env", "acquire", "--archive", candidateInput.archive, "--permissive-local", "--json"], { ...processOptions, env, record }));
-      if ((acquired.artifactDigest || acquired.artifact_digest) !== candidateInput.artifact
-        || acquired.verification?.valid !== true) throw new Error("RCC candidate acquisition failed verification");
+      if (candidateInput) {
+        const acquired = runtime.parseJsonOutput(runCandidatePhase("acquire-archive", rcc.executable,
+          ["env", "acquire", "--archive", candidateInput.archive, "--permissive-local", "--json"], { ...processOptions, env, record }));
+        if ((acquired.artifactDigest || acquired.artifact_digest) !== candidateInput.artifact
+          || acquired.verification?.valid !== true) throw new Error("RCC candidate acquisition failed verification");
+      }
       const probeReceipt = path.join(base, "interpreter-rcc-receipt.json");
-      const prefix = candidateExecPrefix(candidateInput.artifact, probeReceipt);
+      const prefix = candidateExecPrefix(selected.artifact, probeReceipt);
       const probe = JSON.parse(runCandidatePhase("interpreter-probe", rcc.executable, [...prefix, "python", "-c",
         "import json,sys,josh_room; print(json.dumps({'prefix':sys.prefix,'executable':sys.executable,'controller':josh_room.__file__}))"], { ...processOptions, env, record }));
-      receipt.rcc_probe_receipt = verifyCandidateReceipt(probeReceipt, candidateInput.artifact);
+      receipt.rcc_probe_receipt = verifyCandidateReceipt(probeReceipt, selected.artifact);
       if (!path.resolve(probe.executable).toLowerCase().startsWith(path.resolve(rccHome).toLowerCase() + path.sep)
         || !path.resolve(probe.controller).toLowerCase().startsWith(path.resolve(env.PYTHONPATH).toLowerCase() + path.sep)) {
         throw new Error("Candidate interpreter or controller origin mismatch");
       }
-      env.JOSH_ROOM_ACCEPTANCE_RCC = JSON.stringify({ command: rcc.executable, artifact: candidateInput.artifact,
-        subject_sha: candidateInput.subject_sha });
-      receipt.rcc_candidate = { artifact: candidateInput.artifact, archive_sha256: candidateInput.archive_sha256,
+      env.JOSH_ROOM_ACCEPTANCE_RCC = JSON.stringify({ command: rcc.executable, artifact: selected.artifact,
+        runtime: receipt.runtime, subject_sha: candidateInput?.subject_sha || run("git", ["rev-parse", "HEAD"], {cwd: repository}) });
+      receipt.rcc_candidate = { artifact: selected.artifact, archive_sha256: selected.archive_sha256,
         rcc_sha256: await runtime.sha256File(rcc.executable), interpreter_inside_private_RCC: true, installed_controller: true };
       const runtimeEnv = Object.fromEntries(["HOME", "MAMBA_ROOT_PREFIX", "ROBOCORP_HOME", "RCC_HOLOTREE_MODE", "JOSH_ROOM_RCC_EXE", "JOSH_ROOM_RCC_HOME",
         "JOSH_ROOM_CONTROLLER_ROOT", "JOSH_ROOM_CONTROLLER_ARTIFACT", "JOSH_ROOM_JAT_ROOT"].map(key => [key, env[key]]));
-      await fsp.writeFile(path.join(base, "candidate-runtime.json"), JSON.stringify({ ...JSON.parse(env.JOSH_ROOM_ACCEPTANCE_RCC), env: runtimeEnv }));
+      await fsp.writeFile(path.join(base, "candidate-runtime.json"), JSON.stringify({
+        ...JSON.parse(env.JOSH_ROOM_ACCEPTANCE_RCC), env: { ...runtimeEnv, ...shared?.env } }));
       providerCommand = rcc.executable;
-      providerPrefix = [...candidateExecPrefix(candidateInput.artifact, path.join(base, "provider-rcc-receipt.json")), "python"];
+      providerPrefix = [...candidateExecPrefix(selected.artifact, path.join(base, "provider-rcc-receipt.json")), "python"];
     }
     const providerErrors = fs.openSync(path.join(base, "provider-errors.log"), "w");
     provider = spawn(providerCommand, [...providerPrefix, path.join(__dirname, "windows_recovery_provider.py")], {
@@ -245,7 +250,7 @@ async function main() {
     await until(async () => {
       if (provider.exitCode !== null) throw new Error("Native provider setup failed");
       return fs.existsSync(path.join(base, "provider-ready.json"));
-    }, "production Dimension/keyset/snapshots", candidateInput ? 480000 : 240000);
+    }, "production Dimension/keyset/snapshots", 480000);
     receipt.storage_and_native_custody_state = "PASS";
     const providerReady = JSON.parse(await fsp.readFile(path.join(base, "provider-ready.json")));
     if (providerReady.history_save_pilot !== "unavailable-on-Windows") throw new Error("Windows history Save availability was not verified");
@@ -377,7 +382,7 @@ async function main() {
         const notification = await cdp.evaluate(`[...document.querySelectorAll('.notification-list-item')].map(node=>node.innerText).join(' ').slice(0,16000)`);
         if (notification && fixtureEnv) {
           const candidateRuntime = fixtureEnv.JOSH_ROOM_ACCEPTANCE_RCC && JSON.parse(fixtureEnv.JOSH_ROOM_ACCEPTANCE_RCC);
-          const sanitizeCommand = candidateRuntime?.command || python;
+          const sanitizeCommand = candidateRuntime.command;
           const sanitizeReceipt = path.join(base, "sanitize-rcc-receipt.json");
           const sanitizePrefix = candidateRuntime ? [...candidateExecPrefix(candidateRuntime.artifact, sanitizeReceipt), "python"] : [];
           const sanitized = spawnSync(sanitizeCommand, [...sanitizePrefix, path.join(__dirname, "windows_recovery_provider.py"), "--sanitize-ui"], {
@@ -409,6 +414,11 @@ async function main() {
       const cleanup = path.join(base, "custody-cleanup.json");
       receipt.cleanup = fs.existsSync(cleanup) && JSON.parse(await fsp.readFile(cleanup)).state === "PASS" ? "PASS" : "FAIL";
       if (provider.exitCode !== 0) { failure ||= new Error("Provider acceptance failed"); receipt.provider_state = "FAIL"; }
+      else {
+        try {
+          receipt.provider_execution = verifyCandidateReceipt(path.join(base, "provider-rcc-receipt.json"), receipt.rcc_candidate.artifact);
+        } catch (error) { failure ||= error; }
+      }
       if (fs.existsSync(path.join(base, "provider-errors.log"))) {
         // Only sanitized exception type/boundary; never copy raw provider or editor logs.
         receipt.provider_error_log_bytes = (await fsp.stat(path.join(base, "provider-errors.log"))).size;
@@ -427,4 +437,21 @@ async function main() {
 }
 
 if (require.main === module) main().catch(error => { console.error(error.message); process.exitCode = 1; });
-module.exports = { digest, pins, connect, until };
+async function acquireInstalledJat(runtime, context, manifest, rcc, controller) {
+  const pin = runtime.selectJatArtifact(manifest.jat, rcc.platform);
+  if (runtime.sourceDigest(controller) !== manifest.controller.source_sha256) {
+    throw new Error("Installed controller digest mismatch");
+  }
+  const jat = await runtime.ensureJatRuntime(context, manifest, rcc);
+  if (jat.artifact !== pin.digest || jat.sourceSha !== manifest.jat.git_sha
+      || await runtime.sha256File(jat.archive) !== pin.archive.sha256) {
+    throw new Error("Installed shared runtime identity mismatch");
+  }
+  return { artifact: jat.artifact, archive_sha256: pin.archive.sha256, jatRoot: jat.jatRoot, env: {
+    JOSH_ROOM_RESTIC_SHA256: pin.verified_shared_runtime.restic_sha256,
+    JOSH_ROOM_RCC_VERSION: rcc.version, JOSH_ROOM_JAT_ARTIFACT: jat.artifact,
+    JOSH_ROOM_JAT_SHA: jat.sourceSha, JOSH_ROOM_JAT_RCC_EXE: rcc.executable,
+  } };
+}
+
+module.exports = { digest, pins, connect, until, acquireInstalledJat };

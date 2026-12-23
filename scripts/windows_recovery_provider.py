@@ -130,7 +130,10 @@ def _run_cli(base, args, candidate, *, run=subprocess.run):
             raise RuntimeError("candidate CLI execution receipt is invalid")
         digest = value.get("artifactDigest", value.get("artifact_digest"))
         code = value.get("exitCode", value.get("exit_code"))
-        if digest != artifact or type(code) is not int or code != result.returncode:
+        verification = value.get("verification")
+        if (digest != artifact or type(code) is not int or code != result.returncode
+                or not isinstance(verification, dict) or verification.get("valid") is not True
+                or verification.get("artifactDigest") != artifact):
             raise RuntimeError("candidate CLI execution receipt artifact or exit mismatch")
         verified = {"artifact": digest, "exit_code": code, "verified": True}
     return result, verified
@@ -283,7 +286,7 @@ def main():
         (base / "provider-pins.json").write_text(json.dumps(pins))
         (base / "provider-ready.json").write_text(json.dumps({"state": "PASS",
             "storage": "real-loopback-MinIO", "custody": status.backend,
-            "controller": "unpublished-immutable-RCC-candidate-installed-controller" if candidate else "installed-source-Python-fallback-not-immutable-RCC",
+            "controller": candidate["runtime"] if candidate else "installed-source-Python-fallback-not-immutable-RCC",
             "history_save_pilot": "unavailable-on-Windows",
             "encryption_domain_id": domain, "key_generation": 1, "existing_private_handoff_cli": True,
             "pins": pins, "cli_no_clobber": True, "native_secret_roundtrips": 4}))

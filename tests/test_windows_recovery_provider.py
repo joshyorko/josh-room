@@ -66,7 +66,8 @@ def test_candidate_cli_receipt_binds_actual_positive_and_negative_exit(tmp_path,
         assert receipt.parent == tmp_path / "rcc-command-receipts"
         assert command.index("--receipt-file") < command.index("--inherit-streams") < command.index("--")
         assert options == {"capture_output": True, "timeout": 120, "check": False}
-        receipt.write_text(json.dumps({"artifactDigest": candidate["artifact"], "exitCode": exit_code}))
+        receipt.write_text(json.dumps({"artifactDigest": candidate["artifact"], "exitCode": exit_code,
+                                       "verification": {"valid": True, "artifactDigest": candidate["artifact"]}}))
         receipts.append(receipt)
         return SimpleNamespace(returncode=exit_code, stdout=b"{}")
 
@@ -78,14 +79,23 @@ def test_candidate_cli_receipt_binds_actual_positive_and_negative_exit(tmp_path,
     assert receipts[0] != receipts[1]
 
 
-@pytest.mark.parametrize("kind", ["missing", "malformed", "artifact", "exit", "string-exit", "boolean-exit"])
+@pytest.mark.parametrize("kind", [
+    "missing", "malformed", "artifact", "exit", "string-exit", "boolean-exit", "unsigned", "unverified", "other",
+])
 def test_candidate_cli_refuses_unverified_receipt(tmp_path, kind):
     (tmp_path / "rcc-command-receipts").mkdir()
     candidate = {"command": "owned-rcc", "artifact": "sha256:" + "a" * 64}
 
     def run(command, **_):
         receipt = Path(command[command.index("--receipt-file") + 1])
-        value = {"artifactDigest": candidate["artifact"], "exitCode": 0}
+        value = {"artifactDigest": candidate["artifact"], "exitCode": 0,
+                 "verification": {"valid": True, "artifactDigest": candidate["artifact"]}}
+        if kind == "unsigned":
+            del value["verification"]
+        elif kind == "unverified":
+            value["verification"]["valid"] = False
+        elif kind == "other":
+            value["verification"]["artifactDigest"] = "sha256:" + "b" * 64
         if kind == "artifact":
             value["artifactDigest"] = "sha256:" + "b" * 64
         elif kind == "exit":

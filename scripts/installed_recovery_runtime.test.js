@@ -1,5 +1,6 @@
 "use strict";
 const test = require("node:test");
+const { acquireInstalledJat } = require("./windows_recovery_installed");
 const assert = require("node:assert/strict");
 const { applyInstalledRuntime } = require("./installed_recovery_runtime");
 const { candidateRuntime } = require("./installed_recovery_runtime");
@@ -147,4 +148,34 @@ test("probe failure retains only allowlisted error categories", () => {
   }), /interpreter-probe failed/);
   assert.deepEqual(records[1].failure_categories, ["missing-inherited-streams-receipt"]);
   assert.doesNotMatch(JSON.stringify(records), /ambient|private/);
+});
+test("installed Windows recovery uses the verified JAT artifact and its Restic identity", async () => {
+  const pin = {
+    digest: "sha256:" + "b".repeat(64), archive: { sha256: "a".repeat(64) },
+    verified_shared_runtime: { restic_sha256: "f".repeat(64) },
+  };
+  const manifest = { controller: { source_sha256: "d".repeat(64) }, jat: { git_sha: "3".repeat(40) } };
+  const rcc = { platform: "win32-x64", executable: "pinned-rcc.exe", version: "v18.20.2" };
+  const shared = { artifact: pin.digest, sourceSha: manifest.jat.git_sha, jatRoot: "source", archive: "verified.rcca" };
+  const runtime = {
+    selectJatArtifact: (jat, lane) => {
+      assert.equal(jat, manifest.jat);
+      assert.equal(lane, rcc.platform);
+      return pin;
+    },
+    sourceDigest: () => manifest.controller.source_sha256,
+    ensureJatRuntime: async () => shared,
+    sha256File: async () => pin.archive.sha256,
+  };
+  const acquire = overrides => acquireInstalledJat({ ...runtime, ...overrides }, {}, manifest, rcc, "controller");
+  const result = await acquire();
+  assert.equal(result.env.JOSH_ROOM_JAT_ARTIFACT, result.artifact);
+  assert.equal(result.env.JOSH_ROOM_RESTIC_SHA256, pin.verified_shared_runtime.restic_sha256);
+  assert.equal(result.env.JOSH_ROOM_JAT_RCC_EXE, rcc.executable);
+  await assert.rejects(acquire({ sourceDigest: () => "other" }), /controller digest/);
+  await assert.rejects(acquire({ sha256File: async () => "other" }), /shared runtime identity/);
+  for (const key of ["artifact", "sourceSha"]) {
+    await assert.rejects(acquire({ ensureJatRuntime: async () => ({ ...shared, [key]: "other" }) }),
+      /shared runtime identity/);
+  }
 });

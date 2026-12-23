@@ -410,10 +410,11 @@ function controllerSourceVersion(controllerRoot) {
 }
 
 function verifyControllerSource(root, expected) {
-  if (!expected || controllerSourceVersion(root) !== expected) {
-    invalidateSaveSession();
-    throw new Error("The installed controller changed. Reload the extension before saving.");
-  }
+  try {
+    if (expected && controllerSourceVersion(root) === expected) return;
+  } catch { /* A missing or linked source tree also invalidates the interpreter. */ }
+  invalidateSaveSession();
+  throw new Error("The installed controller changed. Reload the extension before saving.");
 }
 
 function sharedState(manifest, rcc, jat, controllerRoot) {
@@ -474,7 +475,7 @@ async function startRuntimeReadiness(context, progressReporter, cancellationToke
     // Defer initialization until the first consumer is attached.
     managedRuntimePromise = Promise.resolve().then(() => runtimeReadinessOverride
       || initializeManagedRuntime(context, reporter, preparation.controller.token)).then((state) => {
-      if (preparation.controller.token.isCancellationRequested) throw cancellationError();
+      if (runtimePreparation !== preparation || preparation.controller.token.isCancellationRequested) throw cancellationError();
       setRuntimeLifecycle("RUNTIME_READY", "Managed runtime ready; cached artifacts reused when available");
       if (state?.sessionSource) {
         const { root, kind } = openWorkspaceBinding();
@@ -486,7 +487,7 @@ async function startRuntimeReadiness(context, progressReporter, cancellationToke
       setRuntimeLifecycle(cancelled ? "CANCELLED" : "FAILED", cancelled
         ? "Runtime preparation cancelled. Select Retry to continue."
         : `Josh Room runtime unavailable: ${sanitizeControllerText(error.message)}`);
-      managedRuntimePromise = undefined;
+      if (runtimePreparation === preparation) managedRuntimePromise = undefined;
       throw error;
     }).finally(() => {
       preparation.controller.dispose();
@@ -6850,6 +6851,8 @@ async function exploreRoom3D(item, { launch = require("./room-view").launchRoomV
 }
 
 module.exports.deactivate = async () => {
+  runtimePreparation?.controller.cancel();
+  managedRuntimePromise = undefined;
   const stopped = preparedSave?.process.finished;
   invalidateSaveSession();
   await Promise.all([stopRoomView(), stopped]);

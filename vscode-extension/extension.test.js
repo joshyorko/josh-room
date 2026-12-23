@@ -446,6 +446,97 @@ function loadExtensionWithRealProcesses(vscodeMock) {
   }
 }
 
+function preparedCatalogFixture(t) {
+  const root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "catalog-preparation-")));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const { vscode } = createVscodeMock(root);
+  const extension = loadExtensionWithRealProcesses(vscode);
+  const hook = extension.__test__;
+  t.after(() => extension.deactivate());
+  writeStatMarker(root);
+  const marker = path.join(root, ".josh-room.json");
+  fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker)), format_version: 4,
+    composition_namespace: "1".repeat(32) }));
+  fs.writeFileSync(path.join(root, ".josh-room-composition.json"), "{}");
+  const controllerRoot = path.join(root, "controller");
+  fs.mkdirSync(controllerRoot);
+  const source = path.join(controllerRoot, "module.py");
+  fs.writeFileSync(source, "# initial");
+  const executable = path.join(root, "owned-rcc");
+  fs.writeFileSync(executable, `#!${process.execPath}
+    if (!process.argv.includes("--save-session") || process.env.JOSH_ROOM_PROVIDER_CREDENTIALS
+        || process.env.JOSH_ROOM_ENCRYPTION_MATERIAL) process.exit(2);
+    console.log(JSON.stringify({ save: 1, stage: "ready" }));
+    process.stdin.resume();
+  `, { mode: 0o700 });
+  const state = {
+    mode: "artifact", controllerRoot, sessionSource: hook.controllerSourceVersion(controllerRoot),
+    rcc: { executable, version: "v18.20.2", platform: "linux-x64" },
+    controller: { artifact: "sha256:" + "a".repeat(64) },
+  };
+  hook.setExtensionContextForTests({ extensionPath: __dirname, globalStorageUri: { fsPath: path.join(root, "storage") },
+    extension: { packageJSON: extensionPackageJson }, secrets: { get: () => assert.fail("idle credential read") } });
+  hook.setRuntimeReadinessForTests(state);
+  return { root, vscode, extension, hook, source, state };
+}
+
+test("a prepared controller closes on unreadable or replaced source and on runtime invalidation",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, source, state } = preparedCatalogFixture(t);
+    for (const damage of ["symlink", "replace", "invalidate"]) {
+      hook.setRuntimeReadinessForTests(state);
+      await hook.runtimeFor(root);
+      const session = hook.preparedSave();
+      assert.ok(session && await session.started);
+      if (damage === "invalidate") {
+        hook.setRuntimeReadinessForTests(undefined);
+      } else {
+        if (damage === "replace") fs.writeFileSync(source, "# changed");
+        else {
+          fs.unlinkSync(source);
+          fs.symlinkSync(path.join(root, "absent"), source);
+        }
+        await assert.rejects(hook.runtimeFor(root), /installed controller changed/);
+        fs.unlinkSync(source);
+        fs.writeFileSync(source, "# initial");
+      }
+      assert.equal(hook.preparedSave(), undefined);
+      await session.finished;
+      assert.equal(session.stage, "closed");
+    }
+  });
+
+test("an untrusted or mismatched workspace cannot prewarm the Save controller",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, state, vscode } = preparedCatalogFixture(t);
+    vscode.workspace.isTrusted = false;
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+    vscode.workspace.isTrusted = true;
+    const marker = path.join(root, ".josh-room.json");
+    fs.writeFileSync(marker, JSON.stringify({ ...JSON.parse(fs.readFileSync(marker)),
+      workspace_path_sha256: "0".repeat(64) }));
+    hook.setRuntimeReadinessForTests(state);
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+    hook.setRuntimeReadinessForTests(state);
+    writeStatMarker(root, { project_id: "ordinary" });
+    await hook.runtimeFor(root);
+    assert.equal(hook.preparedSave(), undefined);
+  });
+
+test("late readiness after deactivation never starts a Save process",
+  { skip: process.platform !== "linux" }, async t => {
+    const { root, hook, extension, state } = preparedCatalogFixture(t);
+    let ready;
+    hook.setRuntimeReadinessForTests(new Promise(resolve => { ready = resolve; }));
+    const acquiring = hook.runtimeFor(root);
+    await extension.deactivate();
+    ready(state);
+    await assert.rejects(acquiring, /cancel/i);
+    assert.equal(hook.preparedSave(), undefined);
+  });
+
 function stubRuntimeAcquisition(t, extension, acquire) {
   extension.__test__.setRuntimeForTests(undefined);
   const runtime = require("./runtime");
