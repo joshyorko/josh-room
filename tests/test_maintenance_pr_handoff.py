@@ -47,11 +47,11 @@ elif name == "gh" and args[:2] == ["pr", "list"]:
         command.write_text(f"#!{sys.executable}\n" + recorder)
         command.chmod(0o755)
     report = {
-        "candidate": "v18.19.6", "artifact_release_tag": "qualified-controller-release",
+        "candidate": "v18.20.2",
         "source_sha": SOURCE_SHA, "jat_release_tag": "v0.1.12-jat-runtime",
         "jat_source_sha": "c" * 40, "jat_source_handoff": {"from": "d" * 40, "to": "c" * 40},
         "jat_source_archive": {"sha256": "e" * 64}, "release_version": "0.1.33",
-        "platforms": {platform: {"input_digest": "sha256:" + "f" * 64, "artifact_digest": "sha256:" + "1" * 64} for platform in ("linux-x64", "win32-x64")},
+        "platforms": {platform: {"controller_sha256": "f" * 64, "artifact_digest": "sha256:" + "2" * 64} for platform in ("linux-x64", "win32-x64")},
         "jat_platforms": {platform: {"digest": "sha256:" + "2" * 64} for platform in ("linux-x64", "win32-x64")},
     }
     package = tmp_path / "vscode-extension" / "package.json"
@@ -84,7 +84,8 @@ def test_unchanged_pushed_branch_resumes_pr_and_exact_sha_ci(tmp_path, existing_
     assert ["gh", "workflow", "run", "ci.yml", "--repo", "example/synthetic-room", "--ref", "maintenance/rcc-runtimes", "--field", f"source_sha={BRANCH_SHA}"] in calls
     assert json.loads(report_path.read_text()) == report
     body = (tmp_path / "controller-promotion-pr.md").read_text()
-    assert "Artifact release: qualified-controller-release" in body
+    assert "JAT release: v0.1.12-jat-runtime" in body
+    assert "controller source/artifact: " + "f" * 64 + " / sha256:" + "2" * 64 in body
     assert "JAT source handoff: " + "d" * 40 + " -> " + "c" * 40 in body
 
 

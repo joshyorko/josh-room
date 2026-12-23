@@ -31,6 +31,9 @@ PRODUCT_ACTION_FIELDS = {
     "workspace_edit": set(),
     "entry_ready": {"surface"},
     "workspace_save_ack": set(),
+    "open_verified_child": set(),
+    "edit_verified_child": set(),
+    "child_save_ack": set(),
 }
 
 

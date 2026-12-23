@@ -367,9 +367,12 @@ def test_rcc_maintenance_pairs_jat_candidate_and_opens_only_a_draft_consumer_pr(
     assert "JAT source handoff" in _steps(promote)
 
 
-def test_manual_controller_builder_uses_manifest_pins_without_old_version_label():
-    workflow = (WORKFLOWS / "controller-artifact.yml").read_text()
-    assert "v18.19.5" not in workflow
-    assert "inputs.rcc_sha256" not in workflow
-    assert "jq -er '.rcc.version'" in workflow
-    assert "$manifest.rcc.version" in workflow
+def test_shared_runtime_executes_both_native_platforms_without_a_room_builder():
+    assert not (WORKFLOWS / "controller-artifact.yml").exists()
+    jobs = _workflow("rcc-candidate-qualification.yml")["jobs"]
+    assert "qualify_shared_runtime.py" in _steps(jobs["qualify"])
+    matrix = jobs["qualify"]["strategy"]["matrix"]["include"]
+    assert {row["platform"]: row["runner"] for row in matrix} == {
+        "linux-x64": "ubuntu-latest", "win32-x64": "windows-latest",
+    }
+    assert "gh release create" not in _steps(jobs["promote"])

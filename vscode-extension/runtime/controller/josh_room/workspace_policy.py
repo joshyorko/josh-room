@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import fnmatch
 import hashlib
 import json
 import os
+import re
 import stat
 from dataclasses import dataclass
-from functools import lru_cache
+from functools import cached_property, lru_cache
 from pathlib import Path
 
 _DEFAULTS_PATH = Path(__file__).with_name("workspace_capture_defaults.json")
@@ -62,24 +64,12 @@ def _glob_matches(pattern: tuple[str, ...], path: tuple[str, ...]) -> bool:
         )
     if not path:
         return False
-    import fnmatch
-
     if not fnmatch.fnmatchcase(path[0], pattern[0]):
         return False
     return _glob_matches(pattern[1:], path[1:])
 
 
 def _rule_matches(path_parts: tuple[str, ...], pattern: tuple[str, ...]) -> bool:
-    if (
-        len(pattern) == 2
-        and pattern[0] == "**"
-        and "*" not in pattern[1]
-        and "?" not in pattern[1]
-        and "[" not in pattern[1]
-    ):
-        return pattern[1] in path_parts
-    if len(pattern) == 1 and pattern[0] != "**":
-        return any(_glob_matches(pattern, (part,)) for part in path_parts)
     return any(
         _glob_matches(pattern, path_parts[:length])
         for length in range(1, len(path_parts) + 1)
@@ -190,6 +180,26 @@ class CapturePolicy:
     active_runtime_relative: str | None
     capture_mode: str = "full-repository"
 
+    @cached_property
+    def _rule_index(self):
+        """Group basename rules and skip path globs missing a required literal."""
+        names = set()
+        globs = []
+        by_component = {}
+        unindexed = []
+        for pattern in self.patterns:
+            literal = next((part for part in reversed(pattern) if not any(c in part for c in "*?[")), None)
+            if len(pattern) == 1 or (len(pattern) == 2 and pattern[0] == "**"):
+                if literal is not None:
+                    names.add(literal)
+                else:
+                    globs.append(fnmatch.translate(pattern[-1]))
+            elif literal is not None:
+                by_component.setdefault(literal, []).append(pattern)
+            else:
+                unindexed.append(pattern)
+        return names, re.compile("|".join(globs)) if globs else None, by_component, unindexed
+
     def is_excluded(self, relative_path: str | Path) -> bool:
         parts = _normalized_relative(relative_path)
         if parts is None:
@@ -205,7 +215,15 @@ class CapturePolicy:
             runtime = tuple(self.active_runtime_relative.split("/"))
             if parts[: len(runtime)] == runtime:
                 return True
-        return any(_rule_matches(parts, pattern) for pattern in self.patterns)
+        names, globs, by_component, unindexed = self._rule_index
+        if not names.isdisjoint(parts) or (globs and any(map(globs.match, parts))):
+            return True
+        if by_component:
+            for part in parts:
+                for pattern in by_component.get(part, ()):
+                    if _rule_matches(parts, pattern):
+                        return True
+        return any(_rule_matches(parts, pattern) for pattern in unindexed) if unindexed else False
 
     def resolved_restic_excludes(self, root: Path) -> tuple[str, ...]:
         """Resolve pruned paths so broad globs cannot discard Git internals."""

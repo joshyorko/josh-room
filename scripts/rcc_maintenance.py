@@ -16,8 +16,10 @@ OWNER = "joshyorko"
 REPO = "rcc"
 API_ROOT = f"https://api.github.com/repos/{OWNER}/{REPO}"
 RELEASE_LINE = re.compile(r"^v18\.19\.(\d+)$")
-RATTLER_TAG = "v18.20.0"
-RATTLER_SOURCE_SHA = "734a6ed24b603ab1c32ee9246e17f04686216f31"
+RATTLER_TAGS = {
+    "v18.20.0": "734a6ed24b603ab1c32ee9246e17f04686216f31",
+    "v18.20.2": "ba834191c7e408fc37700f675c841e03222cec35",
+}
 SHA256 = re.compile(r"^sha256:([0-9a-f]{64})$")
 PLATFORMS = {
     "linux-x64": {"asset": "rcc-linux64", "index_field": "linux"},
@@ -52,8 +54,8 @@ def _release_candidates(releases: list[dict]) -> list[tuple[tuple[int, int], dic
         tag = str(release.get("tag_name", ""))
         if release.get("draft") or release.get("prerelease"):
             continue
-        if tag == RATTLER_TAG:
-            candidates.append(((20, 0), release))
+        if tag in RATTLER_TAGS:
+            candidates.append(((20, int(tag.split(".")[-1])), release))
         elif match := RELEASE_LINE.fullmatch(tag):
             candidates.append(((19, int(match.group(1))), release))
     return candidates
@@ -127,8 +129,8 @@ def verify_release(release: dict) -> dict:
     if not _release_candidates([release]):
         raise ValueError("RCC release is outside the stable allowlist")
     commit = resolve_tag_commit(tag)
-    if tag == RATTLER_TAG and commit != RATTLER_SOURCE_SHA:
-        raise ValueError("RCC v18.20.0 tag does not match its pinned source")
+    if tag in RATTLER_TAGS and commit != RATTLER_TAGS[tag]:
+        raise ValueError(f"RCC {tag} tag does not match its pinned source")
     assets = {asset.get("name"): asset for asset in release.get("assets", [])}
     index_asset = assets.get("index.json")
     if not index_asset:
@@ -181,10 +183,7 @@ def _atomic_write_json(path: Path, value: dict) -> None:
 
 
 def write_candidate_manifest(root: Path, candidate: dict, destination: Path) -> None:
-    source = root / "vscode-extension/runtime/controller-artifact-manifest.json"
-    value = json.loads(source.read_text(encoding="utf-8"))
-    value.setdefault("rcc", {})["version"] = candidate["version"]
-    value["rcc"]["platforms"] = candidate["platforms"]
+    value = {"rcc": {key: candidate[key] for key in ("version", "source_sha", "platforms")}}
     destination.parent.mkdir(parents=True, exist_ok=True)
     _atomic_write_json(destination, value)
 
@@ -193,7 +192,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=Path.cwd())
     parser.add_argument("--report", type=Path, default=Path("artifacts/rcc-maintenance-report.json"))
-    parser.add_argument("--candidate-manifest", type=Path, help="write verified RCC pins into an isolated controller manifest")
+    parser.add_argument("--candidate-manifest", type=Path, help="write verified RCC pins for shared runtime qualification")
     args = parser.parse_args(argv)
     root = args.root.resolve()
     report_path = args.report if args.report.is_absolute() else root / args.report

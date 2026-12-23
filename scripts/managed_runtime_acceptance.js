@@ -155,16 +155,18 @@ async function main() {
     const options = { platform, onProgress: (event) => events.push(event) };
 
     const rcc = await runtime.ensureManagedRcc(context, manifest, options);
-    const jatRcc = await runtime.ensureManagedJatRcc(context, manifest, options);
-    const controller = await runtime.ensureControllerRuntime(context, manifest, rcc, options);
-    const jat = await runtime.ensureJatRuntime(context, manifest, jatRcc, options);
-
-    const controllerPin = runtime.selectControllerArtifact(manifest.controller, platform);
+    const jat = await runtime.ensureJatRuntime(context, manifest, rcc, options);
     const jatPin = runtime.selectJatArtifact(manifest.jat, platform);
     const paths = runtime.privatePaths(context);
     const controllerRoot = path.join(extension, "runtime", "controller");
+    const controllerDigest = runtime.sourceDigest(controllerRoot);
+    if (controllerDigest !== manifest.controller.source_sha256 || controllerDigest !== lock.controller.source_sha256) {
+      throw new Error("candidate controller does not match its source lock");
+    }
     const environment = {
       ...process.env,
+      PYTHONSAFEPATH: "1", PYTHONDONTWRITEBYTECODE: "1", PYTHONNOUSERSITE: "1",
+      JOSH_ROOM_RESTIC_SHA256: jatPin.verified_shared_runtime.restic_sha256,
       JOSH_ROOM_EXTENSION_VERSION: manifest.extension_version,
       ROBOCORP_HOME: paths.rccHome,
       RCC_HOLOTREE_MODE: "private",
@@ -172,9 +174,9 @@ async function main() {
       JOSH_ROOM_RCC_HOME: paths.rccHome,
       JOSH_ROOM_RCC_EXE: rcc.executable,
       JOSH_ROOM_RCC_VERSION: rcc.version,
-      JOSH_ROOM_JAT_RCC_EXE: jatRcc.executable,
+      JOSH_ROOM_JAT_RCC_EXE: rcc.executable,
       JOSH_ROOM_CONTROLLER_ROOT: controllerRoot,
-      JOSH_ROOM_CONTROLLER_ARTIFACT: controller.artifact,
+      JOSH_ROOM_CONTROLLER_ARTIFACT: jat.artifact,
       JOSH_ROOM_JAT_ROOT: jat.jatRoot,
       JOSH_ROOM_JAT_ARTIFACT: jat.artifact,
       JOSH_ROOM_JAT_RELEASE_TAG: manifest.jat.release_tag,
@@ -190,7 +192,7 @@ async function main() {
         return null;
       }
     };
-    const runManaged = (args, prefix, name, cwd, { inheritStreams = true, resultFile = null } = {}) => {
+    const runManaged = (args, prefix, name, cwd, { resultFile = null } = {}) => {
       const receipt = path.join(paths.logsRoot, `${prefix}-${name}.json`);
       const invocationEnvironment = { ...environment };
       if (resultFile) {
@@ -198,12 +200,15 @@ async function main() {
         fs.mkdirSync(path.dirname(resultFile), { recursive: true, mode: 0o700 });
         invocationEnvironment.JOSH_ROOM_RESULT_FILE = resultFile;
       }
-      const command = ["--no-build", "env", "exec", "--artifact", controllerPin.digest, "--permissive-local"];
-      if (inheritStreams) command.push("--inherit-streams", "--receipt-file", receipt);
-      else command.push("--json");
+      const command = ["--no-build", "env", "exec", "--artifact", jatPin.digest, "--permissive-local"];
+      command.push("--inherit-streams", "--receipt-file", receipt, "--json");
       command.push("--", ...args);
       try {
         const output = childProcess.execFileSync(rcc.executable, command, { cwd, env: invocationEnvironment, stdio: ["ignore", "pipe", "pipe"], encoding: "utf8", maxBuffer: 4 * 1024 * 1024 });
+        const executed = readManagedResult(receipt);
+        if (executed?.artifactDigest !== jatPin.digest || executed?.verification?.valid !== true || executed?.exitCode !== 0) {
+          throw new Error(prefix + "-" + name + " returned an unverified shared RCC receipt");
+        }
         if (resultFile && !readManagedResult(resultFile)) {
           throw new Error(`${prefix}-${name} did not produce a valid Josh Room result`);
         }
@@ -239,7 +244,7 @@ async function main() {
       "managed-controller",
       name,
       controllerRoot,
-      { inheritStreams: false, resultFile: path.join(paths.logsRoot, `managed-controller-${name}-result.json`) },
+      { resultFile: path.join(paths.logsRoot, `managed-controller-${name}-result.json`) },
     );
     const runManagedTool = (args, name) => runManaged(args, "managed-tool", name, root);
     const runManagedJatServe = async (haul, name) => {
@@ -249,7 +254,7 @@ async function main() {
         JAT_RUN_DIR: path.join(root, `jat-run-${name}`),
         PYTHONPATH: [path.join(jat.jatRoot, "src"), jat.jatRoot, controllerRoot].join(path.delimiter),
       };
-      const child = childProcess.spawn(jatRcc.executable, [
+      const child = childProcess.spawn(rcc.executable, [
         "--no-build", "env", "exec", "--artifact", jatPin.digest, "--permissive-local", "--json", "--",
         "python", "-m", "jat.cli", "serve", "--haul", haul, "--mode", "files",
         "--fileserver-port", String(port), "--json",
@@ -306,10 +311,9 @@ async function main() {
       throw new Error("managed private runtime protection did not pass");
     }
     const resticInstallation = JSON.parse(runManagedTool([
-      "python", path.join(controllerRoot, "install_restic.py"),
-      "--manifest", path.join(extension, "runtime", "restic-manifest.json"),
-      "--destination", paths.runtimeRoot, "--platform", platform,
-    ], "restic-install").trim());
+      "python", "-c", "import json; from josh_room.room_store_bridge import _runtime_platform, _shared_restic_executable; print(json.dumps({'executable': str(_shared_restic_executable(_runtime_platform())), 'version': '0.19.1'}))",
+    ], "restic-shared").trim());
+    runManagedTool(["python", path.join(repository, "scripts", "controller_crypto_smoke.py")], "controller-crypto");
     const resticPhase0 = JSON.parse(runManagedTool([
       "python", path.join(repository, "scripts", "room_store_probe.py"),
       "--restic", resticInstallation.executable,
@@ -543,16 +547,15 @@ async function main() {
 
     const beforeWarm = events.length;
     const unavailableProvider = async () => { throw new Error("provider must not be contacted after acquisition"); };
-    await runtime.ensureControllerRuntime(context, manifest, rcc, { ...options, download: unavailableProvider });
-    await runtime.ensureJatRuntime(context, manifest, jatRcc, { ...options, download: unavailableProvider });
+    await runtime.ensureJatRuntime(context, manifest, rcc, { ...options, download: unavailableProvider });
     if (events.slice(beforeWarm).some((event) => /Downloading|Importing/.test(event.message || ""))) {
       throw new Error("warm managed-runtime reuse attempted a provider download");
     }
 
     const corruptContext = { globalStorageUri: { fsPath: path.join(root, "corrupt-storage") }, extensionPath: extension };
     await expectRejected(
-      "corrupt controller archive",
-      () => runtime.ensureControllerRuntime(corruptContext, manifest, rcc, {
+      "corrupt shared archive",
+      () => runtime.ensureJatRuntime(corruptContext, manifest, rcc, {
         platform,
         download: async (_url, destination) => fsp.writeFile(destination, Buffer.from("corrupt archive")),
       }),
@@ -579,7 +582,7 @@ async function main() {
       jat_source_sha: "0".repeat(40),
       jat_artifact_digest: "sha256:" + "0".repeat(64),
       controller_source_version: "0".repeat(64),
-      controller_artifact_digest: "unpublished",
+      portable_jat_artifact_digest: "unpublished",
     };
     await runtime.writeLocalFallbackRecord(staleContext, stale);
     if (runtime.localFallbackRecordMatches(runtime.readLocalFallbackRecord(staleContext), {
@@ -587,7 +590,7 @@ async function main() {
       extension_version: manifest.extension_version,
       jat_source_sha: jat.sourceSha,
       jat_artifact_digest: jat.artifact,
-      controller_artifact_digest: controller.artifact,
+      portable_jat_artifact_digest: jat.artifact,
     })) throw new Error("stale runtime receipt was accepted");
 
     const rccPin = manifest.rcc.platforms[platform];
@@ -597,7 +600,7 @@ async function main() {
       source_sha: childProcess.execFileSync("git", ["rev-parse", "HEAD"], { cwd: repository, encoding: "utf8" }).trim(),
       vsix: { asset: "candidate.vsix", ...(await fileIdentity(runtime, candidate)), extension_version: manifest.extension_version },
       rcc: { version: rcc.version, source_sha: lock.rcc.source_sha, asset: rccPin.asset, ...(await fileIdentity(runtime, rcc.executable)) },
-      jat_rcc: { version: jatRcc.version, asset: runtime.readManifest(manifest).jat.rcc.platforms[platform].asset, ...(await fileIdentity(runtime, jatRcc.executable)) },
+      jat_rcc: { version: rcc.version, asset: rccPin.asset, ...(await fileIdentity(runtime, rcc.executable)) },
       dependencies: { boto3: dependencyProbe },
       private_runtime: privateRuntime,
       git_recovery: gitRecovery,
@@ -605,22 +608,22 @@ async function main() {
       hauler_roundtrip: haulerRoundTrip,
       restic: { version: resticInstallation.version, platform, ...(await fileIdentity(runtime, resticInstallation.executable)), metrics: resticPhase0.metrics },
       controller: {
-        release_tag: lock.controller.release_tag,
-        artifact_digest: controllerPin.digest,
-        specification_digest: controllerPin.specification_digest,
-        archive: { asset: controllerPin.archive.asset, ...(await fileIdentity(runtime, controller.archive)) },
-        source_sha: lock.controller.source_sha,
+        release_tag: lock.jat.release_tag,
+        artifact_digest: jatPin.digest,
+        specification_digest: jatPin.specification_digest,
+        archive: { asset: jatPin.archive.asset, ...(await fileIdentity(runtime, jat.archive)) },
+        source_sha256: controllerDigest,
         rcc_version: rcc.version,
       },
       jat: {
-        release_tag: lock.jat.environment_artifact.release_tag,
+        release_tag: lock.jat.release_tag,
         artifact_digest: jatPin.digest,
         specification_digest: jatPin.specification_digest,
         archive: { asset: jatPin.archive.asset, ...(await fileIdentity(runtime, jat.archive)) },
         source_sha: jat.sourceSha,
         rcc_version: rcc.version,
       },
-      checks: ["clean-installed-vsix", "cold-acquire", "warm-no-build", "provider-unavailable-after-acquire", "corrupt-archive-rejection", "wrong-rcc-rejection", "stale-receipt-rejection", "controller-cli", "legacy-local-jat-save", "legacy-local-jat-enter", "legacy-jat-build", "legacy-jat-inspect", "legacy-jat-clean-room-restore-bytes-and-mode", "legacy-jat-serve", "jat-env-exec", "restic-package", "restic-phase0", "private-runtime", ...(platform === "win32-x64" ? ["windows-room-store-incremental-noop-rename-delete", "windows-room-store-enter", "windows-portable-jat-export-clean-room-restore", "windows-room-store-path-guards"] : [])],
+      checks: ["shared-runtime-exec", "clean-installed-vsix", "cold-acquire", "warm-no-build", "provider-unavailable-after-acquire", "corrupt-archive-rejection", "wrong-rcc-rejection", "stale-receipt-rejection", "controller-cli", "legacy-local-jat-save", "legacy-local-jat-enter", "legacy-jat-build", "legacy-jat-inspect", "legacy-jat-clean-room-restore-bytes-and-mode", "legacy-jat-serve", "jat-env-exec", "restic-package", "restic-phase0", "private-runtime", ...(platform === "win32-x64" ? ["windows-room-store-incremental-noop-rename-delete", "windows-room-store-enter", "windows-portable-jat-export-clean-room-restore", "windows-room-store-path-guards"] : [])],
     };
     for (const filename of fs.existsSync(paths.logsRoot) ? fs.readdirSync(paths.logsRoot) : []) {
       if ((filename.startsWith("managed-controller-") || filename.startsWith("managed-tool-") || filename.startsWith("managed-jat-") || filename.startsWith("jat-artifact-")) && filename.endsWith(".json")) {

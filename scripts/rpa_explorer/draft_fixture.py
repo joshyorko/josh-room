@@ -114,7 +114,8 @@ def observations(scope, confirm):
 
 def evidence(mode):
     if mode == "runtime_source":
-        modules = [cli, instant_edit]
+        from josh_room import composition_updates, restic_store, save_session
+        modules = [cli, instant_edit, composition_updates, restic_store, save_session]
         result = {"python": sys.version.split()[0], "source": {module.__name__: {
             "path": str(Path(module.__file__).resolve()), "sha256": digest(Path(module.__file__).read_bytes())}
             for module in modules}}

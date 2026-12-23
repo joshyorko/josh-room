@@ -1,6 +1,8 @@
+import fnmatch
 import json
 import os
 import subprocess
+from itertools import product
 from pathlib import Path
 
 import pytest
@@ -8,6 +10,41 @@ from jsonschema import validate
 
 from josh_room import workspace_policy
 from josh_room.workspace_policy import load_capture_policy
+
+
+def test_mixed_exclusions_match_each_original_rule_and_its_descendants():
+    def matches(parts, pattern):
+        if len(pattern) == 1:
+            return any(fnmatch.fnmatchcase(part, pattern[0]) for part in parts)
+        return any(workspace_policy._glob_matches(pattern, parts[:end]) for end in range(1, len(parts) + 1))
+
+    rules = (
+        "build", "**/.cache", "*.log", "**/file?.py", "tmp-*", "docs/_build",
+        "**/out/data", "dir/**", "*/out/**", "src/**/out", "**/a*/**/file?.py",
+        "a*/**/src/*.txt", "**/file?.py/**", "[ab]", "**/[ab]", "a+.(b)|c",
+    )
+    paths = [
+        parts for depth in range(1, 4)
+        for parts in product(("src", "data", "docs", "out", "a", "dir", "_build", "fileé.py",
+                              ".cache", "build", "tmp-1", "test.log", "a+.(b)|c", "file1.txt"), repeat=depth)
+    ]
+    for group in (rules[:5], rules[5:10], rules[10:], rules):
+        patterns = tuple(tuple(rule.split("/")) for rule in group)
+        policy = workspace_policy.CapturePolicy("synthetic", patterns, None)
+        for parts in paths:
+            expected = any(matches(parts, pattern) for pattern in patterns)
+            assert policy.is_excluded("/".join(parts)) == expected, (parts, group)
+
+
+def test_indexed_exclusions_respect_git_ancestors_and_runtime():
+    ignore = b"**/objects\n**/refs/*\n**/cache\n*.log\nwork/docs/**\n"
+    policy = workspace_policy.policy_for_ignore(ignore, "tools/runtime")
+    for path in ("cache/.git/HEAD", "work/docs/.git/HEAD", "tools/runtime/.git/config", "work/logs/a.log"):
+        assert policy.is_excluded(path)
+    for path in (".git/objects/data", "work/.git/refs/heads/cache", "work/.git/some.log", "src/work/docs/readme"):
+        assert not policy.is_excluded(path)
+    source_only = workspace_policy.policy_for_ignore(ignore + b"# josh-room capture-mode: source-only\n")
+    assert source_only.is_excluded("work/.git/objects/data")
 
 
 def test_ignore_read_failure_closes_its_file_descriptor(tmp_path, monkeypatch):

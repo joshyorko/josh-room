@@ -227,3 +227,47 @@ def test_minio_encryption_status_sanitizes_sdk_denial(tmp_path, monkeypatch, cap
     output = capsys.readouterr()
     assert json.loads(output.out)["error_code"] == "access-denied"
     assert "private-status-sentinel" not in output.out + output.err
+
+
+@pytest.mark.parametrize("provider,action", [
+    ("minio", "plan-child-save"), ("minio", "save-child"),
+    ("s3", "plan-whole-catalog-save"), ("s3", "save-whole-catalog"),
+])
+def test_bound_save_rechecks_remote_identity_even_with_valid_cached_key(
+    command, tmp_path, monkeypatch, capsys, provider, action,
+):
+    selected, backend = native(provider, monkeypatch)
+    monkeypatch.setattr(cli, "_effective_dimension", lambda _: selected)
+    monkeypatch.setattr(auth, "_runtime_root", lambda: tmp_path / "session")
+    cached = tmp_path / "handoff"
+    cached.write_text(synthetic_identity("operational"))
+    cached.chmod(0o600)
+    monkeypatch.setenv("JOSH_ROOM_ENCRYPTION_MATERIAL", str(cached))
+    monkeypatch.setattr(crypto, "derive_recipient", lambda path:
+                        OPERATIONAL_RECIPIENT if path.read_text() == cached.read_text() else RECOVERY_RECIPIENT)
+    backend.control = make_keyset("changed", provider=provider, endpoint=selected.endpoint).to_json()
+    target = (["--room", "child", "--child-snapshot", "jat-one"] if "child" in action
+              else ["--parent-room", "parent", "--parent-snapshot", "jat-one"])
+    approval = [] if action.startswith("plan-") else ["--approve", "1" * 64]
+    code = cli.main(["composition", action, "--dimension", provider, "--namespace", NAMESPACE,
+                     "--operation-id", "save-op", "--workspace", str(tmp_path / "workspace"),
+                     *target, *approval, "--json"])
+    output = capsys.readouterr()
+    assert code != 0 and json.loads(output.out)["error_code"] == "encryption-keyset-invalid"
+    assert [call[0] for call in backend.calls] == ["read_control"]
+    assert not list((tmp_path / "session").iterdir())
+    for name in ("operational", "changed"):
+        assert synthetic_identity(name) not in output.out + output.err
+
+
+def test_r2_encryption_status_does_not_open_storage_or_authorize(tmp_path, monkeypatch, capsys):
+    selected = dimension(provider="r2")
+    monkeypatch.setattr(cli, "DimensionRegistry", lambda _: SimpleNamespace(select=lambda _: selected))
+    monkeypatch.setattr(cli, "_instance_root", lambda: tmp_path)
+    monkeypatch.setattr(cli, "private_config", dict)
+    monkeypatch.setattr(cli, "_backend", lambda *_: pytest.fail("opened storage"))
+    monkeypatch.setattr(cli, "load_runtime_session", lambda **_: pytest.fail("requested OAuth"))
+    assert cli.main(["encryption", "status", "--dimension", selected.dimension_id, "--json"]) == 0
+    assert json.loads(capsys.readouterr().out) == {
+        "ok": True, "provider": "r2", "state": "legacy-cloudflare", "dimension_id": selected.dimension_id,
+    }

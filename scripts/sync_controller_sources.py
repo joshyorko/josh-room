@@ -31,12 +31,6 @@ def synchronize(root: Path, *, names: list[str] | None = None) -> list[str]:
             if not target.exists() or target.read_bytes() != content:
                 target.write_bytes(content)
                 changed.append(str(target.relative_to(root)))
-        for name in ("install_restic.py", "install_age.py"):
-            installer = root / relative / name
-            content = (root / "scripts" / name).read_bytes()
-            if not installer.exists() or installer.read_bytes() != content:
-                installer.write_bytes(content)
-                changed.append(str(installer.relative_to(root)))
     return changed
 
 

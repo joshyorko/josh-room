@@ -127,10 +127,12 @@ test("inherited RCC execution always supplies its required receipt before the ch
 test("probe receipt admission rejects missing, malformed, wrong-artifact and nonzero exit results", () => {
   const artifact = "sha256:" + "b".repeat(64);
   const read = value => () => JSON.stringify(value);
-  assert.deepEqual(verifyCandidateReceipt("owned", artifact, read({ artifactDigest: artifact, exitCode: 0 })),
+  const valid = { artifactDigest: artifact, exitCode: 0, verification: { valid: true } };
+  assert.deepEqual(verifyCandidateReceipt("owned", artifact, read(valid)),
     { artifact, exit_code: 0, verified: true });
-  for (const value of [{ artifactDigest: "sha256:" + "c".repeat(64), exitCode: 0 },
-    { artifactDigest: artifact, exitCode: 1 }, { artifactDigest: artifact, exitCode: "0" }]) {
+  for (const value of [{ ...valid, artifactDigest: "sha256:" + "c".repeat(64) },
+    { ...valid, exitCode: 1 }, { ...valid, exitCode: "0" }, { ...valid, verification: undefined },
+    { ...valid, verification: { valid: false } }]) {
     assert.throws(() => verifyCandidateReceipt("owned", artifact, read(value)), /artifact or exit mismatch/);
   }
   assert.throws(() => verifyCandidateReceipt("owned", artifact, () => { throw new Error("private missing path"); }), /receipt missing or invalid/);

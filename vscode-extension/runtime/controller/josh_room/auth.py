@@ -1378,6 +1378,32 @@ def ensure_minio_domain(
             candidate_path.unlink(missing_ok=True)
 
 
+def verify_keyset_identity(dimension, keyset: EncryptionKeyset) -> None:
+    """Check the remote operational identity even when a local cache supplies the working identity."""
+    identity_path = None
+    try:
+        _runtime_root().mkdir(parents=True, exist_ok=True, mode=0o700)
+        _runtime_root().chmod(0o700)
+        with tempfile.NamedTemporaryFile(mode="w", prefix=".remote-identity.", dir=_runtime_root(), delete=False) as handle:
+            identity_path = Path(handle.name)
+            handle.write(keyset.operational_identity)
+        identity_path.chmod(0o600)
+        from .crypto import derive_recipient
+
+        if derive_recipient(identity_path) != keyset.operational_recipient:
+            raise ValueError("remote operational recipient does not match identity")
+    except (OSError, RuntimeError, ValueError) as error:
+        raise EncryptionStateError(
+            "MinIO encryption keyset identity is invalid",
+            error_code="encryption-keyset-invalid",
+            state="failed",
+            dimension_id=dimension.dimension_id,
+        ) from error
+    finally:
+        if identity_path is not None:
+            identity_path.unlink(missing_ok=True)
+
+
 def encryption_status(dimension, backend) -> dict:
     """Read non-secret keyset state without enrollment or Cloudflare access."""
     if dimension.provider == "r2":
@@ -1389,28 +1415,7 @@ def encryption_status(dimension, backend) -> dict:
     keyset = _keyset_from_backend(dimension, backend)
     if keyset is not None:
         _assert_keyset_matches_dimension(dimension, keyset)
-        identity_path = None
-        try:
-            _runtime_root().mkdir(parents=True, exist_ok=True, mode=0o700)
-            _runtime_root().chmod(0o700)
-            with tempfile.NamedTemporaryFile(mode="w", prefix=".remote-identity.", dir=_runtime_root(), delete=False) as handle:
-                identity_path = Path(handle.name)
-                handle.write(keyset.operational_identity)
-            identity_path.chmod(0o600)
-            from .crypto import derive_recipient
-
-            if derive_recipient(identity_path) != keyset.operational_recipient:
-                raise ValueError("remote operational recipient does not match identity")
-        except (OSError, RuntimeError, ValueError) as error:
-            raise EncryptionStateError(
-                "MinIO encryption keyset identity is invalid",
-                error_code="encryption-keyset-invalid",
-                state="failed",
-                dimension_id=dimension.dimension_id,
-            ) from error
-        finally:
-            if identity_path is not None:
-                identity_path.unlink(missing_ok=True)
+        verify_keyset_identity(dimension, keyset)
         return {
             "state": "ready",
             "provider": dimension.provider,

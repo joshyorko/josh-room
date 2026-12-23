@@ -1,3 +1,4 @@
+import hashlib
 import importlib
 import importlib.util
 import io
@@ -5,8 +6,10 @@ import json
 import os
 import shutil
 import subprocess
+import threading
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -334,6 +337,145 @@ def restic_version():
     return b"restic 0.19.1 compiled with go1.26.5 on linux/amd64\n"
 
 
+def test_save_reader_requires_complete_bounded_response(tmp_path, monkeypatch):
+    module = api()
+    monkeypatch.setattr(module.ResticStore, "_verified_reader", staticmethod(lambda **_: tmp_path / "reader"))
+    message = config()
+    frame = len(message).to_bytes(4, "big") + message
+    end = bytes(4)
+    for reply in (b"", frame[:-1], frame, frame + frame + end, end, (2**31).to_bytes(4, "big")):
+        process = FakeProcess()
+        read, write = os.pipe()
+        process.stdin = io.BytesIO()
+        process.stdout = os.fdopen(read, "rb")
+        with os.fdopen(write, "wb") as output:
+            output.write(reply)
+        store, factory = make_store(tmp_path, [FakeProcess(restic_version()), process])
+        with store, pytest.raises(module.ResticStoreError):
+            store.open_for_save("a" * 64)
+        assert len(factory.calls) == 2
+        assert process.stdin.closed and process.stdout.closed and process.waited
+
+
+def test_save_reader_rejects_wrong_bound_repository_and_stalled_reply(tmp_path, monkeypatch):
+    module = api()
+    monkeypatch.setattr(module.ResticStore, "_verified_reader", staticmethod(lambda **_: tmp_path / "reader"))
+    for stall in (False, True):
+        process = FakeProcess()
+        read, write = os.pipe()
+        process.stdin = io.BytesIO()
+        process.stdout = os.fdopen(read, "rb")
+        store, _ = make_store(tmp_path, [FakeProcess(restic_version()), process], command_timeout=0.05)
+        with os.fdopen(write, "wb") as output, store, pytest.raises(module.ResticStoreError) as error:
+            if not stall:
+                data = config(repository_id="b" * 64)
+                output.write(len(data).to_bytes(4, "big") + data + bytes(4))
+                output.flush()
+            store.open_for_save("a" * 64)
+        expected = module.ResticStoreErrorCode.TIMED_OUT if stall else module.ResticStoreErrorCode.REPOSITORY_ID
+        assert error.value.code == expected
+
+
+def test_save_reader_waits_for_split_pipe_frames(monkeypatch):
+    module = api()
+    process = FakeProcess()
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as process.stdout, io.BytesIO() as process.stdin, os.fdopen(write, "wb") as output:
+        reader = module._SaveSession(process, 2)
+        if hasattr(module.select, "poll"):
+            monkeypatch.setattr(module.time, "sleep", lambda _: pytest.fail("fixed sleep on a pollable pipe"))
+        output.write(b"\0\0")
+        output.flush()
+
+        def complete_response():
+            output.write(b"\0\x03row" + bytes(4))
+            output.flush()
+
+        writer = threading.Timer(0.02, complete_response)
+        writer.start()
+        try:
+            assert reader.one("config", 16) == b"row"
+        finally:
+            writer.join()
+
+
+def test_save_reader_cannot_reuse_an_interrupted_listing():
+    module = api()
+    process = FakeProcess()
+    read, write = os.pipe()
+    with os.fdopen(read, "rb") as process.stdout, io.BytesIO() as process.stdin, os.fdopen(write, "wb") as output:
+        reader = module._SaveSession(process, 1)
+        output.write((3).to_bytes(4, "big") + b"row" + bytes(4))
+        output.flush()
+        listing = reader.frames("list", 16)
+        assert next(listing) == b"row"
+        listing.close()
+        with pytest.raises(module.ResticStoreError):
+            reader.one("config", 16)
+        assert process.stdin.getvalue() == b"list\n"
+
+
+@pytest.mark.parametrize("kind", ["tree", "data"])
+def test_save_reader_rejects_wrong_blob_without_retry(tmp_path, monkeypatch, kind):
+    module = api()
+    monkeypatch.setattr(module.ResticStore, "_verified_reader", staticmethod(lambda **_: tmp_path / "reader"))
+    process = FakeProcess()
+    read, write = os.pipe()
+    process.stdin = io.BytesIO()
+    process.stdout = os.fdopen(read, "rb")
+    store, factory = make_store(tmp_path, [FakeProcess(restic_version()), process])
+
+    def reply(data):
+        output.write(len(data).to_bytes(4, "big") + data + bytes(4))
+        output.flush()
+
+    with os.fdopen(write, "wb") as output, store:
+        reply(config())
+        store.open_for_save("a" * 64)
+        reply(b'{"nodes":[]}' if kind == "tree" else b"wrong contents")
+        with pytest.raises(module.ResticStoreError) as error:
+            if kind == "tree":
+                store.tree_nodes("b" * 64)
+            else:
+                store.verify_file_blobs(["b" * 64])
+        assert error.value.code == module.ResticStoreErrorCode.INVALID_OUTPUT
+        assert process.stdin.getvalue() == f"config\n{kind} {'b' * 64}\n".encode()
+        assert len(factory.calls) == 2
+
+
+def test_stalled_save_reader_shutdown_preserves_original_error(tmp_path):
+    process = FakeProcess(returncode=None, wait_error=subprocess.TimeoutExpired("inspect", 5))
+    stdin = process.stdin = io.BytesIO()
+    terminated = []
+
+    def terminate(proc):
+        assert proc.stdin is None
+        terminated.append(proc)
+
+    store, _ = make_store(tmp_path, [], terminate=terminate)
+    with pytest.raises(ValueError, match="incomplete response"), store:
+        store._save_session = SimpleNamespace(process=process)
+        raise ValueError("incomplete response")
+    assert terminated == [process] and stdin.closed and process.stdout.closed
+
+
+def test_legacy_reader_uses_original_save_commands_but_bad_candidate_fails_closed(tmp_path, monkeypatch):
+    module = api()
+    monkeypatch.setattr(module.sys, "prefix", str(tmp_path))
+    receipt = tmp_path / "josh-room-restic-reader.json"
+    metadata = {"schema": 1, "restic": module.RESTIC_VERSION, "binary_sha256": "0" * 64}
+    receipt.write_text(json.dumps(metadata))
+    store, factory = make_store(tmp_path, [FakeProcess(restic_version()), FakeProcess(config())])
+    with store:
+        assert store.open_for_save("a" * 64).repository_id == "a" * 64
+    assert [call.args[1:] for call in factory.calls] == [["version"], ["cat", "config"]]
+    receipt.write_text(json.dumps(dict(metadata, inspect_protocol=1, inspect_sha256="1" * 64)))
+    with store, pytest.raises(module.ResticStoreError) as error:
+        store.open_for_save("a" * 64)
+    assert error.value.code == module.ResticStoreErrorCode.VERSION_MISMATCH
+    assert len(factory.calls) == 2
+
+
 def summary(snapshot_id=None, **extra):
     value = {
         "message_type": "summary",
@@ -348,6 +490,78 @@ def summary(snapshot_id=None, **extra):
     }
     value.update(extra)
     return json.dumps(value).encode() + b"\n"
+
+
+@pytest.mark.parametrize("exit_code", [0, 3, 130])
+def test_scoped_capture_binds_backup_once_and_requires_process_success(tmp_path, monkeypatch, exit_code):
+    module = api()
+    monkeypatch.setattr(module.sys, "platform", "linux")
+    monkeypatch.setattr(module.ResticStore, "_verified_reader", staticmethod(lambda **_: tmp_path / "reader"))
+    root = tmp_path / "child"
+    root.mkdir()
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    exclude = private / ("excludes-" + "d" * 32)
+    exclude.write_text("local.log\n")
+    parent = "b" * 64
+    tag = "composition:jat-" + "c" * 32
+    binding = module.ChildCapture(root.resolve(), private.resolve(), parent, tag)
+    process = FakeProcess(returncode=exit_code)
+    store, factory = make_store(tmp_path, [FakeProcess(restic_version()), process])
+    read, write = os.pipe()
+    process.stdout = os.fdopen(read, "rb")
+    process.stdin = io.BytesIO()
+
+    def respond(data):
+        output.write(len(data).to_bytes(4, "big") + data + bytes(4))
+        output.flush()
+
+    with store:
+        with os.fdopen(write, "wb") as output:
+            respond(config())
+            store.open_for_save("a" * 64, capture=binding)
+            assert process.args[1:] == ["room-append", "a" * 64, parent, tag, str(private.resolve())]
+            assert process.kwargs["cwd"] == root.resolve()
+            options = {"workspace": root, "parent": parent, "tags": (tag,), "excludes": exclude, "skip_if_unchanged": False}
+            for override in (
+                {"parent": None}, {"parent": "d" * 64}, {"tags": ("other",)},
+                {"skip_if_unchanged": True}, {"workspace": private}, {"excludes": None},
+            ):
+                with pytest.raises(module.ResticStoreError):
+                    store.backup(**(options | override))
+            assert process.stdin.getvalue() == b"config\n"
+            respond(summary("e" * 64, data_added=4))
+            result = store.backup(**options)
+            assert result.effective_parent_id == parent and store.data_added_bytes == 4
+            with pytest.raises(module.ResticStoreError):
+                store.backup(**options)
+            assert process.stdin.getvalue() == f"config\nbackup {exclude.name}\n".encode()
+        if exit_code:
+            with pytest.raises(module.ResticStoreError) as failure:
+                store.finish_child_capture()
+            assert failure.value.exit_code == exit_code
+            assert failure.value.orphan_snapshot_id == "e" * 64
+        else:
+            store.finish_child_capture()
+        assert process.waited and process.stdout.closed and len(factory.calls) == 2
+
+
+def test_append_protocol_requires_a_verified_receipt_or_uses_ordinary_backup(tmp_path, monkeypatch):
+    module = api()
+    monkeypatch.setattr(module.sys, "prefix", str(tmp_path))
+    binary = tmp_path / ("Scripts/josh-room-restic.exe" if os.name == "nt" else "bin/josh-room-restic")
+    binary.parent.mkdir()
+    binary.write_bytes(b"synthetic")
+    receipt = tmp_path / "josh-room-restic-reader.json"
+    metadata = {"schema": 1, "restic": module.RESTIC_VERSION, "binary_sha256": hashlib.sha256(b"synthetic").hexdigest(),
+                    "inspect_protocol": 1, "inspect_sha256": "b" * 64}
+    receipt.write_text(json.dumps(metadata))
+    assert module.ResticStore._verified_reader(for_save=True, for_append=True) is None
+    assert module.ResticStore._verified_reader(for_save=True) == binary
+    receipt.write_text(json.dumps(dict(metadata, append_protocol=1, append_sha256="invalid")))
+    with pytest.raises(module.ResticStoreError) as failure:
+        module.ResticStore._verified_reader(for_save=True, for_append=True)
+    assert failure.value.code == module.ResticStoreErrorCode.VERSION_MISMATCH
 
 
 def initialized_store(tmp_path, backup_processes, terminate=None, command_timeout=300):
@@ -769,6 +983,63 @@ def test_pinned_file_refuses_invalid_listing_before_dump(tmp_path, kind, size, t
     with store, pytest.raises(api().ResticStoreError):
         store.read_snapshot_file(snapshot, "b" * 64, "/entry", max_bytes=8)
     assert factory.calls[-1].args[1:4] == ["--no-lock", "ls", "--json"]
+
+
+@pytest.mark.integration
+@pytest.mark.parametrize("damage", ["missing", "corrupt"])
+def test_child_session_requires_new_file_pack_after_tree_read(tmp_path, damage):
+    module = api()
+    tool = module.ResticStore._verified_reader(for_save=True, for_append=True)
+    if not tool or module.sys.platform != "linux":
+        pytest.skip("requires the managed Linux child capture command")
+    repo = tmp_path / "repo"
+    password = tmp_path / "password"
+    password.write_text(os.urandom(32).hex())
+    password.chmod(0o600)
+    root = tmp_path / "source"
+    root.mkdir()
+    (root / "initial").write_bytes(b"baseline")
+    private = tmp_path / "private"
+    private.mkdir(mode=0o700)
+    excludes = private / ("excludes-" + "1" * 32)
+    excludes.write_text("ignored\n")
+
+    def open_store():
+        return module.ResticStore(repository=repo, password_file=password, cache_dir=tmp_path / "cache",
+                                  executable=str(tool))
+
+    with open_store() as store:
+        repository = store.initialize()
+        parent = store.backup(root).snapshot_id
+    old_indices = set((repo / "index").iterdir())
+    (root / "new").write_bytes(os.urandom(4096))
+    tag = "composition:jat-" + "2" * 32
+    capture = module.ChildCapture(root.resolve(), private.resolve(), parent, tag)
+    with open_store() as store:
+        store.open_for_save(repository.repository_id, capture=capture)
+        store.snapshot(parent)
+        saved = store.backup(root, parent=parent, excludes=excludes, tags=(tag,), skip_if_unchanged=False)
+        tree = store.snapshot(saved.snapshot_id).tree_id
+        blobs = store.tree_nodes(tree)["new"]["content"]
+        # Keep the verified tree and index intact. Only the file data pack is lost.
+        packs = []
+        for index in set((repo / "index").iterdir()) - old_indices:
+            raw = subprocess.check_output([
+                str(tool), "--no-cache", "--repo", str(repo), "--password-file", str(password),
+                "cat", "index", index.name,
+            ], timeout=30)
+            for pack in json.loads(raw)["packs"]:
+                if any(row["type"] == "data" and row["id"] in blobs for row in pack["blobs"]):
+                    packs.append(pack["id"])
+        pack_id, = packs
+        pack = repo / "data" / pack_id[:2] / pack_id
+        original = pack.rename(tmp_path / "withheld")
+        if damage == "corrupt":
+            content = bytearray(original.read_bytes())
+            content[len(content) // 2] ^= 1
+            pack.write_bytes(content)
+        with pytest.raises(module.ResticStoreError):
+            store.verify_file_blobs(blobs)
 
 
 @pytest.mark.integration

@@ -31,6 +31,30 @@ receipt and local edits; do not clear the guard or start a blind replacement.
 Committed-operation retries re-read the exact descriptor and verify restored
 payload bytes before reporting success or rebinding metadata.
 
+For a bound child or Catalog, the extension can use the loaded MinIO or S3
+Dimension's domain and generation to look up the identity in SecretStorage.
+An incomplete or mismatched row requires an explicit status check. Preview
+and apply each receive their own credential handoff and verify the live
+keyset and namespace. A disconnected R2 source need not be opened to save
+to MinIO. A change of identity or authority can still block the save.
+
+Each phase opens a fresh, locked [Restic session](restic-adapter.md#snapshot-operations)
+when the managed runtime supports it. During an initial standalone Linux
+child apply without components, one session can inspect the parent, run a
+single approved backup and verify its result. If the writer fails to exit
+cleanly, that attempt cannot publish a descriptor. A retry of the approved
+operation can recover one tagged snapshot only after a separate restore
+and full content comparison. A missing or ambiguous capture stays blocked.
+Catalog saves, retries, component captures and Windows keep separate backup
+commands. Older runtimes retain their original command paths.
+
+On Linux the managed RCC artifact can include precompiled Python modules
+for child and whole Catalog saves and encryption status. The controller
+uses the ordinary source resolver and checks the selected file's digest
+and Python's checked hash. A source change or an unavailable cache uses
+the source path. This cache contains program code only. It does not keep
+a process, credentials, approval or repository session alive across calls.
+
 Parent refresh requires a current exact parent baseline and explicit
 `child-path=exact-snapshot` selections. It proves availability of those saved child
 pins, restores the immutable old parent privately, changes only its manifest, and

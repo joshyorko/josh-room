@@ -110,8 +110,8 @@ def enroll():
             audit.close()
 
 
-def cold_restore():
-    point = json.loads((ROOT / "ui-recovery-receipt.json").read_text())
+def cold_restore(*, seeded=False):
+    point = json.loads((ROOT / ("fixture-split_seed.json" if seeded else "ui-recovery-receipt.json")).read_text())
     assert point["dimension_id"] == DIMENSION
     parent, snapshot, namespace = point["parent_room_id"], point["parent_snapshot_id"], point["namespace"]
     assert parent == "catalog-" + namespace
@@ -129,6 +129,9 @@ def cold_restore():
                "fixture_source_sha256": hashlib.sha256(Path(__file__).read_bytes()).hexdigest(),
                "boundary": "normal managed CLI cold parent restore; child awaits installed UI"}
     (ROOT / "cold-receipt.json").write_text(json.dumps(receipt))
+    if seeded:
+        receipt["setup"] = "managed synthetic split seed"
+        (ROOT / "fixture-child_baseline.json").write_text(json.dumps(receipt))
     print(json.dumps(receipt))
 
 
@@ -148,6 +151,63 @@ def verify_child():
                    source_readme_and_git_unchanged=True, readme_sha256=baseline["readme_sha256"], sibling_absent=True)
     (ROOT / "hydration-receipt.json").write_text(json.dumps(receipt))
     print(json.dumps(receipt))
+
+
+def verify_saved_child():
+    """Restore the committed Save into a new destination independently of the marker."""
+    from josh_room.auth import resolve_encryption_material
+    from josh_room.cli import _scoped_encryption_material
+    from josh_room.composition_lifecycle import provider_runtime
+    from josh_room.composition_updates import resolve_catalog_snapshot
+    from josh_room.config import persisted_config, resolve_dimension
+    from josh_room.room_store_bridge import _create_backend
+
+    receipt = json.loads((ROOT / "hydration-receipt.json").read_bytes())
+    baseline = json.loads((ROOT / "source-before.json").read_bytes())
+    assert receipt["child_pin_verified"] and receipt["child_path"] in {"a", "projects/a"}
+    parent = ROOT / "cold/parent"
+    child = parent / receipt["child_path"]
+    marker = json.loads((child / ".josh-room.json").read_bytes())
+    snapshot = marker["snapshot_id"]
+    namespace = receipt["namespace"]
+    assert snapshot != receipt["child_snapshot"] and marker["composition_namespace"] == namespace
+    assert json.loads((parent / ".josh-room.json").read_bytes())["snapshot_id"] == receipt["parent_snapshot"]
+    children = cli("composition", "parent-children", "--dimension", DIMENSION, "--namespace", namespace,
+                   "--parent-room", receipt["parent_room"], "--parent-snapshot", receipt["parent_snapshot"],
+                   "--workspace", str(parent))["children"]
+    assert len(children) == 1 and children[0]["snapshot_id"] == receipt["child_snapshot"]
+    assert children[0]["room_id"] == marker["project_id"]
+    instance = Path(os.environ["JOSH_ROOM_INSTANCE"])
+    dimension = resolve_dimension(persisted_config(), DIMENSION)
+    assert dimension.provider == "minio" and dimension.endpoint == "http://127.0.0.1:19400"
+    backend = _create_backend(dimension, instance)
+    destination = ROOT / "cold/verified-save"
+    assert not os.path.lexists(destination)
+
+    def resolve(identity):
+        return resolve_encryption_material(dimension, backend, allow_initialize=False, identity_path=identity)
+
+    with _scoped_encryption_material(instance, resolve) as material:
+        with provider_runtime(instance, dimension, material, namespace) as (authority, factory, _private):
+            envelope, _, _, descriptor = resolve_catalog_snapshot(namespace, marker["project_id"], snapshot, authority)
+            workspace = descriptor.to_dict()["workspace"]
+            with factory(envelope["secret"]) as store:
+                assert store.open_existing().repository_id == envelope["repository_id"]
+                assert store.snapshot(workspace["snapshot_id"]).tree_id == workspace["tree_id"]
+                store.restore(workspace["snapshot_id"], destination)
+    source = ROOT / "workspace/a"
+    assert git_state(source) == baseline["git"]
+    assert hashlib.sha256((source / "README.md").read_bytes()).hexdigest() == baseline["readme_sha256"]
+    expected = (source / "README.md").read_bytes() + b"Room draft durability control\n"
+    assert (destination / "README.md").read_bytes() == (child / "README.md").read_bytes() == expected
+    assert git_state(destination) == git_state(child)
+    assert git_state(destination)[:2] == baseline["git"][:2]
+    subprocess.run(["git", "-C", str(destination), "fsck", "--full"], capture_output=True, check=True)
+    assert not (parent / "b").exists() and not (parent / "projects/b").exists()
+    result = {"child_snapshot": snapshot, "prior_snapshot": receipt["child_snapshot"], "restored": True,
+              "readme_sha256": hashlib.sha256(expected).hexdigest(), "git_fsck": True, "git_state_matches": True,
+              "parent_pin_unchanged": True, "source_unchanged": True, "sibling_absent": True}
+    (ROOT / "fixture-child_verify.json").write_text(json.dumps(result))
 
 
 def publish_draft_fixture(scope, *, performance=False):
@@ -202,7 +262,8 @@ def seed_performance():
 if __name__ == "__main__":
     try:
         mode = sys.argv[1]
-        operations = {"enroll": enroll, "cold_restore": cold_restore, "verify_child": verify_child}
+        operations = {"enroll": enroll, "cold_restore": cold_restore, "verify_child": verify_child,
+                      "child_baseline": lambda: cold_restore(seeded=True), "child_verify": verify_saved_child}
         if mode in operations:
             operations[mode]()
         elif mode in {"ordinary_seed", "catalog_seed", "split_seed"}:

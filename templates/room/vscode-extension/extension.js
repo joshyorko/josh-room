@@ -7,6 +7,7 @@ const vscode = require("vscode");
 const { WorkspaceBaseline, isRoomMarker, loadCapturePolicy, shouldMarkDirty } = require("./dirty");
 const { RoomOperations, ROOMS_VIEW } = require("./room-operations");
 const managedRuntime = require("./runtime");
+const { startSaveSession } = require("./save-session");
 const { followProgressFile, progressDetail } = require("./progress");
 const { followLogFile, stageForLog, waitForServeStartup, validateServeStartup, verifiedPull, probeRegistry, readServeJson } = require("./registry");
 const providerTools = require("./provider");
@@ -35,11 +36,10 @@ const dirtyBuffers = new Set();
 let activeAuthAttempt;
 let managedRuntimePromise;
 let runtimePreparation;
-let managedJatPromise;
-let jatPreparation;
 let runtimeReadinessOverride;
 let runtimeLifecycle = { state: "UNINITIALIZED", message: "Select to prepare the runtime and load storage" };
 let testRuntime;
+let preparedSave;
 const CREDENTIALS_SECRET = "josh-room.credentials.v1";
 const ENCRYPTION_SECRET_PREFIX = "josh-room.encryption.v1:";
 const RECOVERY_SECRET_PREFIX = "josh-room.recovery.v1:";
@@ -381,12 +381,9 @@ function setRuntimeLifecycle(state, message) {
 async function chooseLocalFallback(error) {
   const reason = managedRuntime.localFallbackReason(error);
   if (!reason) return "unavailable";
-  const reasonText = reason === "controller-artifact-unpublished"
-    ? "the controller artifact is not published yet"
-    : "the portable environment is incompatible with this host";
   while (true) {
     const action = await vscode.window.showWarningMessage(
-      `Portable runtime is unavailable on this host because ${reasonText}. Build the verified bundled runtime locally now? This may take several minutes and requires network access.`,
+      `The shared runtime is incompatible with this host. Build it locally from the verified JAT release? This may take several minutes and requires network access.`,
       "Build Locally", "Show Logs", "Cancel",
     );
     if (action === "Show Logs") {
@@ -399,118 +396,65 @@ async function chooseLocalFallback(error) {
 
 async function clearLocalFallback() {
   if (!extensionContext) throw new Error("Josh Room extension runtime is not activated");
+  invalidateSaveSession();
   await managedRuntime.clearLocalFallbackRecord(extensionContext);
   managedRuntimePromise = undefined;
-  managedJatPromise = undefined;
   runtimeLifecycle = { state: "UNINITIALIZED", message: "Retrying portable Josh Room runtime" };
   roomsProvider?.emitter?.fire(undefined);
   if (roomsProvider) await roomsProvider.refresh();
   return "portable-runtime-retry";
 }
 
-function controllerRootFor(context, manifest) {
-  const controllerRobot = manifest.controller?.robot;
-  if (typeof controllerRobot !== "string" || path.isAbsolute(controllerRobot)
-    || controllerRobot.split(/[\\/]+/).includes("..")) {
-    throw new Error("Josh Room runtime manifest has an unsafe controller recipe path");
-  }
-  const extensionRoot = path.resolve(context.extensionPath);
-  const controllerPath = path.resolve(extensionRoot, controllerRobot);
-  const relativeController = path.relative(extensionRoot, controllerPath);
-  if (!relativeController || relativeController.startsWith("..") || path.isAbsolute(relativeController)) {
-    throw new Error("Josh Room controller recipe escapes the VSIX");
-  }
-  return path.dirname(controllerPath);
-}
-
 function controllerSourceVersion(controllerRoot) {
-  const digest = crypto.createHash("sha256");
-  const files = [];
-  const visit = (directory, relative = "") => {
-    for (const entry of fs.readdirSync(directory, { withFileTypes: true }).sort((left, right) => left.name.localeCompare(right.name))) {
-      if (entry.name === "__pycache__" || entry.name.endsWith(".pyc")) continue;
-      const child = path.join(directory, entry.name);
-      const childRelative = path.posix.join(relative, entry.name);
-      if (entry.isDirectory()) visit(child, childRelative);
-      else if (entry.isFile()) files.push([childRelative, child]);
-    }
-  };
-  visit(controllerRoot);
-  for (const [relative, filename] of files) {
-    digest.update(relative);
-    digest.update(fs.readFileSync(filename));
-  }
-  return digest.digest("hex");
+  return managedRuntime.sourceDigest(controllerRoot);
 }
 
-function fallbackIdentity(manifest, rcc, controllerRoot, jatArtifactDigest) {
-  const platform = managedRuntime.resolvePlatform();
-  const jatEnvironmentArtifact = managedRuntime.selectJatArtifact(manifest.jat, platform);
-  let controllerEnvironmentArtifact;
-  try {
-    controllerEnvironmentArtifact = managedRuntime.selectControllerArtifact(manifest.controller, platform);
-  } catch (error) {
-    if (error.fallbackReason !== "controller-artifact-unpublished") throw error;
+function verifyControllerSource(root, expected) {
+  if (!expected || controllerSourceVersion(root) !== expected) {
+    invalidateSaveSession();
+    throw new Error("The installed controller changed. Reload the extension before saving.");
   }
+}
+
+function sharedState(manifest, rcc, jat, controllerRoot) {
   return {
+    manifest, rcc, jat, controller: jat, controllerRoot,
+    sessionSource: manifest.controller.source_sha256,
+  };
+}
+
+async function localRuntimeState(context, manifest, rcc, error, progressReporter, controllerRoot, cancellationToken) {
+  if (cancellationToken?.isCancellationRequested) throw cancellationError();
+  const options = runtimeProgressOptions(progressReporter, cancellationToken);
+  const platform = managedRuntime.resolvePlatform();
+  const pin = managedRuntime.selectJatArtifact(manifest.jat, platform);
+  const identity = {
     mode: "local-build-fallback",
     extension_version: manifest.extension_version,
     rcc_version: rcc.version,
     platform,
     jat_source_sha: manifest.jat.git_sha,
-    ...(jatArtifactDigest ? { jat_artifact_digest: jatArtifactDigest } : {}),
-    portable_jat_artifact_digest: jatEnvironmentArtifact.digest,
-    controller_source_version: controllerSourceVersion(controllerRoot),
-    controller_artifact_digest: controllerEnvironmentArtifact?.digest || "unpublished",
+    portable_jat_artifact_digest: pin.digest,
+    controller_source_version: manifest.controller.source_sha256,
   };
-}
-
-async function localRuntimeState(context, manifest, rcc, jat, error, progressReporter, controllerRoot, cancellationToken) {
+  const record = managedRuntime.readLocalFallbackRecord(context);
+  const warm = managedRuntime.localFallbackRecordMatches(record, identity);
+  if (!warm && await chooseLocalFallback(error) !== "build") throw cancellationError();
   if (cancellationToken?.isCancellationRequested) throw cancellationError();
-  const options = runtimeProgressOptions(progressReporter, cancellationToken);
-  progressReporter?.event({ stage: "runtime", message: `LOCAL BUILD FALLBACK: ${error.message}` });
-  progressReporter?.event({ stage: "runtime", message: "Building controller environment locally; JAT remains lazy until a JAT operation" });
-  const jatRoot = jat?.jatRoot;
-  const identityBase = fallbackIdentity(manifest, rcc, controllerRoot);
-  const warm = await managedRuntime.verifyLocalFallback(
-    context, rcc, path.join(controllerRoot, "robot.yaml"), identityBase, options,
-  );
-  const marker = managedRuntime.readLocalFallbackRecord(context);
-  const localJatDigest = (warm ? marker?.jat_artifact_digest : undefined) || jat?.artifact;
-  const identity = {
-    ...fallbackIdentity(manifest, rcc, controllerRoot, localJatDigest),
-    ...(warm && marker?.jat_artifact_digest ? { local_jat_artifact_digest: marker.jat_artifact_digest } : {}),
-  };
-  let readyIdentity = identity;
-  if (warm) {
-    progressReporter?.event({ stage: "runtime", message: "Reusing verified LOCAL BUILD FALLBACK controller environment" });
-  } else {
-    if (await chooseLocalFallback(error) !== "build" || cancellationToken?.isCancellationRequested) throw cancellationError();
-    await managedRuntime.prepareLocalController(
-      context,
-      rcc,
-      path.join(controllerRoot, "robot.yaml"),
-      options,
-    );
-    readyIdentity = fallbackIdentity(manifest, rcc, controllerRoot, jat?.artifact);
-    await managedRuntime.writeLocalFallbackRecordWithLock(context, { ...readyIdentity, ...(jat?.artifact ? { local_jat_artifact_digest: jat.artifact } : {}) }, options);
-    progressReporter?.event({
-      stage: "runtime",
-      message: "Controller environment ready (LOCAL BUILD FALLBACK); JAT remains lazy",
-    });
-  }
-  const effectiveJatDigest = localJatDigest || jat?.artifact;
-  return {
-    manifest,
-    rcc,
-    jat: jat ? { ...jat, artifact: effectiveJatDigest || jat.artifact } : { jatRoot, artifact: effectiveJatDigest, sourceSha: manifest.jat.git_sha },
-    controller: undefined,
-    controllerRoot,
-    mode: "local-build-fallback",
-    fallbackReason: error.fallbackReason,
-    localReady: warm,
-    localIdentity: readyIdentity,
-  };
+  progressReporter?.event({ stage: "runtime", message: "Checking shared JAT runtime (LOCAL BUILD FALLBACK)" });
+  const jatRoot = await managedRuntime.ensureJatSource(context, manifest.jat, options);
+  const local = await managedRuntime.buildLocalJatArtifact(context, rcc, path.join(jatRoot, "robot.yaml"), {
+    ...options, identity, expectedJatSourceSha: manifest.jat.git_sha, tools: pin.verified_shared_runtime,
+    beforeBuild: async () => {
+      if (warm && await chooseLocalFallback(error) !== "build") throw cancellationError();
+    },
+    onArtifact: (result) => managedRuntime.writeLocalFallbackRecord(context, {
+      ...identity, jat_artifact_digest: result.artifact,
+    }),
+  });
+  if (cancellationToken?.isCancellationRequested) throw cancellationError();
+  const jat = { artifact: local.artifact, jatRoot, sourceSha: manifest.jat.git_sha };
+  return { ...sharedState(manifest, rcc, jat, controllerRoot), mode: identity.mode, fallbackReason: error.fallbackReason };
 }
 
 async function startRuntimeReadiness(context, progressReporter, cancellationToken) {
@@ -532,6 +476,10 @@ async function startRuntimeReadiness(context, progressReporter, cancellationToke
       || initializeManagedRuntime(context, reporter, preparation.controller.token)).then((state) => {
       if (preparation.controller.token.isCancellationRequested) throw cancellationError();
       setRuntimeLifecycle("RUNTIME_READY", "Managed runtime ready; cached artifacts reused when available");
+      if (state?.sessionSource) {
+        const { root, kind } = openWorkspaceBinding();
+        if (root && (kind === "child" || kind === "catalog")) prepareSave(runtimeLaunch(state, root), root);
+      }
       return state || testRuntime;
     }).catch((error) => {
       const cancelled = isCancellationError(error);
@@ -601,23 +549,19 @@ async function initializeManagedRuntime(context, progressReporter, cancellationT
   progressReporter?.event({ stage: "runtime", message: "Resolving managed RCC" });
   const options = runtimeProgressOptions(progressReporter, cancellationToken);
   const rcc = await managedRuntime.ensureManagedRcc(context, manifest, options);
-  const controllerRoot = controllerRootFor(context, manifest);
-  progressReporter?.event({ stage: "runtime", message: "Preparing Josh Room controller environment" });
-  let controller;
+  const controllerRoot = path.resolve(context.extensionPath, "runtime", "controller");
+  verifyControllerSource(controllerRoot, manifest.controller.source_sha256);
+  progressReporter?.event({ stage: "runtime", message: "Preparing the shared JAT environment" });
   try {
-    controller = await managedRuntime.ensureControllerRuntime(context, manifest, rcc, options);
+    // A Room-only operation does not require the separate, pinned JAT source tarball.
+    const jat = await managedRuntime.ensureJatRuntime(context, manifest, rcc, {
+      ...options, ensureSource: async () => undefined,
+    });
+    return sharedState(manifest, rcc, jat, controllerRoot);
   } catch (error) {
-    if (managedRuntime.localFallbackReason(error)) return localRuntimeState(context, manifest, rcc, undefined, error, progressReporter, controllerRoot, cancellationToken);
-    throw error;
+    if (!managedRuntime.localFallbackReason(error)) throw error;
+    return localRuntimeState(context, manifest, rcc, error, progressReporter, controllerRoot, cancellationToken);
   }
-  return {
-    manifest,
-    rcc,
-    jatRcc: undefined,
-    jat: undefined,
-    controller,
-    controllerRoot,
-  };
 }
 
 function operationNeedsJat(args) {
@@ -628,115 +572,29 @@ function operationNeedsJat(args) {
 
 async function ensureJatForState(context, state, progressReporter, cancellationToken) {
   if (cancellationToken?.isCancellationRequested) throw cancellationError();
-  if (!state.jatRcc) {
-    state.jatRcc = state.manifest.jat?.rcc
-      ? await managedRuntime.ensureManagedJatRcc(
-        context,
-        state.manifest,
-        runtimeProgressOptions(progressReporter, cancellationToken),
-      )
-      : state.rcc;
-  }
+  const options = runtimeProgressOptions(progressReporter, cancellationToken);
+  const { rcc, manifest, controller } = state;
+  const jatRoot = await managedRuntime.ensureJatSource(context, manifest.jat, options);
   if (state.mode === "local-build-fallback") {
-    const jatRoot = await managedRuntime.ensureJatSource(
-      context,
-      state.manifest.jat,
-      runtimeProgressOptions(progressReporter, cancellationToken),
-    );
-    state.jat = { ...state.jat, jatRoot };
-    let identity;
-    const localJat = await managedRuntime.buildLocalJatArtifact(
-      context,
-      state.jatRcc,
-      path.join(jatRoot, "robot.yaml"),
-      {
-        ...runtimeProgressOptions(progressReporter, cancellationToken),
-        expectedJatSourceSha: state.manifest.jat.git_sha,
-        onArtifact: async (result) => {
-          identity = {
-            ...fallbackIdentity(state.manifest, state.rcc, state.controllerRoot, result.artifact),
-            local_jat_artifact_digest: result.artifact,
-          };
-          await managedRuntime.writeLocalFallbackRecord(context, identity);
-        },
-      },
-    );
-    if (cancellationToken?.isCancellationRequested) throw cancellationError();
-    state.localIdentity = identity;
-    state.jat = { ...state.jat, artifact: localJat.artifact };
-    if (cancellationToken?.isCancellationRequested) throw cancellationError();
-    return state.jat;
-  }
-  if (state.jat?.artifact) {
-    const jatRoot = await managedRuntime.ensureJatSource(
-      context,
-      state.manifest.jat,
-      runtimeProgressOptions(progressReporter, cancellationToken),
-    );
+    const pin = managedRuntime.selectJatArtifact(manifest.jat, rcc.platform);
+    if (!await managedRuntime.verifyLocalJatArtifact(context, rcc, controller.artifact, path.join(jatRoot, "robot.yaml"),
+      { ...options, tools: pin.verified_shared_runtime })) {
+      throw new Error("Local shared runtime failed verification. Clear Local Fallback and retry.");
+    }
+  } else {
     try {
-      await managedRuntime.verifyJatArtifact(
-        context,
-        state.manifest,
-        state.jatRcc,
-        state.jat.artifact,
-        runtimeProgressOptions(progressReporter, cancellationToken),
-      );
+      await managedRuntime.verifyJatArtifact(context, manifest, rcc, controller.artifact, options);
     } catch (error) {
-      if (cancellationToken?.isCancellationRequested) throw cancellationError();
-      const jat = await managedRuntime.ensureJatRuntime(
-        context,
-        state.manifest,
-        state.jatRcc,
-        { ...runtimeProgressOptions(progressReporter, cancellationToken), forceArchive: true },
-      );
-      state.jat = jat;
-      return jat;
+      if (isCancellationError(error) || cancellationToken?.isCancellationRequested) throw cancellationError();
+      invalidateSaveSession();
+      const repaired = await managedRuntime.ensureJatRuntime(context, manifest, rcc,
+        { ...options, forceArchive: true, ensureSource: async () => jatRoot });
+      if (repaired.artifact !== controller.artifact) throw new Error("Shared runtime changed during verification");
     }
-    state.jat = { ...state.jat, jatRoot };
-    return state.jat;
   }
-  if (!managedJatPromise) {
-    const preparation = { controller: createCancellationController(), consumers: new Set(), latest: undefined };
-    jatPreparation = preparation;
-    const reporter = { event(event) {
-      preparation.latest = sanitizeProgressEvent(event);
-      for (const consumer of preparation.consumers) {
-        if (!consumer.token?.isCancellationRequested) consumer.reporter?.event(preparation.latest);
-      }
-    } };
-    managedJatPromise = Promise.resolve().then(() => {
-      reporter.event({ stage: "runtime", message: "Preparing JAT runtime for this operation" });
-      return managedRuntime.ensureJatRuntime(context, state.manifest, state.jatRcc,
-        runtimeProgressOptions(reporter, preparation.controller.token));
-    }).then((jat) => {
-      if (preparation.controller.token.isCancellationRequested) throw cancellationError();
-      state.jat = jat;
-      return jat;
-    }).catch((error) => {
-      managedJatPromise = undefined;
-      throw error;
-    }).finally(() => {
-      preparation.controller.dispose();
-      if (jatPreparation === preparation) jatPreparation = undefined;
-    });
-  }
-  const preparation = jatPreparation;
-  const consumer = { token: cancellationToken, reporter: progressReporter };
-  preparation?.consumers.add(consumer);
-  if (preparation?.latest) progressReporter?.event(preparation.latest);
-  const subscription = cancellationToken?.onCancellationRequested(() => {
-    if (preparation && [...preparation.consumers].every((entry) => entry.token?.isCancellationRequested)) {
-      preparation.controller.cancel();
-    }
-  });
-  try {
-    const jat = await managedJatPromise;
-    if (cancellationToken?.isCancellationRequested) throw cancellationError();
-    return jat;
-  } finally {
-    subscription?.dispose();
-    preparation?.consumers.delete(consumer);
-  }
+  if (cancellationToken?.isCancellationRequested) throw cancellationError();
+  state.jat = { ...controller, jatRoot };
+  return state.jat;
 }
 
 async function runtimeFor(cwd, args = [], progressReporter, cancellationToken) {
@@ -749,32 +607,97 @@ async function runtimeFor(cwd, args = [], progressReporter, cancellationToken) {
   const state = await startRuntimeReadiness(extensionContext, progressReporter, cancellationToken);
   if (operationNeedsJat(args)) await ensureJatForState(extensionContext, state, progressReporter, cancellationToken);
   if (cancellationToken?.isCancellationRequested) throw cancellationError();
-  const localFallback = state.mode === "local-build-fallback";
+  return runtimeLaunch(state, cwd);
+}
+
+function runtimeLaunch(state, cwd) {
+  if (state.sessionSource) verifyControllerSource(state.controllerRoot, state.sessionSource);
   return {
     command: state.rcc.executable,
-    args: localFallback
-      ? (args) => ["run", "--silent", "--interactive", "-r", path.join(state.controllerRoot, "robot.yaml"), "-t", "Josh Room", "--", ...args, "--json"]
-      : (args, receiptFile) => [
+    args: (args, receiptFile) => [
         "--no-build", "env", "exec", "--artifact", state.controller.artifact,
         "--permissive-local", "--receipt-file", receiptFile, "--inherit-streams", "--json",
-        "--", "python", "-m", "josh_room", ...args, "--json",
+        "--", "python", "-m", "josh_room", ...args, ...(args[0] === "--save-session" ? [] : ["--json"]),
       ],
     env: managedRuntime.runtimeEnvironment(extensionContext, {
       rccExecutable: state.rcc.executable,
       rccVersion: state.rcc.version,
       controllerRoot: state.controllerRoot,
       jatRoot: state.jat?.jatRoot,
-      jatRccExecutable: state.jatRcc?.executable,
       jatArtifact: state.jat?.artifact,
       jatSourceSha: state.jat?.sourceSha,
+      resticSha256: state.manifest?.jat?.environment_artifacts?.[state.rcc.platform]?.verified_shared_runtime?.restic_sha256,
       controllerArtifact: state.controller?.artifact,
     }, cwd),
     jatRoot: state.jat?.jatRoot,
     jatArtifact: state.jat?.artifact,
     controllerArtifact: state.controller?.artifact,
+    sessionSource: state.sessionSource,
     mode: state.mode,
     markLocalReady: undefined,
   };
+}
+
+function invalidateSaveSession() {
+  const saved = preparedSave;
+  preparedSave = undefined;
+  saved?.process.dispose();
+}
+
+function saveIdentity(runtime, root) {
+  return JSON.stringify([root, runtime.command, runtime.controllerArtifact, runtime.sessionSource,
+    runtime.env.JOSH_ROOM_CONTROLLER_ROOT, runtime.env.ROBOCORP_HOME]);
+}
+
+function prepareSave(runtime, root) {
+  if (process.platform !== "linux" || !runtime.sessionSource || !runtime.controllerArtifact
+      || vscode.workspace.isTrusted !== true || openWorkspaceBinding().root !== root) return undefined;
+  const identity = saveIdentity(runtime, root);
+  if (preparedSave && (preparedSave.identity !== identity || ["closing", "closed"].includes(preparedSave.process.stage))) {
+    invalidateSaveSession();
+  }
+  if (!preparedSave) {
+    try {
+      const session = startSaveSession(runtime, terminateChild);
+      preparedSave = { process: session, identity };
+      void session.finished.then(() => {
+        if (preparedSave?.process === session) preparedSave = undefined;
+      });
+    } catch { return undefined; }
+  }
+  return preparedSave;
+}
+
+async function requestSavePhase(operation, runtime, args, cwd, env, token, reporter) {
+  if (vscode.workspace.isTrusted !== true || openWorkspaceBinding().root !== cwd) {
+    throw new Error("The workspace changed during Save. Reopen the intended Room and review again.");
+  }
+  verifyControllerSource(runtime.env.JOSH_ROOM_CONTROLLER_ROOT, runtime.sessionSource);
+  const start = args[0] === "encryption" || args[1].startsWith("plan-");
+  const slot = start ? prepareSave(runtime, cwd) : operation.slot;
+  if (!slot || slot !== preparedSave) return undefined;
+  if (start) {
+    if (slot.claimed && slot !== operation.slot) return undefined;
+    slot.claimed = true;
+    operation.slot = slot;
+  }
+  if (slot.identity !== saveIdentity(runtime, cwd)) {
+    invalidateSaveSession();
+    throw new Error("The runtime changed during Save. Review the operation again.");
+  }
+  reporter?.event({ stage: "controller", message: "Checking the prepared Save controller" });
+  let code;
+  try {
+    code = await slot.process.request(args, env, token);
+  } catch (error) {
+    if (token?.isCancellationRequested) throw cancellationError();
+    throw error;
+  }
+  if (token?.isCancellationRequested) throw cancellationError();
+  if (code === undefined) return undefined;
+  const result = parseControllerOutput(fs.readFileSync(env.JOSH_ROOM_RESULT_FILE, "utf8"));
+  if (code !== 0 || result?.ok !== true) throw controllerFailure(result, { controllerExitStatus: code });
+  return { stdout: JSON.stringify(redactResultDiagnostics(result)), stderr: "", runtime, controllerExitStatus: code };
 }
 
 async function writeRuntimeCredentials(environment, { extensionMode = true, authFree = false } = {}) {
@@ -1151,6 +1074,19 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         || (options.localConfigurationOnly && args[0] === "dimensions" && !args.includes("--with-hierarchy")),
     });
     encryptionCleanup = await writeEncryptionHandoff(environment, options.encryptionMaterial);
+    if (options.saveSession && runtime.sessionSource && stdinPayload === undefined && !options.timeoutMs) {
+      environment.JOSH_ROOM_RESULT_FILE = resultPath;
+      const follower = followProgressFile(progressPath, event => progressReporter?.event(sanitizeProgressEvent(event)));
+      try {
+        const execution = await requestSavePhase(options.saveSession, runtime, args, cwd, environment, cancellationToken, progressReporter);
+        if (execution) {
+          encryptionCleanup();
+          credentialsCleanup();
+          fs.rmSync(progressDirectory, { recursive: true, force: true });
+          return execution;
+        }
+      } finally { follower.dispose(); }
+    }
   } catch (error) {
     encryptionCleanup();
     credentialsCleanup();
@@ -1199,7 +1135,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         }
       }
       child = childProcess.spawn(runtime.command, runtime.args(args, receiptPath), {
-        cwd: args[0] === "composition" ? path.join(__dirname, "runtime", "controller") : cwd,
+        cwd: args[0] === "composition" || options.saveSession ? path.join(__dirname, "runtime", "controller") : cwd,
         env: environment,
         detached: true,
         stdio: [stdinPayload === undefined && !options.inventoryHandler ? "ignore" : "pipe", "pipe", "pipe"],
@@ -1312,7 +1248,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
       cancellation?.dispose();
       if (roomEditOverflow) { cleanup(); reject(new Error("Room edit response exceeded the size limit.")); return; }
       let result;
-      const managedController = runtime.mode !== "local-build-fallback" && Boolean(runtime.controllerArtifact);
+      const managedController = Boolean(runtime.controllerArtifact);
       let receipt;
       let receiptPresent = false;
       try {
@@ -1330,7 +1266,7 @@ async function executeJoshRoom(args, cwd, cancellationToken, progressReporter, s
         && Number.isFinite(receiptExitValue)
         && Number.isFinite(code)
         && receiptExitValue === code
-        && (!runtime.controllerArtifact || receiptArtifact === runtime.controllerArtifact);
+        && (!runtime.controllerArtifact || (receiptArtifact === runtime.controllerArtifact && receiptObject.verification?.valid === true));
       try {
         if (fs.existsSync(resultPath)) result = parseControllerOutput(fs.readFileSync(resultPath, "utf8"));
       } catch (error) {
@@ -1489,7 +1425,7 @@ function withRoomProgress(options, task) {
   return roomOperations ? roomOperations.run(options, task) : vscode.window.withProgress(options, task);
 }
 
-function runOperation(title, args, cwd, { cancellable = true, stdin, encryptionMaterial, dimension, timeoutMs, cancellationToken, progressReporter, operation, retry } = {}) {
+function runOperation(title, args, cwd, { cancellable = true, stdin, encryptionMaterial, dimension, timeoutMs, cancellationToken, progressReporter, operation, retry, saveSession } = {}) {
   if (progressReporter) return runJoshRoom(args, cwd, cancellationToken, progressReporter, stdin, { encryptionMaterial, timeoutMs });
   const displayTitle = title.replace(/…$/, "");
   return withRoomProgress(
@@ -1499,6 +1435,7 @@ function runOperation(title, args, cwd, { cancellable = true, stdin, encryptionM
       try {
         const result = await runJoshRoom(args, cwd, token, reporter, stdin, {
           encryptionMaterial: encryptionMaterial || (dimension && await readEncryptionMaterial(dimension)),
+          saveSession,
           timeoutMs,
         });
         reporter.finish();
@@ -1684,6 +1621,16 @@ function setRoomState(kind, { bindingTrusted } = {}) {
     return;
   }
   roomStatus = Object.freeze({ kind });
+  if (kind === "dirty" && !preparedSave && managedRuntimePromise && !roomOperations?.foreground) {
+    const runtime = managedRuntimePromise;
+    void runtime.then(state => {
+      if (managedRuntimePromise !== runtime || !state?.sessionSource || preparedSave || roomStatus.kind !== "dirty") return;
+      const binding = openWorkspaceBinding();
+      if (binding.kind === "child" || binding.kind === "catalog") {
+        prepareSave(runtimeLaunch(state, binding.root), binding.root);
+      }
+    }).catch(() => { /* Foreground Save performs its own runtime checks. */ });
+  }
   if (kind === "clean") cleanEventGeneration = workspaceEventGeneration;
   else cleanEventGeneration = -1;
   roomsProvider?.emitter.fire(undefined);
@@ -2839,6 +2786,31 @@ async function offerCatalogChildOnOpen(context) {
   }
 }
 
+async function compositionSaveDimension(marker, root, saveSession) {
+  const id = marker.dimension_id;
+  if (!id) throw new Error("The namespace Dimension is not configured.");
+  // The open sidebar can supply a SecretStorage lookup hint. Never take
+  // credentials, endpoint, approval or a snapshot pin from the cached row.
+  const loaded = dimensionList(lastKnownCatalog).find(row => (row.id || row.dimension_id) === id
+    && row.catalog_complete === true && !row.load_error && ["minio", "s3"].includes(row.provider)
+    && (!row.connection_state || row.connection_state === "connected")
+    && row.encryption_state === "ready" && row.encryption_domain_id === marker.encryption_domain_id
+    && Number.isSafeInteger(row.key_generation) && row.key_generation > 0);
+  if (loaded) return { id, provider: loaded.provider,
+    encryption_domain_id: loaded.encryption_domain_id, key_generation: loaded.key_generation };
+  const status = await runJoshRoom(["encryption", "status", "--dimension", id],
+    root, undefined, undefined, undefined, { saveSession });
+  if (status.dimension_id !== id || !["r2", "minio", "s3"].includes(status.provider)) {
+    throw new Error("The namespace Dimension could not be verified.");
+  }
+  if (status.provider === "r2") return { id, provider: status.provider };
+  if (status.state !== "ready" || status.encryption_domain_id !== marker.encryption_domain_id
+      || !Number.isSafeInteger(status.key_generation) || status.key_generation < 1) {
+    throw new Error("Check encryption for the selected Dimension before saving this Room.");
+  }
+  return { id, provider: status.provider, encryption_domain_id: status.encryption_domain_id, key_generation: status.key_generation };
+}
+
 async function updateCompositionRoom(kind) {
   assertWorkspaceTrusted("update a namespace Room");
   const root = activeWorkspace();
@@ -2853,11 +2825,20 @@ async function updateCompositionRoom(kind) {
   })) throw new Error("Save the editor files before creating a recovery point.");
   if (!extensionContext?.workspaceState) throw new Error("The extension operation store is unavailable.");
   const key = `composition.${kind}.${marker.composition_namespace}.${marker.project_id}`;
-  const dimensions = dimensionList(await runJoshRoom(["dimensions", "list"], root, undefined, undefined, undefined, { localConfigurationOnly: true }));
-  const dimension = dimensions.find((row) => (row.id || row.dimension_id) === marker.dimension_id);
-  if (!dimension) throw new Error("The namespace Dimension is not configured.");
+  let dimension;
+  if (kind === "parent") {
+    const dimensions = dimensionList(await runJoshRoom(["dimensions", "list"], root, undefined, undefined, undefined, { localConfigurationOnly: true }));
+    dimension = dimensions.find((row) => (row.id || row.dimension_id) === marker.dimension_id);
+    if (!dimension) throw new Error("The namespace Dimension is not configured.");
+  }
   let reviewedChildren;
+  const saveSession = {};
   const invoke = async (ticket, apply) => {
+    assertWorkspaceTrusted("update a namespace Room");
+    if (!apply && kind !== "parent") {
+      dimension = await compositionSaveDimension(marker, root, saveSession);
+      assertWorkspaceTrusted("update a namespace Room");
+    }
     const command = kind === "child" ? (apply ? "save-child" : "plan-child-save")
       : kind === "catalog" ? (apply ? "save-whole-catalog" : "plan-whole-catalog-save")
       : (apply ? "refresh-parent-pins" : "plan-parent-refresh");
@@ -2868,12 +2849,16 @@ async function updateCompositionRoom(kind) {
       ...(ticket.component_options ? ["--component-options", JSON.stringify(ticket.component_options)] : []),
       ...(apply ? ["--approve", ticket.approval] : [])];
     const label = marker.display_name || (kind === "catalog" ? "Catalog" : "Room");
-    const result = await runSelectedEncryption(args, root, dimension, {
+    const options = {
       title: apply ? `Saving ${label}…` : `Checking ${label}…`,
       action: "update a namespace Room",
       operation: { verb: apply ? "save" : "check", target: operationTarget(marker),
         ...(apply && reviewedChildren ? { children: reviewedChildren } : {}) },
-    });
+    };
+    const result = kind === "parent" ? await runSelectedEncryption(args, root, dimension, options)
+      : await runOperation(options.title, args, root, {
+        ...options, dimension, saveSession: usesNativeEncryption(dimension.provider) ? saveSession : undefined,
+      });
     if (!apply && Array.isArray(result?.children_to_update)) reviewedChildren = result.children_to_update;
     return result;
   };
@@ -2883,7 +2868,7 @@ async function updateCompositionRoom(kind) {
     remember: (ticket) => extensionContext.workspaceState.update(key, ticket), plan: (ticket) => invoke(ticket, false), save: (ticket) => invoke(ticket, true),
     abortPending: () => maybeResolvePendingCatalogSave(root, dimension, marker.dimension_id, marker.composition_namespace, {
       verb: "start a fresh Save", button: "Discard & Save", allowLocalOnly: true,
-    }) });
+    }) }).finally(() => saveSession.slot?.process.dispose());
   if (["saved", "unchanged"].includes(result?.status) && kind !== "parent" && result.marker_verified && openWorkspaceBinding().root === root) {
     const clean = saveGeneration === workspaceEventGeneration && dirtyBuffers.size === 0;
     setRoomState(clean ? "clean" : "saved-but-still-dirty", { bindingTrusted: true });
@@ -6864,7 +6849,11 @@ async function exploreRoom3D(item, { launch = require("./room-view").launchRoomV
   }
 }
 
-module.exports.deactivate = stopRoomView;
+module.exports.deactivate = async () => {
+  const stopped = preparedSave?.process.finished;
+  invalidateSaveSession();
+  await Promise.all([stopRoomView(), stopped]);
+};
 
 function activateNative(context) {
   extensionContext = context;
@@ -7095,6 +7084,7 @@ function activateNative(context) {
   context.subscriptions.push({ dispose: () => { void stopRoomView(); } });
   if (vscode.workspace.onDidChangeWorkspaceFolders) {
     context.subscriptions.push(vscode.workspace.onDidChangeWorkspaceFolders(() => {
+      invalidateSaveSession();
       void stopRoomView();
       dirtyBuffers.clear();
       workspaceEventGeneration += 1;
@@ -7424,6 +7414,12 @@ Object.assign(module.exports.__test__, {
   chooseLocalFallback,
   localRuntimeState,
   initializeManagedRuntime,
+  controllerSourceVersion,
+  runtimeFor,
+  runtimeLaunch,
+  prepareSave,
+  invalidateSaveSession,
+  preparedSave: () => preparedSave?.process,
   ensureJatForState,
   operationNeedsJat,
   clearLocalFallback,
@@ -7439,15 +7435,15 @@ Object.assign(module.exports.__test__, {
     testRuntime = value;
   },
   setExtensionContextForTests(value) {
+    invalidateSaveSession();
     extensionContext = value;
     managedRuntimePromise = undefined;
-    managedJatPromise = undefined;
     runtimeLifecycle = { state: "UNINITIALIZED", message: "Preparing Josh Room runtime…" };
   },
   setRuntimeReadinessForTests(value) {
+    invalidateSaveSession();
     runtimeReadinessOverride = value;
     managedRuntimePromise = undefined;
-    managedJatPromise = undefined;
     runtimeLifecycle = { state: "UNINITIALIZED", message: "Preparing Josh Room runtime…" };
   },
   setRoomsProvider(value) {

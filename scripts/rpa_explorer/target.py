@@ -151,7 +151,7 @@ class Target:
                 const context = {extensionPath: extension, globalStorageUri:
                     {fsPath: '/pilot/profile/User/globalStorage/joshyorko.josh-room'}};
                 (async () => {
-                    const rcc = await runtime.ensureManagedJatRcc(context);
+                    const rcc = await runtime.ensureManagedRcc(context);
                     const jat = await runtime.ensureJatRuntime(context, undefined, rcc);
                     process.stdout.write(JSON.stringify({rcc: rcc.version, artifact: jat.artifact, source: jat.sourceSha}));
                 })().catch(error => { process.stderr.write(error.name); process.exitCode = 1; });
@@ -164,7 +164,7 @@ class Target:
         performance_operations = {"perf_seed", "perf_calibrate", "perf_open_start", "perf_open_end", "perf_save_start",
                                   "perf_save_end", "perf_hydrated", "perf_selective", "perf_published", "perf_draft",
                                   "perf_diagnose_hydrate"}
-        if not self.provider or mode not in ({"enroll", "cold_restore", "verify_child",
+        if not self.provider or mode not in ({"enroll", "cold_restore", "verify_child", "child_baseline", "child_verify",
                 "ordinary_baseline", "ordinary_verify", "catalog_baseline", "catalog_verify",
                 "split_baseline", "split_verify", "ordinary_seed", "catalog_seed", "split_seed", "runtime_source"}
                 | (performance_operations if self.performance else set())):
@@ -175,12 +175,16 @@ class Target:
         manifest = json.loads((self.root / f"extensions/joshyorko.josh-room-{self.package['version']}/runtime/manifest.json").read_text())
         rcc = f"{base}/runtime/rcc/{manifest['rcc']['version']}/linux-x64/rcc"
         controller = f"/pilot/extensions/joshyorko.josh-room-{self.package['version']}/runtime/controller"
+        artifact = manifest["jat"]["environment_artifacts"]["linux-x64"]
         environment = {"ROBOCORP_HOME": base + "/robocorp", "RCC_HOLOTREE_MODE": "private",
-            "PYTHONPATH": controller, "JOSH_ROOM_CONFIG_DIR": base + "/config", "JOSH_ROOM_INSTANCE": base + "/state/josh-room",
+            "JOSH_ROOM_CONTROLLER_ARTIFACT": artifact["digest"], "JOSH_ROOM_CONTROLLER_ROOT": controller,
+            "JOSH_ROOM_RESTIC_SHA256": artifact["verified_shared_runtime"]["restic_sha256"],
+            "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONSAFEPATH": "1",
+            "PYTHONPATH": controller + ":/pilot", "JOSH_ROOM_CONFIG_DIR": base + "/config", "JOSH_ROOM_INSTANCE": base + "/state/josh-room",
             "JOSH_ROOM_EXTENSION_VERSION": self.package["version"],
             "DBUS_SESSION_BUS_ADDRESS": "unix:path=/pilot/keyring-runtime/bus", "JOSH_ROOM_EXTENSION_MODE": "0"}
         flags = [part for key, value in environment.items() for part in ("-e", key + "=" + value)]
-        command = [rcc, "--no-build", "env", "exec", "--artifact", manifest["controller"]["environment_artifacts"]["linux-x64"]["digest"],
+        command = [rcc, "--no-build", "env", "exec", "--artifact", artifact["digest"],
                    "--permissive-local", "--receipt-file", f"/pilot/fixture-{mode}-rcc.json", "--inherit-streams", "--json",
                    "--", "python", "/pilot/provider_fixture.py", mode]
         if mode == "enroll":
@@ -199,6 +203,11 @@ class Target:
         receipt = json.loads((self.root / filename).read_text())
         (self.output / filename).write_text(json.dumps(receipt, indent=2) + "\n")
         runtime_receipt = f"fixture-{mode}-rcc.json"
+        if mode != "enroll":
+            executed = json.loads((self.root / runtime_receipt).read_bytes())
+            if (executed["artifactDigest"] != artifact["digest"] or executed["verification"]["valid"] is not True
+                    or executed["exitCode"] != 0):
+                raise ValueError("Unexpected fixture runtime")
         if (self.root / runtime_receipt).exists():
             shutil.copyfile(self.root / runtime_receipt, self.output / runtime_receipt)
         return receipt

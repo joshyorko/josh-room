@@ -73,7 +73,7 @@ from .composition_transaction import (
     record_parent,
 )
 from .progress import report_progress
-from .restic_store import SnapshotInventoryItem
+from .restic_store import ChildCapture, ResticStore, SnapshotInventoryItem
 from .room_store_operations import _validate_snapshot_entries, scan_workspace_for_status
 from .workspace_onboarding import _directory
 from .workspace_policy import _read_ignore, load_capture_policy
@@ -209,18 +209,25 @@ def _proof(store, descriptor, private):
     return target
 
 
-def _repository(store, envelope):
-    if store.open_existing().repository_id != envelope['repository_id']:
+def _repository(store, envelope, *, capture=None):
+    open_for_save = getattr(store, 'open_for_save', None)
+    if capture is not None and isinstance(store, ResticStore):
+        repository = store.open_for_save(envelope['repository_id'], capture=capture)
+    elif callable(open_for_save):
+        repository = open_for_save(envelope['repository_id'])
+    else:
+        repository = store.open_existing()
+    if repository.repository_id != envelope['repository_id']:
         raise ValueError('namespace repository differs')
 
 
 @contextmanager
-def _store_session(store_factory, secret, envelope, *, shared_store=None):
+def _store_session(store_factory, secret, envelope, *, shared_store=None, capture=None):
     if shared_store is not None:
         yield shared_store
         return
     with store_factory(secret) as store:
-        _repository(store, envelope)
+        _repository(store, envelope, capture=capture)
         yield store
 
 
@@ -433,8 +440,8 @@ def _mismatched_stat_ancestors(records, new_entries):
     return ancestors
 
 
-# Allow both sides of a small Git tree plus changed blobs. Each read
-# starts another Restic process, even for tiny directory listings.
+# Bound tree and blob requests on both reader paths. Older runtimes also
+# start a Restic process per read, even for tiny directory listings.
 _MAX_INCREMENTAL_READS = 64
 
 
@@ -871,7 +878,14 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
             raise ValueError('child marker authority differs')
         plan['logical_jat_id'] = output
         component_change = selected is not None and selected['artifacts_sha256'] != artifacts_digest(prior_components)
-        with _store_session(store_factory, envelope['secret'], envelope, shared_store=_shared_store) as store:
+        capture = None
+        if approval is not None and _shared_store is None and selected is None and old is None:
+            capture = ChildCapture(
+                abs_workspace, private.resolve(), prev_body['workspace']['snapshot_id'], 'composition:' + output,
+            )
+        with _store_session(
+            store_factory, envelope['secret'], envelope, shared_store=_shared_store, capture=capture,
+        ) as store:
             prev_entries = _verify_snapshot_metadata(store, previous, snapshot_inventory=_snapshot_inventory)
             entries_match = _entries_match_source(prev_entries, fd, scan.paths, records)
             remote_evidence = _committed_child_evidence(state, room, baseline, record['ciphertext_sha256'])
@@ -1106,6 +1120,8 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                                 _snapshot_inventory[cs['snapshot_id']] = SnapshotInventoryItem(
                                     cs['snapshot_id'], cs['tree_id'], value['created_at'], None,
                                 )
+                    if capture is not None and isinstance(store, ResticStore):
+                        store.finish_child_capture()
                     ref = authority.put_descriptor(descriptor)
                     body = state.to_dict()
                     catalog = Catalog.from_body(body['dimension_catalog']).add_logical_snapshot(

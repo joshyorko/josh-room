@@ -109,8 +109,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID" > "$RUNNER_TEMP/ci-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$CI_RUN_ID/jobs?per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
           gh api "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA/check-runs?per_page=100" > "$RUNNER_TEMP/check-runs.json"
-          controller_tag=$(jq -er '.controller.release_tag' release-lock.json)
-          jat_tag=$(jq -er '.jat.environment_artifact.release_tag' release-lock.json)
+          jat_tag=$(jq -er '.jat.release_tag' release-lock.json)
           resolve_tag_sha() {
             local repository="$1" tag="$2" sha
             sha=$(git ls-remote "$repository" "refs/tags/${tag}^{}" | awk 'NR == 1 {print $1}')
@@ -118,9 +117,7 @@ jobs:
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
             printf '%s\n' "$sha"
           }
-          controller_tag_sha=$(resolve_tag_sha "https://github.com/$GITHUB_REPOSITORY.git" "$controller_tag")
           jat_tag_sha=$(resolve_tag_sha "https://github.com/joshyorko/josh-all-the-things.git" "$jat_tag")
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$controller_tag" > "$RUNNER_TEMP/controller-release.json"
           gh api "repos/joshyorko/josh-all-the-things/releases/tags/$jat_tag" > "$RUNNER_TEMP/jat-release.json"
           python scripts/verify_release_readiness.py \
             --source-sha "$SOURCE_SHA" \
@@ -130,9 +127,7 @@ jobs:
             --check-runs "$RUNNER_TEMP/check-runs.json" \
             --runtime vscode-extension/runtime/manifest.json \
             --release-lock release-lock.json \
-            --controller-release "$RUNNER_TEMP/controller-release.json" \
             --jat-release "$RUNNER_TEMP/jat-release.json" \
-            --controller-tag-sha "$controller_tag_sha" \
             --jat-tag-sha "$jat_tag_sha" \
             --report "$RUNNER_TEMP/release-readiness.json"
           cat "$RUNNER_TEMP/release-readiness.json" >> "$GITHUB_STEP_SUMMARY"
@@ -349,8 +344,7 @@ jobs:
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ci_run_id" > "$RUNNER_TEMP/ci-run.json"
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$ci_run_id/jobs?per_page=100" > "$RUNNER_TEMP/ci-jobs.json"
           gh api "repos/$GITHUB_REPOSITORY/commits/$SOURCE_SHA/check-runs?per_page=100" > "$RUNNER_TEMP/check-runs.json"
-          controller_tag=$(jq -er '.controller.release_tag' release-lock.json)
-          jat_tag=$(jq -er '.jat.environment_artifact.release_tag' release-lock.json)
+          jat_tag=$(jq -er '.jat.release_tag' release-lock.json)
           resolve_tag_sha() {
             local repository="$1" tag="$2" sha
             sha=$(git ls-remote "$repository" "refs/tags/${tag}^{}" | awk 'NR == 1 {print $1}')
@@ -358,9 +352,7 @@ jobs:
             [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
             printf '%s\n' "$sha"
           }
-          controller_tag_sha=$(resolve_tag_sha "https://github.com/$GITHUB_REPOSITORY.git" "$controller_tag")
           jat_tag_sha=$(resolve_tag_sha "https://github.com/joshyorko/josh-all-the-things.git" "$jat_tag")
-          gh api "repos/$GITHUB_REPOSITORY/releases/tags/$controller_tag" > "$RUNNER_TEMP/controller-release.json"
           gh api "repos/joshyorko/josh-all-the-things/releases/tags/$jat_tag" > "$RUNNER_TEMP/jat-release.json"
           python scripts/verify_release_readiness.py \
             --source-sha "$SOURCE_SHA" \
@@ -370,9 +362,7 @@ jobs:
             --check-runs "$RUNNER_TEMP/check-runs.json" \
             --runtime vscode-extension/runtime/manifest.json \
             --release-lock release-lock.json \
-            --controller-release "$RUNNER_TEMP/controller-release.json" \
             --jat-release "$RUNNER_TEMP/jat-release.json" \
-            --controller-tag-sha "$controller_tag_sha" \
             --jat-tag-sha "$jat_tag_sha" \
             --report "$RUNNER_TEMP/release-readiness.json"
           python -m scripts.release_staging verify \

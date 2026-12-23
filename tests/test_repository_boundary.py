@@ -183,9 +183,9 @@ def test_vsix_owns_the_runtime_bootstrap_contract(monkeypatch):
     from josh_room.room_store_components import active_rcc_version
 
     monkeypatch.setenv("JOSH_ROOM_RCC_VERSION", runtime["rcc"]["version"])
-    assert runtime["rcc"]["version"] == lock["rcc"]["version"] == active_rcc_version() == "v18.20.0"
+    assert runtime["rcc"]["version"] == lock["rcc"]["version"] == active_rcc_version() == "v18.20.2"
     assert runtime["rcc"]["platforms"]["linux-x64"]["asset"] == "rcc-linux64"
-    assert runtime["jat"]["environment_artifact"]["digest"].startswith("sha256:")
+    assert runtime["jat"]["environment_artifacts"]["linux-x64"]["digest"].startswith("sha256:")
     assert "ensureManagedRcc" in extension and "ensureJatRuntime" in extension
     assert 'childProcess.spawn("josh-room"' not in extension
     assert "runtime.command" in extension and "runtime.args(args)" in extension
@@ -211,24 +211,24 @@ def test_real_vsix_contains_the_owned_runtime_contract(tmp_path):
         assert "extension/room-view-target.js" in names
         assert "extension/runtime.js" in names
         assert "extension/runtime/manifest.json" in names
-        assert "extension/runtime/restic-manifest.json" in names
-        assert "extension/runtime/controller/install_restic.py" in names
-        assert "extension/runtime/controller/robot.yaml" in names
-        assert "extension/runtime/controller/conda.yaml" in names
+        assert {"extension/runtime/verify_prefix.py", "extension/save-session.js",
+                "extension/runtime/controller/josh_room/save_session.py"} <= names
+        assert not any(name.endswith((".rcca", "robot.yaml", "conda.yaml", "_freeze.yaml", "install_restic.py"))
+                       for name in names)
         assert any(name.startswith("extension/runtime/controller/josh_room/") and name.endswith(".py") for name in names)
         assert not any("__pycache__" in name or name.endswith((".pyc", ".test.js")) for name in names)
         assert not any(name.startswith("extension/runtime/controller/output/") for name in names)
         package = json.loads(archive.read("extension/package.json"))
         manifest = json.loads(archive.read("extension/runtime/manifest.json"))
         assert manifest["extension_version"] == package["version"]
-        assert manifest["jat"]["environment_artifact"]["digest"].startswith("sha256:")
+        assert manifest["jat"]["environment_artifacts"]["linux-x64"]["digest"].startswith("sha256:")
 
 
 def test_packaged_controller_uses_the_module_entrypoint_not_a_global_script():
     package = json.loads((ROOT / "vscode-extension/package.json").read_text())
-    recipe = (ROOT / "vscode-extension/runtime/controller/robot.yaml").read_text()
-    assert "shell: python -m josh_room\n" in recipe
-    assert "python -m josh_room.cli" not in recipe
+    launcher = (ROOT / "vscode-extension/extension.js").read_text()
+    assert '"--", "python", "-m", "josh_room", ...args' in launcher
+    assert '"-m", "josh_room.cli"' not in launcher
     destructive = {"joshRoom.remove", "joshRoom.deleteRecoveryPoint", "joshRoom.deleteRoom",
                    "joshRoom.manageCatalogDeletion", "joshRoom.deleteCatalogItem"}
     menus = package["contributes"]["menus"]["view/item/context"]
@@ -248,20 +248,15 @@ def test_vscode_extension_root_and_template_copies_are_byte_identical():
         "messaging.js", "flow-picker.js", "catalog-actions.js", "room-operations.js", "recovery-actions.js",
         "media/walkthrough/connect.md", "media/walkthrough/encrypt.md", "media/walkthrough/identity.md",
         "media/walkthrough/room.md", "media/walkthrough/catalog.md",
-        "runtime/manifest.json", "runtime/controller/robot.yaml", "runtime/controller/conda.yaml",
-        "runtime/controller/environment_linux_amd64_freeze.yaml", "media/room.svg",
+        "runtime/manifest.json", "runtime/verify_prefix.py", "save-session.js", "media/room.svg",
     ):
         assert (ROOT / "vscode-extension" / name).read_bytes() == (
             ROOT / "templates/room/vscode-extension" / name
         ).read_bytes()
     root_controller = ROOT / "vscode-extension/runtime/controller"
     template_controller = ROOT / "templates/room/vscode-extension/runtime/controller"
-    # This pre-existing JAT-owned module is intentionally outside Task 4's write scope.
-    baseline_controller_mismatches = {Path("josh_room/jat.py")}
     for module in root_controller.rglob("*.py"):
         relative = module.relative_to(root_controller)
-        if relative in baseline_controller_mismatches:
-            continue
         assert (template_controller / relative).read_bytes() == module.read_bytes()
 
 
@@ -395,20 +390,20 @@ def test_candidate_runtime_tuple_and_published_release_are_consumed_by_both_entr
     assert promotion["version"] == lock["josh_room"]["version"] == "0.1.32"
     assert promotion == {"version": lock["josh_room"]["version"], "sha256": PROMOTED_VSIX_SHA256}
     assert len(lock["jat"]["git_sha"]) == 40
-    artifact = lock["jat"]["environment_artifact"]
-    assert artifact["archive_url"].endswith("/jat-runtime-linux-amd64.rcca")
-    assert artifact["release_tag"] == artifact["archive_url"].split("/releases/download/", 1)[1].split("/", 1)[0]
-    assert re.fullmatch(r"v\d+\.\d+\.\d+-jat-runtime", artifact["release_tag"])
+    tag = lock["jat"]["release_tag"]
+    assert re.fullmatch(r"v\d+\.\d+\.\d+-jat-runtime", tag)
     assert runtime["jat"]["git_sha"] == lock["jat"]["git_sha"]
-    for platform in ("linux-x64", "win32-x64"):
-        assert f"/releases/download/{artifact['release_tag']}/" in runtime["jat"]["environment_artifacts"][platform]["archive"]["url"]
-    assert len(artifact["archive_sha256"]) == 64
-    assert artifact["archive_size"] > 0
-    assert artifact["rcc_artifact_digest"].startswith("sha256:")
-    assert artifact["rcc_version"] == runtime["jat"]["rcc"]["version"]
-    assert runtime["jat"]["rcc"] == lock["jat"]["rcc"]
-    assert lock["rcc"]["version"] == "v18.20.0"
-    assert lock["rcc"]["source_sha"] == "734a6ed24b603ab1c32ee9246e17f04686216f31"
+    assert "rcc" not in runtime["jat"] and "rcc" not in lock["jat"]
+    for platform, key in (("linux-x64", "linux_amd64"), ("win32-x64", "windows_amd64")):
+        artifact = lock["jat"]["environment_artifacts"][key]
+        pin = runtime["jat"]["environment_artifacts"][platform]
+        assert f"/releases/download/{tag}/" in pin["archive"]["url"]
+        assert len(artifact["archive_sha256"]) == 64
+        assert artifact["archive_size"] > 0
+        assert artifact["rcc_artifact_digest"] == pin["digest"]
+        assert artifact["rcc_version"] == runtime["rcc"]["version"]
+    assert lock["rcc"]["version"] == "v18.20.2"
+    assert lock["rcc"]["source_sha"] == "ba834191c7e408fc37700f675c841e03222cec35"
     assert lock["rcc"]["managed_asset"] == "rcc-linux64"
     assert len(lock["rcc"]["managed_asset_sha256"]) == 64
     for config_path in (
