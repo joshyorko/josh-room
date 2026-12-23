@@ -10,6 +10,17 @@ class BudgetExceeded(RuntimeError):
     pass
 
 
+def recovery_receipt_notice(contributes):
+    """Return the receipt notice and button when the palette has no operation command."""
+    command = "joshRoom.showOperation"
+    if not any(item["command"] == command for item in contributes["commands"]):
+        return "Catalog saved with", "Copy recovery receipt"
+    palette = contributes.get("menus", {}).get("commandPalette", [])
+    if any(item.get("command") == command and item.get("when") == "false" for item in palette):
+        return "Recovery point saved.", "Copy Recovery Receipt"
+    return None
+
+
 def child_editor_uri(child, port):
     """Match only the verified fixture in this mission's code-server."""
     if child not in ("/pilot/cold/parent/a", "/pilot/cold/parent/projects/a"):
