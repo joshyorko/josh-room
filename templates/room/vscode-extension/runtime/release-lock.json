@@ -15,11 +15,11 @@
   },
   "jat": {
     "repository": "https://github.com/joshyorko/josh-all-the-things",
-    "version": "git-5f3034fa",
-    "git_sha": "5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5",
+    "version": "git-50e402fd",
+    "git_sha": "50e402fd5885ad21208a01ae56ce60b94f3eff46",
     "environment_artifacts": {
       "linux_amd64": {
-        "rcc_artifact_digest": "sha256:c7df9391505e34a5864d3563a8378678b37fdcc29854d4315b7de9aba80438e5",
+        "rcc_artifact_digest": "sha256:7dde6720e9f94806580f83affc4c11bd0f8c4d566d91b8f83072f410793a6909",
         "verified_shared_runtime": {
           "age": "1.3.1",
           "age_keygen_sha256": "c56ef69834e18ca4d3b953117f4481522c35fb6862a5d2871685aa4685893664",
@@ -34,14 +34,14 @@
           "verified_writer": "room-append-v1",
           "zstandard": "0.25.0"
         },
-        "rcc_specification_digest": "sha256:eb10d4219ee72984ffe0d270b2bd5d0972ae919414d23783e83c95c24e0f50a8",
-        "archive_sha256": "65b09c45bc1dca050e90d385802c2019f66c66f55f5246a0690f701557f57dd4",
-        "archive_size": 222919376,
+        "rcc_specification_digest": "sha256:3071213573aa0b9252de5e25846c2585e0169dac3afd0651154f7fa0ecd54a31",
+        "archive_sha256": "8c7a521680b650cc5524dc278f5f9038609503932b36d43dc1ae4db537d2e560",
+        "archive_size": 224390025,
         "rcc_version": "v18.20.2",
         "rcc_source_sha": "ba834191c7e408fc37700f675c841e03222cec35"
       },
       "windows_amd64": {
-        "rcc_artifact_digest": "sha256:d8d2f9f6f300a4e576de35a2fa98c86beb4c6d636ab0474e1fba03049e29c0b1",
+        "rcc_artifact_digest": "sha256:8a136cf3ccd7b1c5650334181889588b5595f827e8d04dfd653179b8644e2484",
         "verified_shared_runtime": {
           "age": "1.3.1",
           "age_keygen_sha256": "8b9c27ef2ab6f215f689bf1e609bf82c8faf4c041f32452fa80396b3f8c4f687",
@@ -56,24 +56,24 @@
           "verified_writer": "restic-backup",
           "zstandard": "0.25.0"
         },
-        "rcc_specification_digest": "sha256:485d798baeb086cfea1b8c4c043335bd841a4d0543cd1d7d89b041ad4ec8defe",
-        "archive_sha256": "c431d9434527a2cce699d3eb40e305ec849197db88942d77920199de67d2e384",
-        "archive_size": 149916461,
+        "rcc_specification_digest": "sha256:2cca7e17930cc71ccb8883ebaf39a62a337257c12dfe0d1224c039660fb4e52c",
+        "archive_sha256": "20032c26fd4f1e5fec00749f8a8fd7e6d8de6bbc0ca01c64b7644ec109043a3a",
+        "archive_size": 151393513,
         "rcc_version": "v18.20.2",
         "rcc_source_sha": "ba834191c7e408fc37700f675c841e03222cec35"
       }
     },
-    "release_tag": "v0.1.25-jat-runtime",
+    "release_tag": "v0.1.26-jat-runtime",
     "producer_workflow_run": {
-      "id": 51307874058,
-      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/51307874058"
+      "id": 51326222715,
+      "url": "https://github.com/joshyorko/josh-all-the-things/actions/runs/51326222715"
     },
     "source_archive": {
-      "asset": "josh-all-the-things-5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5.tar.gz",
-      "sha256": "bec8ab89af5ab0782e249b32d6bf2c2dac9516cdf59e55b18bc7384e861d1d4b",
-      "size": 236876,
-      "tree_sha256": "c8016d744356402769e7291c01c8332acca75cd1ea53971e4ff88ad29bfed316",
-      "url": "https://api.github.com/repos/joshyorko/josh-all-the-things/tarball/5f3034faf1eda4321e7ebca2d60ffd13b0e3ccc5"
+      "asset": "josh-all-the-things-50e402fd5885ad21208a01ae56ce60b94f3eff46.tar.gz",
+      "sha256": "876cd8832c176a3b88693583efef45f6ca90a0252cb269694edf8a69b9061837",
+      "size": 239583,
+      "tree_sha256": "9731c36e27a156d618cc42d03a9fa0d055968e0d820e74535d815666a798ae12",
+      "url": "https://api.github.com/repos/joshyorko/josh-all-the-things/tarball/50e402fd5885ad21208a01ae56ce60b94f3eff46"
     }
   },
   "controller": {

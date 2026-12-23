@@ -39,9 +39,9 @@ template version in `devcontainer-template.json` and both release locks in the
 same candidate, and its report includes each qualified JAT platform digest for
 the generated PR description.
 
-## Shared runtime from JAT v0.1.25
+## Shared runtime from JAT v0.1.26
 
-[JAT v0.1.25](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.25-jat-runtime)
+[JAT v0.1.26](https://github.com/joshyorko/josh-all-the-things/releases/tag/v0.1.26-jat-runtime)
 owns the recipe, generated native freezes, hooks, release receipts and one
 archive per platform. It uses [RCC v18.20.2](https://github.com/joshyorko/rcc/releases/tag/v18.20.2)
 from commit `ba834191c7e408fc37700f675c841e03222cec35`. JAT releases first.
@@ -69,13 +69,14 @@ v18.20.0 and v18.19.12 component receipts.
 
 ## Previous Windows Serve limitation
 
-JAT v0.1.24 carries the same affected Windows Hauler binary as v0.1.22.
-The Windows OCI round trip still runs. Only the exact published runtime
-identity, binary digest, and observed blob-upload failure can record the
-[Hauler #916](https://github.com/hauler-dev/hauler/issues/916) limitation.
-Native Windows OCI pull remains unqualified. File-only Serve and portable
-recovery remain required on Windows, and Linux still runs the full OCI
-round trip.
+The [Windows consumer failure on JAT v0.1.25](https://github.com/joshyorko/josh-room/actions/runs/51317256024/job/158531253388)
+occurred while Hauler was uploading an OCI blob to its local registry.
+[JAT PR #51](https://github.com/joshyorko/josh-all-the-things/pull/51)
+pins Hauler v2.2.0 and checks a registry upload and byte-for-byte readback
+inside the acquired Windows artifact. Room also requires the full native
+OCI image round trip, including the pull. Do not extend the historical
+[Hauler #916](https://github.com/hauler-dev/hauler/issues/916) exception to
+this version. Rolling back to v0.1.25 restores the affected Windows binary.
 
 ## RCC v18.19.12 adoption
 
