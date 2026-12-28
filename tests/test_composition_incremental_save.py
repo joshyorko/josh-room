@@ -1489,3 +1489,37 @@ def test_capture_handles_restic_noop_null_snapshot_id_safely(tmp_path, monkeypat
     )
     assert desc.to_dict()["workspace"]["snapshot_id"] == parent_snap
     assert desc.to_dict()["workspace"]["tree_id"] == parent_tree
+
+
+@pytest.mark.integration
+def test_catalog_save_keeps_branch_and_refuses_unsaved_linked_work(multi_child_runtime, monkeypatch):
+    from josh_room.workspace_state import local_status
+
+    r = multi_child_runtime
+    monkeypatch.setenv("HOME", str(r.tmp))
+    repo = r.root / "a"
+    linked = r.tmp / ".t3/worktrees/repo/feature"
+    subprocess.run(["git", "worktree", "add", "-qb", "feature", linked], cwd=repo, check=True)
+    args = (r.root, r.dimension, NAMESPACE, "parent", r.baseline, "linked-save", r.authority, r.factory, r.private)
+    writes = r.transport.writes
+    (linked / "unfinished").write_text("local only")
+    with pytest.raises(composition_updates.CompositionAdmissionError) as failure:
+        save_catalog_workspace(*args)
+    assert failure.value.result["error_code"] == "composition-worktree-dirty"
+    assert r.transport.writes == writes
+    subprocess.run(["git", "add", "unfinished"], cwd=linked, check=True)
+    subprocess.run(["git", "commit", "-qm", "local branch"], cwd=linked, env=r.git_env, check=True)
+    (repo / "file.txt").write_text("main edit")
+    plan = save_catalog_workspace(*args)
+    assert plan["children_to_update"] == ["a"]
+    applied = save_catalog_workspace(*args, approval=plan["approval_sha256"])
+    assert local_status(repo)["state"] == "clean"
+    cold = r.tmp / "cold-linked"
+    restore = (r.dimension, NAMESPACE, "parent", applied["snapshot_id"], cold, r.authority, r.factory, r.private)
+    hydrate_composition(*restore)
+    hydrate_composition(*restore, child_path="a")
+    assert (cold / "a/file.txt").read_text() == "main edit"
+    assert not (cold / "a/.git/worktrees").exists()
+    assert subprocess.check_output(["git", "show", "feature:unfinished"], cwd=cold / "a") == b"local only"
+    subprocess.run(["git", "fsck", "--full"], cwd=cold / "a", check=True)
+    assert subprocess.check_output(["git", "status", "--porcelain"], cwd=linked) == b""

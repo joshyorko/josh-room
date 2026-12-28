@@ -81,12 +81,11 @@ def _pointer(root: Path, base: Path, value: str, paths: set[str] | frozenset[str
     return target
 
 
-def validate_git_storage(root: Path, paths: set[str] | frozenset[str], *, portable_export: bool = False, capture_mode: str = "full-repository", on_error=None, check_budget=None) -> None:
+def validate_git_storage(root: Path, paths: set[str] | frozenset[str], *, portable_export: bool = False, capture_mode: str = "full-repository", on_error=None, check_budget=None, worktree_stores=frozenset()) -> None:
     """Reject dangling/external Git dependencies and excluded metadata.
 
     Ordinary repositories and relative submodule gitfiles are copied verbatim.
-    Linked worktrees normally contain absolute administrative back-pointers and
-    are refused, rather than rewriting user history or producing broken trees.
+    Catalog children check linked worktrees separately and stage a portable copy.
     """
     if capture_mode not in {"full-repository", "source-only"}:
         raise GitWorkspaceError("unsupported workspace capture mode")
@@ -153,6 +152,10 @@ def validate_git_storage(root: Path, paths: set[str] | frozenset[str], *, portab
             for directory, directories, files in os.walk(store, followlinks=False, onerror=walk_error):
                 if check_budget is not None:
                     check_budget()
+                if store in worktree_stores and Path(directory) == store:
+                    if "worktrees" not in directories:
+                        raise GitWorkspaceError("Git worktree storage changed during inspection")
+                    directories.remove("worktrees")
                 directories.sort()
                 for name in sorted((*directories, *files)):
                     if check_budget is not None:

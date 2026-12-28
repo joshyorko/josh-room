@@ -134,3 +134,73 @@ def test_verifies_packed_objects_refs_and_reflog_roots(tmp_path):
     (root / ".git/objects" / blob[:2] / blob[2:]).unlink()
     with pytest.raises(ValueError, match="integrity"):
         verify_staged_git(root, inventory(root), "full-repository", tmp_path)
+
+
+@pytest.mark.parametrize("state", [
+    "clean", "stale", "stale-staged", "staged", "unstaged", "untracked", "assume-unchanged",
+    "locked", "bad-link", "detached", "orphan", "changed-after-review",
+])
+def test_catalog_linked_worktrees(tmp_path, monkeypatch, state):
+    from josh_room.composition_lifecycle import CompositionAdmissionError
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "source"
+    root = repository(source)
+    linked = tmp_path / ".t3/worktrees/example/topic"
+
+    def git(*args, cwd=linked):
+        subprocess.run(["git", "-c", "user.name=Fixture", "-c", "user.email=test@example.invalid",
+                        *args], cwd=cwd, check=True)
+
+    git("worktree", "add", "-qb", "topic", linked, cwd=root)
+    admin = root / ".git/worktrees/topic"
+    if state == "clean":
+        git("config", "extensions.worktreeConfig", "true", cwd=root)
+    if state == "assume-unchanged":
+        git("update-index", "--assume-unchanged", "file")
+    if state in {"staged", "unstaged", "stale-staged", "assume-unchanged"}:
+        (linked / "file").write_text("unfinished")
+    if state in {"staged", "stale-staged"}:
+        git("add", "file")
+    if state.startswith("stale"):
+        linked.rename(tmp_path / "moved")
+    if state == "untracked":
+        (linked / "new").write_text("unfinished")
+    if state == "locked":
+        git("worktree", "lock", linked, cwd=root)
+    if state == "bad-link":
+        (linked / ".git").write_text("gitdir: elsewhere\n")
+    if state in {"detached", "orphan"}:
+        git("switch", "--detach")
+        if state == "orphan":
+            git("commit", "--allow-empty", "-m", "only here")
+
+    dimension = DimensionConfig(
+        "synthetic", "Synthetic", "minio", "https://storage.example.invalid",
+        "synthetic-bucket", "synthetic-profile", connection_id="synthetic",
+        encryption_domain_id="00000000-0000-4000-8000-000000000001",
+    )
+
+    def review():
+        return capture_plan(source, dimension, "1" * 32, "parent",
+                            [{"path": "child", "outcome": "child"}], root_files_only=True)
+
+    before = (admin / "index").read_bytes()
+    if state in {"clean", "stale", "detached"}:
+        stage = tmp_path / "stage"
+        _child_view(source, "child", stage, review()["request"])
+        assert not (stage / ".git/worktrees").exists()
+        git("fsck", "--full", cwd=stage)
+    else:
+        if state == "changed-after-review":
+            request = review()["request"]
+            (linked / "file").write_text("unfinished")
+        with pytest.raises(CompositionAdmissionError) as failure:
+            if state == "changed-after-review":
+                _child_view(source, "child", tmp_path / "stage", request)
+            else:
+                review()
+        code = "unverified" if state in {"locked", "bad-link", "orphan"} else "dirty"
+        assert failure.value.result["error_code"] == f"composition-worktree-{code}"
+        assert str(tmp_path) not in str(failure.value)
+    assert (admin / "index").read_bytes() == before

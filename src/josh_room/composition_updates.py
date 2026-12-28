@@ -663,7 +663,7 @@ def _child_view(workspace, private, namespace, room, baseline, accepted, expecte
         policy = _baseline_policy(workspace, expected_policy, directory_fd=fd)
         if policy.capture_mode != expected_mode or not policy.is_excluded('.josh-room-split.json'):
             raise ValueError('child policy must preserve the authenticated capture mode and namespace fence')
-        scan = scan_workspace_for_status(workspace)
+        scan = scan_workspace_for_status(workspace, catalog_child=True)
         validate_child_git(workspace, scan.paths, policy.capture_mode)
         for path in scan.paths:
             if path != '.josh-roomignore':
@@ -676,7 +676,7 @@ def _child_view(workspace, private, namespace, room, baseline, accepted, expecte
         ignore, modes = _copy_paths(workspace, view, scan.paths, source_fd=fd, records=records)
         (view / '.josh-roomignore').write_text(ignore)
         _finish_view(view, set(scan.paths), modes)
-        after = scan_workspace_for_status(workspace)
+        after = scan_workspace_for_status(workspace, catalog_child=True)
         if scan.signature != after.signature or policy.sha256 != after.capture_policy_sha256:
             raise ValueError('child changed during staging')
         return view, {
@@ -699,7 +699,7 @@ def _child_origin(state, room):
 
 def _recheck_source(workspace, fd, plan):
     policy = _baseline_policy(workspace, plan['capture_policy_sha256'], directory_fd=fd)
-    now = scan_workspace_for_status(workspace)
+    now = scan_workspace_for_status(workspace, catalog_child=True)
     records = _records(workspace, now.paths, fd)
     if (policy.capture_mode != plan['capture_mode'] or now.signature != plan['source_signature']
             or now.capture_policy_sha256 != policy.sha256
@@ -728,7 +728,7 @@ def _inspect_child_source(workspace, namespace, room, baseline, accepted, expect
         policy = _baseline_policy(workspace, expected_policy, directory_fd=fd)
         if policy.capture_mode != expected_mode or not policy.is_excluded('.josh-room-split.json'):
             raise ValueError('child policy must preserve the authenticated capture mode and namespace fence')
-        scan = scan_workspace_for_status(workspace)
+        scan = scan_workspace_for_status(workspace, catalog_child=True)
         validate_child_git(workspace, scan.paths, policy.capture_mode)
         for path in scan.paths:
             if path != '.josh-roomignore':
@@ -879,7 +879,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
         plan['logical_jat_id'] = output
         component_change = selected is not None and selected['artifacts_sha256'] != artifacts_digest(prior_components)
         capture = None
-        if approval is not None and _shared_store is None and selected is None and old is None:
+        if approval is not None and _shared_store is None and selected is None and old is None and not scan.has_worktrees:
             capture = ChildCapture(
                 abs_workspace, private.resolve(), prev_body['workspace']['snapshot_id'], 'composition:' + output,
             )
@@ -934,7 +934,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
             if _preflight_meta is not None:
                 _preflight_meta['has_receipt'] = has_receipt
             if fast_unchanged:
-                after_scan = scan_workspace_for_status(abs_workspace)
+                after_scan = scan_workspace_for_status(abs_workspace, catalog_child=True)
                 if after_scan.signature != scan.signature or after_scan.capture_policy_sha256 != expected_policy:
                     raise ValueError('child changed during inspection')
                 changed = False
@@ -964,7 +964,7 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     verified_content_sha256 = plan['content_sha256']
                 else:
                     plan['content_sha256'] = _live_content_digest(fd, scan.paths, records)
-                    after_scan = scan_workspace_for_status(abs_workspace)
+                    after_scan = scan_workspace_for_status(abs_workspace, catalog_child=True)
                     if after_scan.signature != scan.signature or after_scan.capture_policy_sha256 != expected_policy:
                         raise ValueError('child changed during inspection')
                     verified_content_sha256 = plan['content_sha256']
@@ -1061,8 +1061,15 @@ def save_child(workspace, dimension, namespace, room, baseline, operation_id,
                     _recheck_source(abs_workspace, fd, plan)
                     fresh_stats = {'expected_tree_id', 'use_cached_inventory'} <= inspect.signature(store.entries).parameters.keys()
                     new_entries = {} if fresh_stats else None
+                    source = abs_workspace
+                    if scan.has_worktrees:
+                        source, staged = _child_view(
+                            abs_workspace, private, namespace, room, baseline, accepted, expected_policy, mode,
+                        )
+                        if any(plan[key] != value for key, value in staged.items()):
+                            raise ValueError("child changed during worktree exclusion")
                     descriptor, saved_scan = _capture(
-                        abs_workspace, store, private, plan, dimension,
+                        source, store, private, plan, dimension,
                         authority.binding['encryption_domain_id'], claim=claim, parent=previous, inherited_policy=INHERITED_POLICY,
                         fresh_entries=new_entries,
                         **({'component_options': component_options, 'component_workspace': abs_workspace, 'component_claim': claim}
