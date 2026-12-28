@@ -110,6 +110,15 @@ def verify_worktrees(store: Path) -> None:
                     (proof / name).symlink_to(store / name)
             if object_format(store) == "sha256":
                 (proof / "config").write_text("[core]\nrepositoryformatversion = 1\n[extensions]\nobjectformat = sha256\n")
+            if (store / "info/exclude").exists():
+                from .composition_updates import _read_regular
+
+                info = _directory(store / "info")
+                try:
+                    (proof / "info").mkdir()
+                    (proof / "info/exclude").write_bytes(_read_regular(info, "exclude", 1024 * 1024))
+                finally:
+                    os.close(info)
             entries = store / "worktrees"
             fd = _directory(entries)
             try:

@@ -146,6 +146,11 @@ Private Secret Service and MinIO live inside that one container; only the
 editor is published on host loopback. The distro package resolution is recorded
 by the built image ID, not claimed immutable across rebuilds.
 
+For `verify_selection`, use this provider image and MinIO with no worktree
+case. The robot enrolls after Check Workspace, selects both children through
+the review screen and checks the settings picker. For linked checkouts use
+[the worktree cases](../../.agents/skills/verify-rpa-explorer/features/catalog-worktrees.md).
+
 After normal installed controller acquisition, `fixture/enroll` provisions the
 synthetic keyring/bucket/encryption through the managed environment. It is fixture
 setup. Choose the observed destination, review which content stays in the
@@ -163,7 +168,7 @@ normal managed CLI into an absent destination and records absent children.
 Rooms**, check the observed child, review the folder and select **Restore**.
 Then `fixture/verify_child`
 corroborates the exact pin, README bytes, Git HEAD/index/status/fsck, unchanged source README and Git state, and
-absent sibling. Parent CLI restore and fixture navigation are not native parent
+the preserved sibling README. The explicit local-only split seed instead requires an absent sibling. Parent CLI restore and fixture navigation are not native parent
 cold-discovery UI proof. Current child paths are taken from the authenticated
 saved manifest, not assumed from a requested chooser path.
 

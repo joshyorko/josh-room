@@ -45,6 +45,12 @@ artifacts through existing caches. Existing Docker access, host Google Chrome
 and access to pinned runtime artifacts are prerequisites. Never change host
 configuration to satisfy them.
 
+For selection and worktree missions, set PILOT_PROVIDER_IMAGE to the local
+image ID built from scripts/rpa_explorer/Dockerfile.provider and PILOT_MINIO to
+the pinned binary described in docs/recovery-acceptance.md. Leave
+PILOT_WORKTREE_CASE unset for the two-child selection baseline. For linked
+worktrees, use [the dedicated cases](features/catalog-worktrees.md).
+
 From repo root run `rcc run -r scripts/rpa_explorer/robot.yaml -t verify_selection --silent`
 for deterministic baseline verification. For adaptive exploration, create a
 private empty inbox, set PILOT_INBOX and run `explore_batches` instead. Retain the

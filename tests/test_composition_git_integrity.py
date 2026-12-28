@@ -137,7 +137,7 @@ def test_verifies_packed_objects_refs_and_reflog_roots(tmp_path):
 
 
 @pytest.mark.parametrize("state", [
-    "clean", "stale", "stale-staged", "staged", "unstaged", "untracked", "assume-unchanged",
+    "clean", "ignored", "stale", "stale-staged", "staged", "unstaged", "untracked", "assume-unchanged",
     "locked", "bad-link", "detached", "orphan", "changed-after-review",
 ])
 def test_catalog_linked_worktrees(tmp_path, monkeypatch, state):
@@ -164,6 +164,9 @@ def test_catalog_linked_worktrees(tmp_path, monkeypatch, state):
         git("add", "file")
     if state.startswith("stale"):
         linked.rename(tmp_path / "moved")
+    if state == "ignored":
+        (root / ".git/info/exclude").write_text("local.cache\n")
+        (linked / "local.cache").write_text("generated")
     if state == "untracked":
         (linked / "new").write_text("unfinished")
     if state == "locked":
@@ -186,7 +189,7 @@ def test_catalog_linked_worktrees(tmp_path, monkeypatch, state):
                             [{"path": "child", "outcome": "child"}], root_files_only=True)
 
     before = (admin / "index").read_bytes()
-    if state in {"clean", "stale", "detached"}:
+    if state in {"clean", "ignored", "stale", "detached"}:
         stage = tmp_path / "stage"
         _child_view(source, "child", stage, review()["request"])
         assert not (stage / ".git/worktrees").exists()
