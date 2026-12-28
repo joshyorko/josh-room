@@ -1,5 +1,11 @@
 # Changelog
 
+## [1.0.11]
+
+- fix(catalog): honor local Git exclusions and verify installed worktree saves
+- fix(catalog): save clean Git worktrees and flag uncommitted work
+- Verify installed Catalog receipts and close detached Hauler test listeners (#269)
+
 ## [1.0.10]
 
 - Use Hauler 2.2.0 to fix Windows registry uploads during native OCI recovery.
