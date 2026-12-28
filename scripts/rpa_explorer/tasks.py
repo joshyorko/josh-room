@@ -127,14 +127,28 @@ def replay_batches():
 @task
 def verify_selection():
     """Deterministic verification lane, separate from adaptive exploration."""
+    if not os.environ.get("PILOT_PROVIDER_IMAGE") or os.environ.get("PILOT_WORKTREE_CASE"):
+        raise ValueError("Selection requires a fresh synthetic provider without linked worktrees")
     execute([{"schema_version": 1, "actions": [
+        {"kind": "command", "command": "joshRoom.checkWorkspace"},
+        {"kind": "assert_text", "text": "Workspace valid"},
+        {"kind": "fixture", "operation": "enroll"},
         {"kind": "command", "command": "joshRoom.saveCatalog"},
-        {"kind": "folder", "path": "/pilot/workspace/projects"},
-        {"kind": "assert_text", "text": "Catalog children"},
-        {"kind": "choose", "label": "Browse all folders"},
-        {"kind": "choose", "label": "Select All on This Page (2)"},
-        {"kind": "choose", "label": "Continue with 2 selected"},
-        {"kind": "assert_text", "text": "Save 2 selected folders as Rooms"}
+        {"kind": "folder", "path": "/pilot/workspace"},
+        {"kind": "assert_text", "text": "Name the Catalog"},
+        {"kind": "text", "value": "Selection Pilot"},
+        {"kind": "assert_text", "text": "Synthetic Catalog Pilot"},
+        {"kind": "choose", "label": "Synthetic Catalog Pilot"},
+        {"kind": "assert_text", "text": "Split folders into Rooms…"},
+    ]}, {"schema_version": 1, "actions": [
+        {"kind": "choose", "label": "Split folders into Rooms…"},
+        {"kind": "assert_text", "text": "Split folders into child Rooms"},
+        {"kind": "toggle", "label": "a", "checked": True},
+        {"kind": "toggle", "label": "b", "checked": True},
+        {"kind": "text", "value": ""},
+        {"kind": "assert_text", "text": "2 child Rooms"},
+        {"kind": "choose", "label": "Advanced settings"},
+        {"kind": "assert_text", "text": "Catalog child settings"},
     ]}])
 
 

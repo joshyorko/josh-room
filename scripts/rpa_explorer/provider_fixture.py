@@ -145,12 +145,25 @@ def verify_child():
     assert git_state(child) == baseline["git"]
     assert hashlib.sha256((ROOT / "workspace/a/README.md").read_bytes()).hexdigest() == baseline["readme_sha256"]
     assert git_state(ROOT / "workspace/a") == baseline["git"]
-    assert not (ROOT / "cold/parent/b").exists() and not (ROOT / "cold/parent/projects/b").exists()
+    sibling = ROOT / "cold/parent/b"
+    assert not os.path.lexists(ROOT / "cold/parent/projects/b")
+    if receipt.get("setup") or receipt["child_path"] == "projects/a":
+        assert not os.path.lexists(sibling)
+    else:
+        assert (sibling / "README.md").read_bytes() == b"Synthetic project b\n"
     marker = json.loads((child / ".josh-room.json").read_text())
     assert marker["snapshot_id"] == receipt["child_snapshot"]
     subprocess.run(["git", "-C", str(child), "fsck", "--full"], capture_output=True, check=True)
+    linked = ROOT / "home/.t3/worktrees/a/topic"
+    if linked.exists():
+        assert not os.path.lexists(child / ".git/worktrees")
+        assert git_state(linked) == baseline["git"]
+        for branch in ("topic", "stale"):
+            assert (ROOT / "workspace/a/.git/worktrees" / branch / "gitdir").is_file()
+            assert subprocess.check_output(["git", "-C", child, "rev-parse", branch], text=True) == baseline["git"][0]
+        receipt["worktree_branches_verified"] = True
     receipt.update(child_pin_verified=True, child_bytes_verified=True, git_identity_verified=True,
-                   source_readme_and_git_unchanged=True, readme_sha256=baseline["readme_sha256"], sibling_absent=True)
+                   source_readme_and_git_unchanged=True, readme_sha256=baseline["readme_sha256"], sibling_absent=not sibling.exists())
     (ROOT / "hydration-receipt.json").write_text(json.dumps(receipt))
     print(json.dumps(receipt))
 

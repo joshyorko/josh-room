@@ -31,7 +31,7 @@ def object_format(store):
                     result = value
                 elif (key == "worktreeconfig" and value is not None and value.lower() == "true"
                       and not any(os.path.lexists(store / entry)
-                                  for entry in ("commondir", "gitdir", "worktrees"))
+                                  for entry in ("commondir", "gitdir"))
                       and _portable_sparse_config(store / "config.worktree")):
                     continue
                 else:

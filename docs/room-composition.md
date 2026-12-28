@@ -52,8 +52,10 @@ directive in its policy. The generated policy in the restored child also
 includes inherited exclusions for future files. The original source is untouched.
 
 Choose a collection of independent directories. Save a cohesive root repository
-as one Room. Linked worktrees, borrowed object stores and unsupported Git
-layouts require another capture layout. The sealed manifest accepts one to 32
+as one Room. Select the main checkout for a Git child. A linked checkout
+cannot itself be a child. See [linked worktrees](composition-updates.md#linked-worktrees)
+for checks on other checkouts. Borrowed object stores require another capture
+layout. The sealed manifest accepts one to 32
 child pins. Capture stages private copies outside the source and needs scratch
 space for the selected data. Save checks free staging space before publishing.
 If the configured location is too small, Save can use an owner-only temporary
@@ -564,6 +566,6 @@ tracks the generated child policy, guard, or marker at its root. The same
 checks apply before a subsequent child Save.
 A standalone `.gitmodules` file without sibling Git metadata is ordinary source
 content and does not make a copied folder a submodule repository.
-An enabled `extensions.worktreeConfig` flag is supported when the repository has
-no worktree configuration file or linked worktree metadata. The child still
-passes the full Git integrity check.
+An enabled `extensions.worktreeConfig` flag is supported with no configuration
+file or with supported sparse checkout settings in the main checkout.
+Save refuses separate configuration files in linked checkouts.

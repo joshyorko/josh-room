@@ -261,7 +261,7 @@ def _child_inventory(source, child, root_policy, selection):
             ) from None
     if effective.is_excluded(".josh-roomignore"):
         raise ValueError("the generated child policy must include .josh-roomignore")
-    scan = _scan_workspace(original, effective)
+    scan = _scan_workspace(original, effective, catalog_child=True)
     for path in scan.paths:
         if path != ".josh-roomignore":
             try:

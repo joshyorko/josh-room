@@ -28,6 +28,11 @@ class Target:
             raise ValueError("Provider fixture image must be its exact local content ID")
         self.provider = self.image != IMAGE
         self.performance = os.environ.get("PILOT_PERF_MODE")
+        self.worktrees = os.environ.get("PILOT_WORKTREE_CASE")
+        if self.worktrees:
+            if not self.provider or self.performance or self.worktrees not in {"clean", "dirty"}:
+                raise ValueError("Worktree cases require an isolated provider mission")
+            self.provenance["worktree_case"] = self.worktrees
         self.performance_mount = []
         if self.performance:
             directory = Path(os.environ["PILOT_PERF_SEED"])
@@ -129,6 +134,15 @@ class Target:
                 # Reuse catalog_repository's existing synthetic metadata exclusions.
                 with (self.root / "workspace/a/.git/info/exclude").open("a") as stream:
                     stream.write("\n/.josh-room.json\n/.josh-room-split.json\n/.josh-roomignore\n")
+                if self.worktrees:
+                    for branch in ("topic", "stale"):
+                        self.docker("exec", self.name, "git", "-C", "/pilot/workspace/a",
+                                    "worktree", "add", "-b", branch, f"/pilot/home/.t3/worktrees/a/{branch}")
+                    checkouts = self.root / "home/.t3/worktrees/a"
+                    (checkouts / "stale").rename(self.root / "removed-checkout")
+                    (checkouts / "topic/.josh-roomignore").write_text("ignored fixture\n")
+                    if self.worktrees == "dirty":
+                        (checkouts / "topic/unfinished").write_text("unsaved fixture\n")
             (self.output / "surface.json").write_text(json.dumps({"schema_version": 1,
                 "contributes": self.package["contributes"], "activationEvents": self.package["activationEvents"],
                 "coverage": {row["command"]: "NOT RUN" for row in self.package["contributes"]["commands"]}}, indent=2))

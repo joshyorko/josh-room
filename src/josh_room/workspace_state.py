@@ -305,7 +305,8 @@ def local_status(workspace: Path) -> dict:
         try:
             from .room_store_operations import scan_workspace_for_status
 
-            scan = scan_workspace_for_status(workspace)
+            child = bool(marker.get("composition_namespace")) and (workspace / ".josh-room-split.json").is_file()
+            scan = scan_workspace_for_status(workspace, catalog_child=child)
         except (OSError, RuntimeError, ValueError) as error:
             return {
                 "ok": False,

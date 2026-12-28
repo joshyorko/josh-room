@@ -152,6 +152,7 @@ class WorkspaceScan:
     capture_policy_sha256: str
     paths: frozenset[str]
     logical_bytes: int
+    has_worktrees: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -372,7 +373,7 @@ def _validate_workspace_link(root: Path, relative: str, root_device: int, check_
             resolved.append(component)
 
 
-def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: str = "full-repository", diagnostics=None, opaque_directories=frozenset()) -> WorkspaceScan:
+def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: str = "full-repository", diagnostics=None, opaque_directories=frozenset(), catalog_child=False) -> WorkspaceScan:
     try:
         resolved_root = root.resolve(strict=True)
         if any(char in str(resolved_root) for char in "\r\n"):
@@ -385,6 +386,7 @@ def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: s
 
     records: list[bytes] = []
     paths: set[str] = set()
+    worktree_stores: set[Path] = set()
     folded_paths: dict[str, str] = {}
     logical_bytes = 0
 
@@ -482,6 +484,10 @@ def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: s
                     paths.add(relative)
                     records.append(f"{relative}\0link\0{target}\0{mode}".encode())
                 elif stat.S_ISDIR(metadata.st_mode):
+                    if (catalog_child and policy is not None and policy.capture_mode == "full-repository"
+                            and directory.name == ".git" and child.name == "worktrees"):
+                        worktree_stores.add(directory)
+                        continue
                     paths.add(relative)
                     records.append(f"{relative}\0dir\0{mode}".encode())
                     if relative not in opaque_directories:
@@ -510,10 +516,15 @@ def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: s
 
     visit(resolved_root)
     try:
-        validate_git_storage(resolved_root, paths, capture_mode=policy.capture_mode if policy else capture_mode,
+        validate_git_storage(resolved_root, paths, worktree_stores=worktree_stores, capture_mode=policy.capture_mode if policy else capture_mode,
                              **({"on_error": diagnostics.git_error, "check_budget": diagnostics.check_budget} if diagnostics else {}))
     except GitWorkspaceError as error:
         raise RoomStoreOperationsError(str(error)) from None
+    if worktree_stores:
+        from .composition_worktrees import verify_worktrees
+
+        for store in sorted(worktree_stores):
+            verify_worktrees(store)
     digest = hashlib.sha256(b"\n".join(records)).hexdigest()
     return WorkspaceScan(
         digest,
@@ -521,10 +532,11 @@ def _scan_workspace(root: Path, policy: CapturePolicy | None, *, capture_mode: s
         policy.sha256 if policy is not None else "",
         frozenset(paths),
         logical_bytes,
+        bool(worktree_stores),
     )
 
 
-def scan_workspace_for_status(root: Path) -> WorkspaceScan:
+def scan_workspace_for_status(root: Path, *, catalog_child=False) -> WorkspaceScan:
     """Run the same metadata-only, policy-aware scanner used by Room Store Save."""
     root = Path(root)
     runtime_value = os.environ.get("ROBOCORP_HOME")
@@ -533,7 +545,7 @@ def scan_workspace_for_status(root: Path) -> WorkspaceScan:
         policy = load_capture_policy(
             root, active_runtime_root=runtime if runtime and runtime.is_dir() else None
         )
-        return _scan_workspace(root, policy)
+        return _scan_workspace(root, policy, catalog_child=catalog_child)
     except RoomStoreOperationsError as error:
         raise WorkspaceValidationError(str(error)) from None
 

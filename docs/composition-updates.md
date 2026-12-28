@@ -78,6 +78,25 @@ repository that still has the objects and refs. Old parents retain their exact
 child points across updates and explicit parent refreshes.
 
 
+## Linked worktrees
+
+For full-repository Catalog children, Save checks linked checkouts next to
+the main checkout or under `~/.t3/worktrees/`. It leaves the checkouts and
+Git records in place. The snapshot keeps local branches and commits but
+omits machine-specific worktree records. A changed child with these records
+needs space for a temporary copy.
+
+If you deleted a checkout, Save still checks its Git index for staged work.
+For existing checkouts, Save also checks tracked edits and untracked files.
+Git-ignored files in linked checkouts stay local. Run `git worktree list`
+in the affected repository. Check `git status` in each checkout and commit
+or stash unfinished work, including new files. Save again.
+
+Save stops if it cannot verify a checkout, including locked worktrees,
+unsupported paths, or a detached commit outside all local branches.
+Create a branch to keep a detached commit. Save never prunes worktrees.
+These checks apply to **Save Catalog** and **Save Child Room**.
+
 ## Save an open Catalog
 
 Choose **Save Catalog** in the Rooms sidebar to review changes to the Catalog
