@@ -19,10 +19,22 @@ config, workspace files, logs, receipts, argv, Git, or examples.
 Open the **Josh Room** Activity Bar view in VS Code or VS Code Insiders, connect
 storage, and choose a Room to enter. See the standalone VSIX instructions below.
 
-Josh's All the Things provides the separate Hauler capture and restore
-substrate. Josh Room provides project identity, age encryption, private R2
-storage, catalog resolution, safe hydration, and IDE entry. Room of Requirement
-is an optional golden host; it is not part of the Josh Room runtime contract.
+The Room of Requirement host image is optional.
+
+## Move a folder with JATT
+
+Josh Room uses [JATT (Josh-All-The-Things)](https://github.com/joshyorko/josh-all-the-things)
+to pack a folder, including uncommitted files, into one archive called a haul.
+Try it without cloud storage in VS Code. Open **JAT Tools** in the Josh Room
+sidebar.
+
+1. Put a text file in a new folder called `demo`. Choose **Pack Folder into JAT**,
+   select `demo` and save `demo.haul.tar.zst` beside it.
+2. Choose **Workspace only** and press Esc to skip advanced options.
+3. Choose **Restore Workspace**, select the haul and pick a parent folder.
+   Name the new folder `demo-copy` and open it to check your file.
+
+Keep secrets out of the folder. JATT doesn't read `.gitignore`.
 
 ## Standalone VSIX
 
