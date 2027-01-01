@@ -1784,7 +1784,7 @@ def test_hydrate_allows_cache_sibling_to_destination_and_marks_before_promotion(
                 bridge.SnapshotEntry("notes.txt", "file", 5, 0o600, None),
             ]
 
-        def restore(self, _snapshot_id, stage):
+        def restore(self, _snapshot_id, stage, **_kwargs):
             stage.mkdir()
             (stage / "notes.txt").write_text("hello", encoding="utf-8")
 
@@ -2017,3 +2017,26 @@ def test_changed_selected_homebrew_bytes_bypass_noop_and_omit_keeps_history(tmp_
     assert omitted['status'] == 'saved'
     assert omitted['component_receipt']['homebrew_recovery']['status'] == 'excluded'
     assert historical_objects <= set(backend.objects)
+
+
+def test_restore_progress_reporter_publishes_whole_percent_changes(monkeypatch):
+    from josh_room import room_store_bridge as bridge
+    from josh_room.restic_store import RestoreProgress
+
+    published = []
+    monkeypatch.setattr(
+        bridge, "report_progress", lambda stage, message, **kw: published.append((stage, message, kw))
+    )
+    report = bridge._restore_progress_reporter()
+    for done in (None, 0, 10, 14, 50, 1000):
+        report(RestoreProgress(None, None, done, 1000))
+    report(RestoreProgress(None, None, 5, 0))
+
+    assert [message for _, message, _ in published] == [
+        "Restoring Room workspace • 0%",
+        "Restoring Room workspace • 1%",
+        "Restoring Room workspace • 5%",
+        "Restoring Room workspace • 100%",
+    ]
+    assert {stage for stage, _, _ in published} == {"restore"}
+    assert published[-1][2] == {"current": 1000, "total": 1000}
