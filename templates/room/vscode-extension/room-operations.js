@@ -66,28 +66,33 @@ class RoomOperations {
     row.cancel = cancellation && (() => cancellation.cancel());
     this.active.unshift(row);
     this.tick(Boolean(row.target));
+    let progressToken;
     try {
       const result = await vscode.window.withProgress(
         { title, location: operation.notification ? vscode.ProgressLocation.Notification : { viewId: ROOMS_VIEW }, cancellable: !cancellation && cancellable },
-        (progress, token) => task({
-          report: ({ message, detail, index }) => {
-            if (!message) return;
-            const nextIndex = index ?? row.index;
-            const changedRow = row.phase !== message || row.index !== nextIndex;
-            if (!changedRow && row.detail === detail) return;
-            row.phase = message;
-            row.detail = detail;
-            row.index = nextIndex;
-            progress.report({ message });
-            this.tick(Boolean(row.target) && changedRow);
-          },
-        }, cancellation?.token || token));
-      row.state = cancellation?.token.isCancellationRequested || result === "cancelled" || result?.status === "cancelled" ? "cancelled"
+        (progress, token) => {
+          progressToken = token;
+          return task({
+            report: ({ message, detail, index }) => {
+              if (!message) return;
+              const nextIndex = index ?? row.index;
+              const changedRow = row.phase !== message || row.index !== nextIndex;
+              if (!changedRow && row.detail === detail) return;
+              row.phase = message;
+              row.detail = detail;
+              row.index = nextIndex;
+              progress.report({ message });
+              this.tick(Boolean(row.target) && changedRow);
+            },
+          }, cancellation?.token || token);
+        });
+      row.state = cancellation?.token.isCancellationRequested || progressToken?.isCancellationRequested
+        || result === "cancelled" || result?.status === "cancelled" ? "cancelled"
         : result?.status === "partial" || result?.ok === false ? "failed" : "done";
       return result;
     } catch (error) {
       row.error = error;
-      row.state = cancellation?.token.isCancellationRequested || error?.code === "ABORT_ERR"
+      row.state = cancellation?.token.isCancellationRequested || progressToken?.isCancellationRequested || error?.code === "ABORT_ERR"
         || error?.name === "AbortError" ? "cancelled" : "failed";
       throw error;
     } finally {
