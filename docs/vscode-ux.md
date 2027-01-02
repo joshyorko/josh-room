@@ -31,3 +31,20 @@ checkboxes and a review of the selected folders.
 
 Use **Get started with Josh Room** in the VS Code walkthroughs to connect
 Storage, set up encryption and save your first Room and Catalog.
+
+## Historical audit status
+
+The October 2026 audit was pinned before PR #100 merged. Its presentation
+findings are checkpoint observations, not current-base proof. On base
+`90ce2c534e30b0502debbb4da8650f9346010993`, the active Rooms tree already
+marks the bound Room and distinguishes its saved, disk, editor, remaining-change
+and unknown states; recovery rows expose dates and Latest/Open labels. The
+progress operation layer still missed VS Code's native cancellation token when
+classifying a resolved task. This change records that outcome as cancelled.
+
+The audit's Save-authority, native R2, New Room cache, cold-host MinIO material,
+and logical Link/Repair correctness observations remain separate #100 evidence
+gates here; this presentation pass does not claim they are resolved. Findings
+at the pre-merge checkpoint are superseded as current-state evidence and must be
+rechecked against the installed candidate before any remaining defect is
+asserted.

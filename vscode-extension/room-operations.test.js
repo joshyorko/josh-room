@@ -12,6 +12,7 @@ function fixture(t) {
     writes: 0,
     select: "",
     phase: undefined,
+    progressToken: { isCancellationRequested: false },
   };
   const vscode = {
     CancellationTokenSource: class {
@@ -22,7 +23,7 @@ function fixture(t) {
     window: {
       withProgress(options, callback) {
         rendered.push(options);
-        return callback({ report() {} }, { isCancellationRequested: false });
+        return callback({ report() {} }, state.progressToken);
       },
       async showQuickPick(items, options) {
         requests.push({ items, options });
@@ -103,4 +104,17 @@ test("Operation menu cancels only active work and retains verified Save receipts
   await operations.showMenu({ openFolder: folder => { state.folder = folder; } });
   assert.equal(state.folder, "/synthetic/restored");
   assert.ok(!requests.at(-1).items.some(item => /Cancel operation/.test(item.label)));
+});
+
+test("a resolved task is still recorded as cancelled when VS Code's progress token was cancelled", async t => {
+  const { operations, state } = fixture(t);
+  operations.vscode.CancellationTokenSource = undefined;
+  const active = operations.run({ title: "Saving Synthetic Room", cancellable: true }, (_progress, token) => {
+    assert.equal(token, state.progressToken);
+    return new Promise(resolve => { state.finish = resolve; });
+  });
+  state.progressToken.isCancellationRequested = true;
+  state.finish({ ok: true });
+  assert.deepEqual(await active, { ok: true });
+  assert.equal(operations.last.state, "cancelled");
 });
